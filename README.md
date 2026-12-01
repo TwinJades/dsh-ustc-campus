@@ -4,11 +4,11 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/TwinJades/dsh-ustc-campus/releases) 下载 `dsh-ustc-campus-0.1.0.tgz`，不要下载自动生成的源码 ZIP 来安装。
+1. 从 [Releases](https://github.com/TwinJades/dsh-ustc-campus/releases) 下载 `dsh-ustc-campus-0.1.1.tgz`，不要下载自动生成的源码 ZIP 来安装。
 2. 先打开一次桌面应用，再彻底退出（包括托盘）。在 PowerShell 用**该桌面应用自带的** `dsh.cmd` 安装一次：
 
    ```powershell
-   & '←替换为安装目录→\resources\runtime\cli\bin\dsh.cmd' plugin --profile desktop add 'C:\路径\dsh-ustc-campus-0.1.0.tgz'
+   & '←替换为安装目录→\resources\runtime\cli\bin\dsh.cmd' plugin --profile desktop add 'C:\路径\dsh-ustc-campus-0.1.1.tgz'
    ```
 
 3. 重开应用，从左侧打开**校园**；窗口较窄时查看「更多」。卸载：退出应用后将末尾改成 `remove dsh-ustc-campus`。卸载插件不会删除本地导入和收藏。
@@ -17,12 +17,14 @@
 
 ## 使用
 
+- **学校教务**：点「前往学校登录」，在独立的 Chrome 或 Edge 窗口使用学校统一身份认证。插件不自动输入密码或验证码，也不复用其他工具的登录。教务读取只返回登录状态和当前学期已选教学班数量；官方链接打开查询页，不是个人条目深链。该版实际校园账号登录后的读取尚未验收。
 - **每周安排**：北京时间，周一到周日。展开「导入 ICS 或查看示例」，选择课程或考试，再选自己的 ICS 文件。同一类型和来源名称重新导入会替换这一来源；失败保留旧内容。也可以移除此来源。默认没有个人课表。
 - **示例**：点「导入示例课表（测试数据）」。2026-12-04 有 14:00 课和 16:00 考试；下一周周五排除该节课。这不是实际选课或考试安排。
 - **资讯**：科大新闻网和科大 LUG 的公开记录。按关键词、来源筛选；「推荐」按填入的兴趣和已知本地安排调整顺序，不删除候选。收藏只写到本地，不报名；历史活动不会标成可报名。
 - **也西书架**：输入 `001046` 或 `数值分析`，查看资料原始出处。书架查的是公开索引，不下载教材或试卷；断网时只返回已有缓存。
 - **聊天**：试问「2026-12-04 下午我的安排是什么？」；看示例需明确说「含示例」。也可以说「查 LUG 的 2026 软件自由日，把它保存为本地日程，不报名」。
+- **MCP**：插件在宿主内注册本地 stdio 服务，不需要另开端口。试问「用校园 MCP 查科大 LUG 软件自由日，给我原文」；教务 MCP 不返回课程明细。
 
 课表和收藏在当前宿主 profile 的 `ustc-campus` 目录。插件不会把 ICS 上传给资讯源；**通过聊天查询时，命中的条目会作为工具结果进入会话并发给已选择的模型**。新闻、LUG 和书架联网取各自公开元数据。
 
-没有直连个人教务、BB、体育预约或青春科大。要导入公开候选课表，可使用第三方 [Catalog CLI](https://github.com/Enthusjast/USTC-catalog-CLI#输出和日历) 生成 ICS；请自行核实第一教学周和节次，候选计划不是已选课。开发和接入边界见 [开发说明](docs/development.md)。
+未接入 BB、体育预约或青春科大，也不会选退课。要导入公开候选课表，可使用第三方 [Catalog CLI](https://github.com/Enthusjast/USTC-catalog-CLI#输出和日历) 生成 ICS；请自行核实第一教学周和节次，候选计划不是已选课。开发和接入边界见 [开发说明](docs/development.md)。

@@ -1,3 +1,13 @@
+# v0.1.1 验证记录（Windows）
+
+- **DeepSeek Harness Desktop 0.2.2-rc.5**：独立 profile。实际桌面开启校园页，未登录提示正确；点登录后开启独立浏览器并显示等候本人操作。未认证的官方课表查询页跳转学校登录。
+- **Qwen4-Max 实际桌面聊天**：公共问题触发 `mcp__ustc_campus__campus_public_search`，随后打开 [LUG 活动回顾](https://lug.ustc.edu.cn/news/2026/09/SFD/)（HTTP 200），确认 2026-09-19、14:00–17:30、西区 3C101。个人问题触发 `mcp__ustc_campus__school_timetable_status`，结果为 `pending`、`count: null`，答案提供[官方查询页](https://jw.ustc.edu.cn/for-std/course-table)；不是个人明细深链。
+- **未验收**：没有用真实校园账号完成登录后的读取；不复用抢课工具的 Cookie，也没有操作任何真实选课、预约或报名。词元工坊和 rc.2 的下面矩阵只描述 0.1.0，不自动适用于 0.1.1。
+- **视觉评审**：Qwen4-Max 看了真实桌面截图以及工程师提供的任务证据；它没有亲手操作桌面。已根据它指出的主入口不明显、状态反馈太弱、周日历空状态冗余等问题调整页面。
+- 验证命令：`npm ci`、`npm run build`、`npm run test:campus`、`npm run smoke:upstreams`、`npm pack --dry-run --json`。学校协议测试使用合成响应，不代替本人认证后的实测。
+
+![桌面校园页显示等候登录；无账号信息](./campus-login-011.png)
+
 # v0.1.0 验证记录（Windows）
 
 所有测试都使用独立 profile 和合成 ICS。没有借用私人模型配置、学生教务账号或现有聊天记录。

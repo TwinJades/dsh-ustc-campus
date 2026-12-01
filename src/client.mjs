@@ -24,6 +24,11 @@ const css = `
 .campus-shell select option { color:CanvasText; background:Canvas }
 .campus-shell button { cursor:pointer }
 .campus-shell button:disabled { opacity:.65; cursor:wait }
+.campus-shell .campus-primary { background:#2357ad; border-color:#2357ad; color:#fff; font-weight:650 }
+.campus-shell .campus-school-status { border-inline-start:3px solid currentColor; background:color-mix(in srgb,currentColor 5%,transparent); padding:.55rem .7rem }
+.campus-school-status[data-state="connected"] { border-color:#258058 }
+.campus-school-status[data-state="unavailable"],.campus-school-status[data-state="expired"] { border-color:#b96223 }
+.campus-shell .campus-inline { display:flex; flex-direction:row-reverse; align-items:center; gap:.35rem; align-self:center }
 .campus-shell :focus-visible { outline:2px solid Highlight; outline-offset:2px }
 .campus-shell a { color:LinkText; text-decoration:underline }
 .campus-muted { opacity:.77; font-size:.88rem }
@@ -75,6 +80,39 @@ function mount(root) {
     el('p', '独立非官方插件 · 北京时间（Asia/Shanghai）', 'campus-muted'));
   function section(title) { const panel = el('section', null, 'campus-card'); panel.append(el('h2', title)); shell.append(panel); return panel; }
 
+  const school = section('学校教务');
+  const schoolStatus = live();
+  schoolStatus.className = 'campus-school-status';
+  let schoolTimer;
+  const schoolButtons = row();
+  school.append(el('p', '在独立浏览器窗口完成统一身份认证。这里只读核对本人课表，不代填密码或验证码。', 'campus-muted'), schoolButtons, schoolStatus);
+  const showSchool = result => {
+    schoolStatus.dataset.state = result.state;
+    const stateLabel = { connected:'已登录', pending:'等候本人登录', expired:'登录已失效', signed_out:'未登录', unavailable:'暂无法核对', unknown:'尚未核对' }[result.state];
+    schoolStatus.textContent = [stateLabel, result.message, result.state === 'connected' && Number.isInteger(result.count) ? `当前学期 ${result.count} 个已选教学班` : null].filter(Boolean).join(' · ');
+  };
+  const loginSchool = button('前往学校登录', () => task(schoolStatus, async () => {
+    loginSchool.disabled = true;
+    schoolStatus.textContent = '正在打开学校登录窗口…';
+    try {
+      const state = await call('school-login');
+      showSchool(state);
+      clearInterval(schoolTimer);
+      if (state.state === 'pending') schoolTimer = setInterval(() => void task(schoolStatus, async () => {
+        const status = await call('school-status');
+        showSchool(status);
+        if (status.state !== 'pending') clearInterval(schoolTimer);
+      }), 3000);
+    } finally { loginSchool.disabled = false; }
+  }));
+  loginSchool.className = 'campus-primary';
+  schoolButtons.append(loginSchool, button('重新核对状态', () => task(schoolStatus, async () => {
+    schoolStatus.textContent = '正在核对教务课表…';
+    showSchool(await call('school-summary'));
+  })), link('官方课表查询页 ↗', 'https://jw.ustc.edu.cn/for-std/course-table'));
+  school.append(el('p', '查询页可能要求在你的常用浏览器另行登录；聊天仅读取连接状态与教学班数量，不读取课表明细。', 'campus-muted'));
+  void task(schoolStatus, async () => showSchool(await call('school-status')));
+
   const agenda = section('每周安排');
   const agendaStatus = live(), importStatus = live(), days = el('div', null, 'campus-days'), importedSources = el('ul', null, 'campus-list');
   const showDemo = el('input'); showDemo.type = 'checkbox';
@@ -83,18 +121,23 @@ function mount(root) {
     const id = ++agendaSeq, start = week;
     const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked });
     if (id !== agendaSeq) return;
+    currentWeek.disabled = start === monday();
     const has = type => data.imported.some(x => !x.demo && x.kind === type);
     const missing = [...(!has('course') ? ['尚未导入课表'] : []), ...(!has('exam') ? ['尚未导入考试'] : [])];
     agendaStatus.textContent = [`${data.from} 至 ${data.through} · ${data.entries.length} 项`, ...missing,
       ...(data.truncated ? ['安排未完整展开，请勿视为完整课表'] : []), ...(data.warnings ?? [])].join(' · ');
     importedSources.replaceChildren(...data.imported.map(item => {
-      const li = el('li', `${labels[item.kind]} · ${item.label} `);
+      const li = el('li', `${labels[item.kind]} · ${item.label}${item.truncated ? '（未完整展开）' : ''} `);
       const remove = button('移除此来源', () => { remove.replaceWith(button('确认移除此来源', () => task(importStatus, async () => {
         const result = await call('forget', { id: item.id });
         importStatus.textContent = `已移除：${result.label}`; await loadAgenda();
       }))); });
       li.append(remove); return li;
     }));
+    if (!data.entries.length) {
+      days.replaceChildren(el('p', data.truncated ? '未能完整展开这一周。' : '这一周没有已记录的安排。', 'campus-muted'));
+      return;
+    }
     const columns = Array.from({ length: 7 }, (_, i) => {
       const date = dates(start + i * DAY), box = el('article', null, 'campus-day'), list = el('ul', null, 'campus-list');
       box.append(el('h3', `周${'一二三四五六日'[i]} ${date.slice(5)}`), list);
@@ -117,9 +160,11 @@ function mount(root) {
     days.replaceChildren(...columns);
   }
   const refreshAgenda = () => task(agendaStatus, loadAgenda);
+  const currentWeek = button('回到本周', () => { week = monday(); refreshAgenda(); });
+  const demoLabel = label('显示示例', showDemo); demoLabel.className = 'campus-inline';
   agenda.append(row(button('上周', () => { week -= 7 * DAY; refreshAgenda(); }),
-    button('本周', () => { week = monday(); refreshAgenda(); }), button('下周', () => { week += 7 * DAY; refreshAgenda(); }),
-    button('刷新安排', refreshAgenda), label('显示示例', showDemo)), agendaStatus, days);
+    currentWeek, button('下周', () => { week += 7 * DAY; refreshAgenda(); }),
+    button('刷新安排', refreshAgenda), demoLabel), agendaStatus, days);
   showDemo.onchange = refreshAgenda;
   const importer = el('details'); importer.append(el('summary', '导入 ICS 或查看示例'));
   const kind = select([['course', '课程'], ['exam', '考试']]);
@@ -215,7 +260,7 @@ function mount(root) {
   }
   bookForm.onsubmit = event => { event.preventDefault(); void task(bookStatus, lookup); };
   void refreshAgenda(); void doFilter().then(() => sync(false));
-  return () => { lifetime.abort(); root.replaceChildren(); };
+  return () => { clearInterval(schoolTimer); lifetime.abort(); root.replaceChildren(); };
 }
 
 function CampusPage() {

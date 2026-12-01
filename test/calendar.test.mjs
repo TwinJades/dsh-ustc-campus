@@ -45,6 +45,9 @@ test('localMidnight only accepts strict dates', () => {
   assert.throws(() => localMidnight(20261204), TypeError);
   assert.throws(() => localMidnight('2026-02-30'), RangeError);
   assert.throws(() => localMidnight('2026-13-01'), RangeError);
+  assert.throws(() => localMidnight('0099-12-31'), RangeError);
+  assert.throws(() => localMidnight('0000-01-01'), RangeError);
+  assert.equal(shDate(localMidnight('1000-01-01')), '1000-01-01');
 });
 
 test('parseCalendar validates a calendar and stays JSON-serializable', () => {
@@ -55,7 +58,7 @@ test('parseCalendar validates a calendar and stays JSON-serializable', () => {
   assert.equal(parsed.events.length, 3);
   assert.deepEqual(
     parsed.events.map((event) => event.kind),
-    ['course', 'exam', null],
+    ['course', null, null],
   );
   assert.equal(parsed.events[0].title, '线性代数');
   assert.equal(parsed.events[0].allDay, false);
@@ -103,12 +106,12 @@ test('periodic calendarEntries returns sorted, bounded entries', () => {
   assert.equal(course.allDay, false);
   assert.equal(course.location, '一教 101');
 
-  assert.equal(exam.kind, 'exam');
+  assert.equal(exam.kind, null);
   assert.equal(exam.end, Date.UTC(2026, 11, 5, 16));
 
   assert.equal(allDay.allDay, true);
   assert.equal(allDay.end, sh(2026, 12, 7));
-  assert.equal(allDay.kind, 'course');
+  assert.equal(allDay.kind, null);
 });
 
 test('calendarEntries treats end as exclusive and start as inclusive', () => {
@@ -138,31 +141,52 @@ test('calendarEntries treats end as exclusive and start as inclusive', () => {
   );
 });
 
-test('the import kind labels events without an explicit signal', () => {
+test('the selected import kind filters explicit conflicts and labels untyped events', () => {
   const parsed = parseCalendar(fixture('basic.ics'));
   const options = { start: sh(2026, 12, 3), end: sh(2026, 12, 7) };
 
   const importedAsExam = calendarEntries(parsed, { ...options, kind: 'exam' });
   assert.deepEqual(
-    importedAsExam.map((entry) => entry.kind),
-    ['course', 'exam', 'exam'],
+    importedAsExam.map((entry) => [entry.title, entry.kind]),
+    [
+      ['Final Exam', 'exam'],
+      ['校运动会', 'exam'],
+    ],
   );
 
   const importedAsCourse = calendarEntries(parsed, { ...options, kind: 'course' });
   assert.deepEqual(
-    importedAsCourse.map((entry) => entry.kind),
-    ['course', 'exam', 'course'],
+    importedAsCourse.map((entry) => [entry.title, entry.kind]),
+    [
+      ['线性代数', 'course'],
+      ['Final Exam', 'course'],
+      ['校运动会', 'course'],
+    ],
   );
-  assert.equal(importedAsCourse.length, 3);
+
+  const all = calendarEntries(parsed, { ...options, kind: 'all' });
+  assert.deepEqual(
+    all.map((entry) => [entry.title, entry.kind]),
+    [
+      ['线性代数', 'course'],
+      ['Final Exam', null],
+      ['校运动会', null],
+    ],
+  );
+  assert.deepEqual(
+    all.map((entry) => entry.id),
+    calendarEntries(parsed, options).map((entry) => entry.id),
+  );
 
   const demoCourseImport = calendarEntries(parseCalendar(demo), {
     start: sh(2026, 11, 30),
     end: sh(2026, 12, 7),
     kind: 'course',
   });
-  assert.deepEqual(
-    demoCourseImport.map((entry) => entry.kind).sort(),
-    ['course', 'exam'],
+  assert.deepEqual(demoCourseImport.map((entry) => entry.kind), ['course']);
+  assert.equal(
+    demoCourseImport.some((entry) => entry.kind !== 'course'),
+    false,
   );
 
   assert.throws(
@@ -678,41 +702,180 @@ END:VCALENDAR`;
   );
 });
 
-test('the recurrence budget is shared across series and reported', () => {
-  const series = (id) => `BEGIN:VEVENT
-UID:${id}
-DTSTART:19700101T140000Z
-DTEND:19700101T150000Z
-RRULE:FREQ=DAILY
-SUMMARY:长期课程
-END:VEVENT`;
+test('untyped exceptions inherit the master type while explicit ones keep theirs', () => {
   const text = `BEGIN:VCALENDAR
 VERSION:2.0
 PRODID:-//test//EN
-${series('long-a')}
-${series('long-b')}
+BEGIN:VEVENT
+UID:typed-series
+DTSTART;TZID=Asia/Shanghai:20261204T140000
+DTEND;TZID=Asia/Shanghai:20261204T153000
+X-USTC-KIND:course
+RRULE:FREQ=WEEKLY;COUNT=3
+SUMMARY:主课
+END:VEVENT
+BEGIN:VEVENT
+UID:typed-series
+RECURRENCE-ID;TZID=Asia/Shanghai:20261211T140000
+DTSTART;TZID=Asia/Shanghai:20261212T100000
+DTEND;TZID=Asia/Shanghai:20261212T113000
+SUMMARY:补课
+END:VEVENT
+BEGIN:VEVENT
+UID:typed-series
+RECURRENCE-ID;TZID=Asia/Shanghai:20261218T140000
+DTSTART;TZID=Asia/Shanghai:20261219T100000
+DTEND;TZID=Asia/Shanghai:20261219T113000
+SUMMARY:随堂考试
+X-USTC-KIND:exam
+END:VEVENT
+END:VCALENDAR`;
+  const parsed = parseCalendar(text);
+  const options = { start: sh(2026, 12, 1), end: sh(2026, 12, 20) };
+
+  assert.deepEqual(
+    calendarEntries(parsed, { ...options, kind: 'all' }).map((entry) => [
+      entry.title,
+      entry.kind,
+    ]),
+    [
+      ['主课', 'course'],
+      ['补课', 'course'],
+      ['随堂考试', 'exam'],
+    ],
+  );
+  assert.deepEqual(
+    calendarEntries(parsed, { ...options, kind: 'course' }).map((entry) => entry.title),
+    ['主课', '补课'],
+  );
+  assert.deepEqual(
+    calendarEntries(parsed, { ...options, kind: 'exam' }).map((entry) => entry.title),
+    ['随堂考试'],
+  );
+});
+
+test('non-recurring events outside the window are skipped without dropping exceptions', () => {
+  const text = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:prefilter-move
+DTSTART:20261204T140000Z
+DTEND:20261204T150000Z
+SUMMARY:原定课程
+END:VEVENT
+BEGIN:VEVENT
+UID:prefilter-move
+RECURRENCE-ID:20261204T140000Z
+DTSTART:20261220T100000Z
+DTEND:20261220T110000Z
+SUMMARY:改期课程
+END:VEVENT
+END:VCALENDAR`;
+  const parsed = parseCalendar(text);
+
+  const movedIn = calendarEntries(parsed, {
+    start: sh(2026, 12, 20),
+    end: sh(2026, 12, 21),
+  });
+  assert.deepEqual(movedIn.map((entry) => entry.title), ['改期课程']);
+
+  const outside = calendarEntries(parsed, {
+    start: sh(2027, 1, 1),
+    end: sh(2027, 2, 1),
+  });
+  assert.deepEqual(outside, []);
+});
+
+test('the recurrence budget resets per call instead of being carried by the report', () => {
+  const text = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:long-series
+DTSTART:19000101T140000Z
+DTEND:19000101T150000Z
+RRULE:FREQ=DAILY;COUNT=20000
+SUMMARY:长期课程
+END:VEVENT
 END:VCALENDAR`;
   const parsed = parseCalendar(text);
   const report = { warnings: ['已有警告'], truncated: false };
+  const options = {
+    start: sh(2026, 12, 1),
+    end: sh(2026, 12, 8),
+    report,
+    maxMs: Infinity,
+  };
+
+  assert.deepEqual(calendarEntries(parsed, options), []);
+  assert.equal(report.truncated, false);
+  assert.deepEqual(calendarEntries(parsed, options), []);
+  assert.equal(report.truncated, false);
+  assert.deepEqual(report.warnings, ['已有警告']);
+});
+
+test('the recurrence count limit is reported per call', () => {
+  const text = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:very-long
+DTSTART:19000101T140000Z
+DTEND:19000101T150000Z
+RRULE:FREQ=DAILY;COUNT=40000
+SUMMARY:长期课程
+END:VEVENT
+END:VCALENDAR`;
+  const parsed = parseCalendar(text);
+  const report = { warnings: [], truncated: false };
   const entries = calendarEntries(parsed, {
     start: sh(2026, 12, 1),
     end: sh(2026, 12, 8),
     report,
+    maxMs: Infinity,
   });
 
-  assert.equal(Array.isArray(entries), true);
-
-  const again = calendarEntries(parsed, {
-    start: sh(2026, 12, 1),
-    end: sh(2026, 12, 8),
-    report,
-  });
-  assert.equal(Array.isArray(again), true);
+  assert.deepEqual(entries, []);
   assert.equal(report.truncated, true);
-  assert.equal(report.warnings.includes('已有警告'), true);
   assert.equal(
     report.warnings.some((warning) => warning.includes('上限')),
     true,
+  );
+});
+
+test('a per-call elapsed budget stops expansion and is reported', () => {
+  const text = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+BEGIN:VEVENT
+UID:timed-out
+DTSTART:20261201T140000Z
+DTEND:20261201T150000Z
+RRULE:FREQ=DAILY;COUNT=1000
+SUMMARY:长期课程
+END:VEVENT
+END:VCALENDAR`;
+  const parsed = parseCalendar(text);
+  const report = { warnings: [], truncated: false };
+  let ticks = 0;
+  const entries = calendarEntries(parsed, {
+    start: sh(2026, 12, 1),
+    end: sh(2027, 12, 1),
+    report,
+    now: () => (ticks += 1) * 100,
+    maxMs: 350,
+  });
+
+  assert.equal(entries.length, 2);
+  assert.equal(report.truncated, true);
+  assert.equal(
+    report.warnings.some((warning) => warning.includes('时间预算')),
+    true,
+  );
+  assert.throws(
+    () => calendarEntries(parsed, { start: 0, end: DAY, now: 42 }),
+    TypeError,
   );
 });
 

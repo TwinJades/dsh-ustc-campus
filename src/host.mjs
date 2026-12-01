@@ -1,11 +1,15 @@
 import { join } from 'node:path';
 import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
+import { createSchool } from './school.mjs';
 
 export const inject = ['profileContext'];
 export function apply(ctx) {
-  const campus = openCampus(join(ctx.profileContext.dir, 'ustc-campus'));
+  const dir = join(ctx.profileContext.dir, 'ustc-campus');
+  const campus = openCampus(dir);
+  const school = createSchool({ dir });
   ctx.provide('ustcCampus', campus);
-  ctx.effect(() => () => campus.close());
+  ctx.provide('ustcSchool', school);
+  ctx.effect(() => async () => { campus.close(); await school.close(); });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
@@ -30,7 +34,7 @@ export function apply(ctx) {
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); }
         catch { throw new CampusInputError('无法解析 JSON 请求'); }
         if (!body || typeof body !== 'object' || (body.data != null && typeof body.data !== 'object')) throw new CampusInputError('请求格式无效');
-        const value = await dispatch(campus, body.op, body.data ?? {});
+        const value = await dispatch(campus, school, body.op, body.data ?? {});
         return Response.json({ value }, { headers });
       } catch (error) {
         if (error instanceof CampusInputError) return Response.json({ error: error.message }, { status: 400, headers });
@@ -40,7 +44,7 @@ export function apply(ctx) {
   }));
 }
 
-function dispatch(campus, op, data) {
+function dispatch(campus, school, op, data) {
   switch (op) {
     case 'agenda': return campus.agenda(data);
     case 'import': return campus.importCalendar(data);
@@ -49,6 +53,9 @@ function dispatch(campus, op, data) {
     case 'refresh': return campus.refresh({ force: data.force === true }).then(() => campus.queryFeed(data));
     case 'materials': return campus.lookup(data.query);
     case 'save': return campus.saveEvent(data);
+    case 'school-status': return school.status();
+    case 'school-login': return school.login();
+    case 'school-summary': return school.summary();
     default: throw new CampusInputError('未知的校园操作');
   }
 }

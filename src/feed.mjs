@@ -433,16 +433,57 @@ function normalizeAgenda(agenda) {
     if (!entry || typeof entry !== 'object') continue;
     const start = toEpoch(entry.start);
     if (start == null) continue;
-    const end = toEpoch(entry.end) ?? start;
-    result.push({ start, end: Math.max(start, end) });
+    const end = toEpoch(entry.end);
+    result.push({ start, end: end == null || end < start ? start : end });
   }
   return result;
 }
 
+/**
+ * The caller says which stretch of time the imported agenda actually covers.
+ * Without a complete range a missing overlap proves nothing, so the feed must
+ * not report "no conflict".
+ */
+function normalizeAgendaCoverage(coverage) {
+  if (!coverage || typeof coverage !== 'object') return null;
+  const start = toEpoch(coverage.start);
+  const end = toEpoch(coverage.end);
+  if (start == null || end == null || end <= start) return null;
+  return { start, end, complete: coverage.complete === true };
+}
+
+/** An entry with no end (or end === start) occupies a single instant. */
+function occupiedInterval(start, end) {
+  if (start == null) return null;
+  if (end == null || end <= start) return { start, end: start, instant: true };
+  return { start, end, instant: false };
+}
+
+/**
+ * Half-open intervals [start, end): adjacent ranges do not conflict, while an
+ * instant conflicts with a range it touches at the range's start and not at
+ * its end.  Two instants conflict only when they are the same instant.
+ */
+function intervalsConflict(a, b) {
+  if (!a || !b) return false;
+  if (a.instant && b.instant) return a.start === b.start;
+  if (a.instant) return b.start <= a.start && a.start < b.end;
+  if (b.instant) return a.start <= b.start && b.start < a.end;
+  return a.start < b.end && b.start < a.end;
+}
+
+function coverageCovers(interval, coverage) {
+  if (!interval || !coverage || coverage.complete !== true) return false;
+  if (interval.instant) {
+    return interval.start >= coverage.start && interval.start < coverage.end;
+  }
+  return interval.start >= coverage.start && interval.end <= coverage.end;
+}
+
 function overlapsAgenda(item, agenda) {
-  if (agenda.length === 0 || item.start == null) return false;
-  const itemEnd = item.end ?? item.start;
-  return agenda.some((entry) => item.start < entry.end && itemEnd > entry.start);
+  const interval = occupiedInterval(item.start, item.end);
+  if (!interval || agenda.length === 0) return false;
+  return agenda.some((entry) => intervalsConflict(interval, occupiedInterval(entry.start, entry.end)));
 }
 
 function itemDateEpoch(item) {
@@ -486,7 +527,7 @@ function compareChronological(a, b) {
   return a.title.localeCompare(b.title, 'zh-CN');
 }
 
-function buildReason(item, interests, agenda) {
+function buildReason(item, interests, agenda, coverage) {
   const haystack = `${item.title} ${item.location ?? ''}`.toLowerCase();
   const hits = interests.filter((term) => haystack.includes(term.toLowerCase()));
   const reasons = [];
@@ -498,13 +539,19 @@ function buildReason(item, interests, agenda) {
     reasons.push('已结束');
   } else if (item.start != null) {
     reasons.push('未来可参加');
-    if (agenda.length > 0) {
-      reasons.push(
-        overlapsAgenda(item, agenda) ? '与已导入日程时间冲突' : '与已导入日程不冲突'
-      );
+    const interval = occupiedInterval(item.start, item.end);
+    if (overlapsAgenda(item, agenda)) {
+      reasons.push('与已导入日程时间冲突');
+    } else if (coverageCovers(interval, coverage)) {
+      reasons.push('与已导入日程不冲突');
+    } else {
+      // A missing overlap only rules conflict out when the imported agenda is
+      // known to cover this whole stretch of time.
+      reasons.push('未确认日程完整覆盖该时段，无法判断是否冲突');
     }
   } else {
-    reasons.push(item.date ? '仅有日期，时间未注明' : '时间未注明');
+    reasons.push(item.date ? '仅有日期，时间未注明，无法判断能否参加' : '时间未注明，无法判断能否参加');
+    if (agenda.length > 0) reasons.push('无法判断是否与已导入日程冲突');
   }
   return reasons.join('；');
 }
@@ -548,7 +595,7 @@ function sortItems(items, sort, interests, agenda, nowMs) {
   return [...items].sort(compareChronological);
 }
 
-function publicItem(item, interests, agenda, nowMs) {
+function publicItem(item, interests, agenda, nowMs, coverage) {
   const past = computePast(item, nowMs);
   return {
     id: item.id,
@@ -560,7 +607,7 @@ function publicItem(item, interests, agenda, nowMs) {
     location: item.location,
     start: item.start,
     end: item.end,
-    reason: buildReason({ ...item, past }, interests, agenda),
+    reason: buildReason({ ...item, past }, interests, agenda, coverage),
     past
   };
 }
@@ -738,6 +785,7 @@ export function createFeed(options = {}) {
     const keyword = sanitizeText(String(queryOptions?.keyword ?? ''), 120).toLowerCase();
     const interests = normalizeInterests(queryOptions?.interests);
     const agenda = normalizeAgenda(queryOptions?.agenda);
+    const coverage = normalizeAgendaCoverage(queryOptions?.agendaCoverage);
     const sort =
       queryOptions?.sort === 'recommended' || queryOptions?.sort === 'recommend'
         ? 'recommend'
@@ -756,7 +804,7 @@ export function createFeed(options = {}) {
       });
     }
 
-    const projected = items.map((item) => publicItem(item, interests, agenda, nowMs));
+    const projected = items.map((item) => publicItem(item, interests, agenda, nowMs, coverage));
     const sorted = sortItems(projected, sort, interests, agenda, nowMs);
 
     return {

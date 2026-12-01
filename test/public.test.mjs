@@ -162,6 +162,7 @@ test('feed parses the real news and LUG page structures', async () => {
   assert.equal(coding.end, Date.UTC(2026, 11, 4, 7, 30));
   assert.equal(coding.url, 'https://lug.ustc.edu.cn/news/2026/12/CodingAgent/');
   assert.match(coding.reason, /未来可参加/);
+  assert.doesNotMatch(coding.reason, /报名/);
   assert.equal(coding.past, false);
 
   const past = all.items.find((item) => item.title === '小聚：无主题分享');
@@ -169,7 +170,7 @@ test('feed parses the real news and LUG page structures', async () => {
   assert.equal(past.start, Date.UTC(2025, 10, 9, 11, 0));
   assert.equal(past.past, true);
   assert.match(past.reason, /已结束/);
-  assert.doesNotMatch(past.reason, /可报名/);
+  assert.doesNotMatch(past.reason, /报名/);
 
   const unknownTime = all.items.find((item) => item.title === '时间未定的分享');
   assert.ok(unknownTime);
@@ -177,10 +178,73 @@ test('feed parses the real news and LUG page structures', async () => {
   assert.equal(unknownTime.start, null);
   assert.equal(unknownTime.end, null);
   assert.equal(unknownTime.past, false);
+  assert.match(unknownTime.reason, /无法判断能否参加/);
+  assert.doesNotMatch(unknownTime.reason, /不冲突|时间冲突|报名/);
 
   const overnight = all.items.find((item) => item.title === '跨夜危险链接活动');
   assert.ok(overnight);
   assert.equal(overnight.end - overnight.start, 6 * HOUR);
+
+  feed.close();
+});
+test('feed treats instants and range boundaries as half-open', async () => {
+  const routes = {
+    [NEWS_URL]: { body: fixture('news.html') },
+    [LUG_URL]: { body: fixture('lug-boundaries.html') }
+  };
+  const { feed } = await readyFeed({ routes });
+
+  const start = Date.UTC(2026, 11, 4, 6, 0); // 2026-12-04 14:00 Asia/Shanghai
+  const end = Date.UTC(2026, 11, 4, 7, 30); // 15:30
+  const agenda = [{ start, end }];
+  const coverage = {
+    start: Date.UTC(2026, 11, 4, 5, 0),
+    end: Date.UTC(2026, 11, 4, 9, 0),
+    complete: true
+  };
+  const byTitle = (result, title) => result.items.find((item) => item.title === title);
+  const covered = feed.query({ source: 'lug', agenda, agendaCoverage: coverage });
+
+  assert.match(byTitle(covered, '边界瞬时开始').reason, /与已导入日程时间冲突/);
+  assert.match(byTitle(covered, '边界瞬时中间').reason, /与已导入日程时间冲突/);
+  assert.match(byTitle(covered, '边界重叠').reason, /与已导入日程时间冲突/);
+  for (const title of ['边界瞬时结束', '边界前一结束', '边界后一开始']) {
+    assert.match(byTitle(covered, title).reason, /与已导入日程不冲突/, title);
+  }
+
+  const unknown = byTitle(covered, '边界时间待定');
+  assert.match(unknown.reason, /无法判断能否参加/);
+  assert.doesNotMatch(unknown.reason, /不冲突|时间冲突|报名/);
+
+  // Overlap evidence stands even when the caller cannot vouch for coverage,
+  // but a missing overlap must never become "no conflict".
+  const unconfirmed = feed.query({
+    source: 'lug',
+    agenda,
+    agendaCoverage: { ...coverage, complete: false }
+  });
+  assert.match(byTitle(unconfirmed, '边界瞬时结束').reason, /无法判断是否冲突/);
+  assert.doesNotMatch(byTitle(unconfirmed, '边界瞬时结束').reason, /不冲突/);
+  assert.match(byTitle(unconfirmed, '边界重叠').reason, /与已导入日程时间冲突/);
+
+  const uncovered = feed.query({
+    source: 'lug',
+    agenda,
+    agendaCoverage: { start, end: Date.UTC(2026, 11, 4, 7, 0), complete: true }
+  });
+  assert.doesNotMatch(byTitle(uncovered, '边界后一开始').reason, /不冲突/);
+  assert.match(byTitle(uncovered, '边界后一开始').reason, /无法判断是否冲突/);
+
+  // An agenda instant conflicts at the same instant, not at an adjacent
+  // range's exclusive end.
+  const instantAgenda = feed.query({
+    source: 'lug',
+    agenda: [{ start }],
+    agendaCoverage: coverage
+  });
+  assert.match(byTitle(instantAgenda, '边界瞬时开始').reason, /与已导入日程时间冲突/);
+  assert.match(byTitle(instantAgenda, '边界瞬时中间').reason, /与已导入日程不冲突/);
+  assert.match(byTitle(instantAgenda, '边界前一结束').reason, /与已导入日程不冲突/);
 
   feed.close();
 });

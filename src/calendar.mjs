@@ -11,7 +11,7 @@ const MAX_EVENT_JSON_BYTES = 256 * 1024;
 const MAX_OCCURRENCES = 30_000;
 const MAX_TEXT = 500;
 const MAX_WARNINGS = 50;
-const reportBudgets = new WeakMap();
+const MAX_EXPAND_MS = 1500;
 
 
 const EXAM_PATTERN =
@@ -72,6 +72,9 @@ export function localMidnight(date) {
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
+  if (year < 1000) {
+    throw new RangeError(`无效日期：${date}（年份不能早于 1000）`);
+  }
   const daysInMonth =
     month >= 1 && month <= 12
       ? new Date(Date.UTC(year, month, 0)).getUTCDate()
@@ -222,20 +225,34 @@ function numberValue(value) {
   return Number.isFinite(number) ? number : 0;
 }
 
-function detectKind(component, summary) {
-  const explicit = component.getFirstPropertyValue('x-ustc-kind');
+/**
+ * The type that the calendar data itself declares.
+ * Summary text is never used: an event without an explicit marker is untyped.
+ * @returns {'course'|'exam'|null}
+ */
+function explicitKind(component) {
+  let explicit;
+  try {
+    explicit = component.getFirstPropertyValue('x-ustc-kind');
+  } catch {
+    explicit = null;
+  }
   if (explicit != null) {
     const value = String(explicit).trim().toLowerCase();
     if (value === 'exam' || value === '考试') return 'exam';
     if (value === 'course' || value === '课程') return 'course';
   }
-  const categories = component
-    .getAllProperties('categories')
-    .flatMap((prop) => prop.getValues().map(textValue))
-    .join(' ');
+  let categories = '';
+  try {
+    categories = component
+      .getAllProperties('categories')
+      .flatMap((prop) => prop.getValues().map(textValue))
+      .join(' ');
+  } catch {
+    return null;
+  }
   if (EXAM_PATTERN.test(categories)) return 'exam';
   if (/课程|\bcourse\b/i.test(categories)) return 'course';
-  if (EXAM_PATTERN.test(summary)) return 'exam';
   return null;
 }
 function isCancelled(component) {
@@ -438,7 +455,7 @@ function readEventRecord(component, index, warnings, warnedTzids) {
       order: index,
       summary,
       location,
-      kind: detectKind(component, summary),
+      kind: explicitKind(component),
       allDay: startTime?.isDate === true,
       recurring:
         startTime instanceof ICAL.Time &&
@@ -663,11 +680,17 @@ function occurrenceId(source, uid, keyEpoch) {
 
 /**
  * Expand a parsed calendar into concrete entries inside [start, end).
- * `kind` is the import type chosen by the user; it labels events whose titles
- * and categories carry no course/exam signal. Explicit signals win.
- * `report` is mutated with warnings and whether expansion hit its budget.
+ *
+ * `kind` is the user's import type. When it is `course` or `exam`, entries
+ * whose calendar data explicitly declares the other type are dropped, while
+ * untyped entries (and exceptions) take that kind. `all` (or omitting it)
+ * keeps both explicit types; untyped entries then keep `kind: null`.
+ * Summary text is never inspected.
+ *
+ * `report` is mutated with warnings and whether count or elapsed expansion
+ * limits were hit. `now`/`maxMs` override the clock and elapsed budget.
  * @param {ReturnType<typeof parseCalendar>} parsed
- * @param {{start?: number, end?: number, kind?: 'course'|'exam'|'all', source?: string, report?: {warnings?: string[], truncated?: boolean}}} [options]
+ * @param {{start?: number, end?: number, kind?: 'course'|'exam'|'all'|null, source?: string, report?: {warnings?: string[], truncated?: boolean}, now?: () => number, maxMs?: number}} [options]
  */
 export function calendarEntries(parsed, options = {}) {
   if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.series)) {
@@ -679,6 +702,8 @@ export function calendarEntries(parsed, options = {}) {
     kind = null,
     source = '',
     report = null,
+    now = Date.now,
+    maxMs = MAX_EXPAND_MS,
   } = options ?? {};
   if (typeof start !== 'number' || Number.isNaN(start)) {
     throw new TypeError('calendarEntries 的 start 必须是毫秒时间戳');
@@ -692,8 +717,14 @@ export function calendarEntries(parsed, options = {}) {
   if (kind != null && kind !== 'all' && kind !== 'course' && kind !== 'exam') {
     throw new TypeError('calendarEntries 的 kind 只能是 course、exam 或 all');
   }
+  if (typeof now !== 'function') {
+    throw new TypeError('calendarEntries 的 now 必须是返回毫秒时间戳的函数');
+  }
   const sourceLabel = typeof source === 'string' ? source : String(source ?? '');
-  const fallbackKind = kind === 'course' || kind === 'exam' ? kind : null;
+  const requestedKind = kind === 'course' || kind === 'exam' ? kind : null;
+  const timeBudget = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : Infinity;
+  const deadline = now() + timeBudget;
+  const timeExceeded = () => timeBudget !== Infinity && now() >= deadline;
 
   if (report && typeof report === 'object') {
     if (!Array.isArray(report.warnings)) report.warnings = [];
@@ -702,19 +733,16 @@ export function calendarEntries(parsed, options = {}) {
   const note = (message) => warn(warnings, message);
   let truncated = Boolean(report?.truncated);
   let truncationNoted = false;
-  const markTruncated = () => {
+  const markTruncated = (
+    message = `递归展开达到 ${MAX_OCCURRENCES} 次上限，结果可能不完整`,
+  ) => {
     truncated = true;
     if (truncationNoted) return;
     truncationNoted = true;
-    note(`递归展开达到 ${MAX_OCCURRENCES} 次上限，结果可能不完整`);
+    note(message);
   };
-  const carriedBudget =
-    report && typeof report === 'object'
-      ? reportBudgets.get(report)
-      : undefined;
-  let recurrenceBudget = Number.isFinite(carriedBudget)
-    ? Math.max(0, carriedBudget)
-    : MAX_OCCURRENCES;
+  const markTimedOut = () => markTruncated('展开超过时间预算，结果可能不完整');
+  let recurrenceBudget = MAX_OCCURRENCES;
   const warnedTzids = new Set();
 
   const timezoneComponents = [];
@@ -731,6 +759,10 @@ export function calendarEntries(parsed, options = {}) {
     const entries = [];
 
     for (const series of parsed.series) {
+      if (timeExceeded()) {
+        markTimedOut();
+        break;
+      }
       if (!series || !Array.isArray(series.master)) {
         note('日历包含无效的事件序列，已跳过');
         continue;
@@ -746,6 +778,26 @@ export function calendarEntries(parsed, options = {}) {
       }
       if (isCancelled(masterComponent)) {
         note(`已跳过已取消的事件：${seriesUid}`);
+        continue;
+      }
+      let masterKind = null;
+      try {
+        masterKind = explicitKind(masterComponent);
+      } catch {
+        masterKind = null;
+      }
+      const seriesKind = masterKind ?? requestedKind;
+      const recurringSeries =
+        masterComponent.hasProperty('rrule') ||
+        masterComponent.hasProperty('rdate');
+      const hasExceptions =
+        Array.isArray(series.exceptions) && series.exceptions.length > 0;
+      if (
+        !hasExceptions &&
+        requestedKind &&
+        masterKind &&
+        masterKind !== requestedKind
+      ) {
         continue;
       }
 
@@ -794,6 +846,13 @@ export function calendarEntries(parsed, options = {}) {
         note(`事件 ${seriesUid} 的结束时间无效，按零时长处理`);
       }
       const masterDuration = Math.max(0, masterEnd - masterStart);
+      if (
+        !recurringSeries &&
+        !hasExceptions &&
+        !overlaps(masterStart, masterEnd, start, end)
+      ) {
+        continue;
+      }
       let masterTitle = '未命名日程';
       let masterLocation = '';
       try {
@@ -808,6 +867,10 @@ export function calendarEntries(parsed, options = {}) {
       // Match overrides by absolute instant, not by a timezone-formatted key.
       const exceptions = new Map();
       for (const jcal of series.exceptions ?? []) {
+        if (timeExceeded()) {
+          markTimedOut();
+          break;
+        }
         let component;
         try {
           component = new ICAL.Component(jcal);
@@ -861,14 +924,18 @@ export function calendarEntries(parsed, options = {}) {
         if (!overlaps(actualStart, actualEnd, start, end)) return;
         let title = masterTitle;
         let location = masterLocation;
-        let entryKind = fallbackKind ?? 'course';
+        let entryKind = seriesKind;
         try {
           title = textValue(item.summary) || masterTitle;
           location = textValue(item.location) || masterLocation;
-          entryKind = detectKind(item.component, title) ?? fallbackKind ?? 'course';
+          entryKind =
+            (item.component === masterComponent
+              ? masterKind
+              : explicitKind(item.component)) ?? seriesKind;
         } catch {
           note(`事件 ${seriesUid} 的一个实例标题无法读取，已使用默认值`);
         }
+        if (requestedKind && entryKind !== requestedKind) return;
         entries.push({
           id: occurrenceId(sourceLabel, seriesUid, keyEpoch),
           uid: seriesUid,
@@ -969,6 +1036,11 @@ export function calendarEntries(parsed, options = {}) {
             let finished = false;
             let beyondWindow = false;
             while (recurrenceBudget > 0) {
+              if (timeExceeded()) {
+                markTimedOut();
+                finished = true;
+                break;
+              }
               try {
                 occurrence = expansion.next();
               } catch {
@@ -982,7 +1054,6 @@ export function calendarEntries(parsed, options = {}) {
                 break;
               }
               recurrenceBudget -= 1;
-
               let baseStart;
               try {
                 baseStart = icsTimeToEpoch(
@@ -1055,7 +1126,6 @@ export function calendarEntries(parsed, options = {}) {
   } finally {
     timezoneScope.restore();
     if (report && typeof report === 'object') {
-      reportBudgets.set(report, recurrenceBudget);
       report.truncated = truncated;
     }
   }

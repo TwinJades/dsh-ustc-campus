@@ -1,10 +1,10 @@
 {
   "name": "dsh-ustc-campus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "非官方科大校园工作台：在 DeepSeek Harness 查看本地课表、资讯与课程资料",
   "type": "module",
   "engines": { "node": ">=22", "dsh": ">=0.2.2-rc.2 <0.3.0" },
-  "exports": { ".": "./src/host.mjs", "./tools": "./src/tools.mjs", "./client": "./dist/client.js", "./package.json": "./package.json" },
+  "exports": { ".": "./src/host.mjs", "./tools": "./src/tools.mjs", "./mcp-host": "./src/mcp-host.mjs", "./client": "./dist/client.js", "./package.json": "./package.json" },
   "files": ["cordis.patch.yml", "src/*.mjs", "dist/client.js", "demo/demo.ics", "third_party/"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
@@ -15,6 +15,6 @@
     "test:campus": "node --test test/*.test.mjs",
     "smoke:upstreams": "node scripts/upstreams.mjs"
   },
-  "dependencies": { "cheerio": "1.1.2", "ical.js": "2.2.1" },
+  "dependencies": { "@modelcontextprotocol/sdk": "1.32.2", "cheerio": "1.1.2", "ical.js": "2.2.1", "playwright-core": "1.65.1", "zod": "4.6.7" },
   "devDependencies": { "esbuild": "0.25.12" }
 }

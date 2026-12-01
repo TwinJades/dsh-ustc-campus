@@ -27,9 +27,31 @@ test('same-source ICS update replaces in place; invalid update preserves both so
   t.after(() => campus.close());
   const result = campus.agenda(friday);
   assert.equal(result.imported.length, 2);
-  assert.deepEqual(result.entries.filter(item => item.source === '测试 A').map(item => item.location), ['更新地点','东区教学楼 205']);
+  assert.deepEqual(result.entries.filter(item => item.source === '测试 A').map(item => item.location), ['更新地点']);
   campus.forgetCalendar({ id });
   assert.deepEqual(campus.agenda(friday).imported.map(x => x.label), ['测试 B']);
+});
+
+test('mixed ICS imported separately exposes each explicitly typed entry once', t => {
+  const campus = openCampus(directory(t), { fetch: offline });
+  t.after(() => campus.close());
+  campus.importCalendar({ kind: 'course', source: '合并文件', text: ics });
+  assert.deepEqual(campus.agenda(friday).entries.map(row => row.kind), ['course']);
+  campus.importCalendar({ kind: 'exam', source: '合并文件', text: ics });
+  assert.deepEqual(campus.agenda(friday).entries.map(row => row.kind), ['course', 'exam']);
+  assert.throws(() => campus.agenda({ ...friday, from: '0001-01-01' }), /有效/);
+});
+
+test('a dense calendar is reported separately and never hides another source', t => {
+  const campus = openCampus(directory(t), { fetch: offline });
+  t.after(() => campus.close());
+  const dense = ics.replace('FREQ=WEEKLY;COUNT=4', 'FREQ=SECONDLY').replace('20261204T140000', '20200101T140000').replace('20261204T153000', '20200101T153000');
+  campus.importCalendar({ kind: 'course', source: '高频', text: dense });
+  campus.importCalendar({ kind: 'exam', source: '考试', text: ics });
+  const view = campus.agenda(friday);
+  assert.equal(view.truncated, true);
+  assert.deepEqual(view.imported.map(x => [x.label, x.truncated]), [['高频', true], ['考试', false]]);
+  assert(view.entries.some(x => x.kind === 'exam'));
 });
 
 test('corrupt schedule is reported and never overwritten', t => {

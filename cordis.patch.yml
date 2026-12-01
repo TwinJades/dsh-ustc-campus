@@ -3,3 +3,5 @@
       name: dsh-ustc-campus
     - id: ustc-campus-tools
       name: dsh-ustc-campus/tools
+    - id: ustc-campus-mcp
+      name: dsh-ustc-campus/mcp-host

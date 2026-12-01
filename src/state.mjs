@@ -32,6 +32,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   const materials = createMaterials({ read, write, now, fetch });
   let schedule = read('schedule') ?? {};
   let saved = read('saved') ?? {};
+  let recommendationAgenda;
   const range = (from, through) => {
     let start, last;
     try { start = localMidnight(from); last = localMidnight(through); }
@@ -41,22 +42,27 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   };
   function agenda({ from, through, includeDemo = false }) {
     const { start, end } = range(from, through);
-    const entries = [], imported = [], report = { warnings: [], truncated: false };
+    const entries = [], imported = [], warnings = [...storageIssues.values()];
+    let truncated = false;
     for (const [id, item] of Object.entries(schedule)) {
       if (item.demo && !includeDemo) continue;
-      if (!report.truncated) entries.push(...calendarEntries(item.calendar, { start, end, kind: item.kind, source: item.label, report }));
-      imported.push({ id, label: item.label, kind: item.kind, demo: item.demo, importedAt: item.importedAt });
+      const report = { warnings: [], truncated: false };
+      entries.push(...calendarEntries(item.calendar, { start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75 }));
+      truncated ||= report.truncated;
+      const issues = [...new Set([...(item.calendar.warnings ?? []), ...report.warnings])];
+      imported.push({ id, label: item.label, kind: item.kind, demo: item.demo, importedAt: item.importedAt,
+        truncated: report.truncated, warnings: issues });
+      if (issues.length || report.truncated) warnings.push(`${item.label}：${report.truncated ? '未完整展开' : '有日历警告'}${issues.length ? `（${issues[0]}）` : ''}`);
     }
     for (const item of Object.values(saved)) {
-      if (item.start != null ? item.start < end && (item.end ?? item.start + 1) > start : item.date >= from && item.date <= through) entries.push(item);
+      if (item.start != null ? item.start < end && Math.max(item.end ?? item.start, item.start + 1) > start : item.date >= from && item.date <= through) entries.push(item);
     }
     entries.sort((a, b) => (a.start ?? localMidnight(a.date)) - (b.start ?? localMidnight(b.date)));
-    return { from, through, timezone: 'Asia/Shanghai', imported, entries, truncated: report.truncated,
-      warnings: [...new Set([...storageIssues.values(), ...report.warnings])].slice(0, 20) };
+    return { from, through, timezone: 'Asia/Shanghai', imported, entries, truncated, warnings };
   }
   function importCalendar({ kind, source, text, demo = false }) {
     if (!localKinds.has(kind)) throw new CampusInputError('请选择课程或考试');
-    if (demo) { source = `示例${kind === 'course' ? '课表' : '考试'}（测试数据）`; text = demoText(); }
+    if (demo) { kind = 'course'; source = '示例课表（测试数据）'; text = demoText(); }
     if (typeof source !== 'string' || !source.trim() || source.length > 160) throw new CampusInputError('来源名称须为 1–160 字');
     if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_ICS) throw new CampusInputError('ICS 文件最大 1 MiB');
     const label = source.trim();
@@ -68,20 +74,27 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const next = { ...schedule, [id]: { label, kind, demo, calendar, importedAt: now() } };
     write('schedule', next);
     schedule = next;
+    recommendationAgenda = undefined;
     return { id, label, kind, demo, seriesCount: calendar.series.length, warnings: calendar.warnings ?? [] };
   }
   function forgetCalendar({ id }) {
     if (typeof id !== 'string' || !Object.hasOwn(schedule, id)) throw new CampusInputError('找不到该导入来源');
     const { [id]: removed, ...next } = schedule;
     write('schedule', next); schedule = next;
+    recommendationAgenda = undefined;
     return { label: removed.label };
   }
   function queryFeed(options = {}) {
-    const nowMs = now();
-    const from = shDate(nowMs), through = shDate(nowMs + 30 * DAY);
+    const from = shDate(now());
+    if (options.sort === 'recommended' && recommendationAgenda?.from !== from) {
+      recommendationAgenda = agenda({ from, through: shDate(localMidnight(from) + 30 * DAY) });
+    }
+    const coverage = options.sort === 'recommended' ? recommendationAgenda : null;
     const interests = Array.isArray(options.interests) ? options.interests.slice(0, 12).map(x => String(x).slice(0, 64)) : [];
     const result = feed.query({ source: options.source, keyword: options.keyword, sort: options.sort, interests,
-      agenda: options.sort === 'recommended' ? agenda({ from, through }).entries : [] });
+      agenda: coverage?.entries, agendaCoverage: coverage ? {
+        ...range(coverage.from, coverage.through), complete: coverage.imported.length > 0 && !coverage.truncated && !coverage.warnings.length,
+      } : undefined });
     return { ...result, items: result.items.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
   function saveEvent({ id, action = 'save' }) {
@@ -90,6 +103,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (!Object.hasOwn(saved, id)) return { status: 'not_saved', id };
       const { [id]: event, ...next } = saved;
       write('saved', next); saved = next;
+      recommendationAgenda = undefined;
       return { status: 'removed', event };
     }
     if (Object.hasOwn(saved, id)) return { status: 'already_saved', event: saved[id] };
@@ -100,6 +114,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       time: item.time ?? null, start: item.start ?? null, end: item.end ?? null, location: item.location ?? '', url: item.url ?? null };
     const next = { ...saved, [id]: event };
     write('saved', next); saved = next;
+    recommendationAgenda = undefined;
     return { status: 'saved', event, note: '仅保存到本地日程，未报名' };
   }
   return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, refresh: options => feed.refresh(options),
