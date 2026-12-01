@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "code": "PHYS1008B+",
+  "name": "大学物理-基础实验B进阶",
+  "kind": "basic",
+  "has_resources": true,
+  "resources": [
+    {
+      "id": "mp-phys-lab-report",
+      "type": "study",
+      "title": "大学物理实验报告模板",
+      "locations": [
+        {
+          "source_id": "example-lab",
+          "page_url": "https://example.com/physics-lab",
+          "download_url": "https://example.com/physics-lab/template.pdf",
+          "access": "public"
+        }
+      ]
+    }
+  ]
+}

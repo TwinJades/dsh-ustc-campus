@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "code": "001046",
+  "name": "数值分析",
+  "kind": "professional",
+  "tags": ["math"],
+  "has_resources": true,
+  "verified_at": "2026-11-18",
+  "resources": [
+    {
+      "id": "mp-uexam-001046-2026-final-815d38",
+      "type": "exams",
+      "title": "数值分析 2026 期末",
+      "verified_at": "2026-11-18",
+      "notes": "公开试卷合集站点；仅供学习参考。",
+      "locations": [
+        {
+          "source_id": "ustc-math-exam",
+          "page_url": "https://ustcmathexam.github.io/AMCM/",
+          "download_url": "https://ustcmathexam.github.io/USTC/2026NumAnalfinal.pdf",
+          "access": "public",
+          "license_note": "试卷权利归命题/授课教师，未见逐份再分发许可。",
+          "attribution": "USTC数学/物理课程往年试卷（学生运营站点）"
+        }
+      ]
+    },
+    {
+      "id": "mp-uexam-001046-2026-final-unsafe",
+      "type": "exams",
+      "title": "数值分析 2026 期末（不安全下载链接）",
+      "verified_at": "2026-11-18",
+      "notes": "下载链接为 javascript:，但目录页可用。",
+      "locations": [
+        {
+          "source_id": "unsafe-source",
+          "page_url": "https://ustcmathexam.github.io/AMCM/",
+          "download_url": "javascript:alert(1)",
+          "access": "public",
+          "license_note": null,
+          "attribution": "测试来源"
+        }
+      ]
+    },
+    {
+      "id": "mp-uexam-001046-2026-final-no-safe-url",
+      "type": "exams",
+      "title": "数值分析 无安全链接资料",
+      "locations": [
+        {
+          "source_id": "unsafe-only",
+          "page_url": null,
+          "download_url": "data:text/html,<script>alert(1)</script>",
+          "access": "public"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "courses": [
+    { "code": "001046", "name": "数值分析", "has_resources": true },
+    { "code": "MATH3014", "name": "数值分析进阶", "has_resources": false },
+    { "code": "PHYS1008B+", "name": "大学物理-基础实验B进阶", "has_resources": true },
+    { "code": "000001", "name": "无资料课", "has_resources": false }
+  ]
+}

@@ -1,0 +1,5 @@
+- insert:
+    - id: ustc-campus
+      name: dsh-ustc-campus
+    - id: ustc-campus-tools
+      name: dsh-ustc-campus/tools

@@ -1,0 +1,20 @@
+{
+  "name": "dsh-ustc-campus",
+  "version": "0.1.0",
+  "description": "非官方科大校园工作台：在 DeepSeek Harness 查看本地课表、资讯与课程资料",
+  "type": "module",
+  "engines": { "node": ">=22", "dsh": ">=0.2.2-rc.2 <0.3.0" },
+  "exports": { ".": "./src/host.mjs", "./tools": "./src/tools.mjs", "./client": "./dist/client.js", "./package.json": "./package.json" },
+  "files": ["cordis.patch.yml", "src/*.mjs", "dist/client.js", "demo/demo.ics", "third_party/"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar"] }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test:campus": "node --test test/*.test.mjs",
+    "smoke:upstreams": "node scripts/upstreams.mjs"
+  },
+  "dependencies": { "cheerio": "1.1.2", "ical.js": "2.2.1" },
+  "devDependencies": { "esbuild": "0.25.12" }
+}
