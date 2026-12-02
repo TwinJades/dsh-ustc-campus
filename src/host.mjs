@@ -62,7 +62,7 @@ export function apply(ctx) {
   const transit = createCampusTransit();
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
-  let youthCache;
+  const youthWeeks = new Map();
   let accountEpoch = 0;
   function invalidateAccountData() {
     accountEpoch++;
@@ -70,17 +70,21 @@ export function apply(ctx) {
     accountSignal = new AbortController();
     schoolWeeks.clear();
     examWeeks.clear();
-    youthCache = undefined;
+    youthWeeks.clear();
     bbActions.clear();
     libraryApprovals.clear();
   }
-  function youthAgenda(refresh=false) {
-    if (!refresh && youthCache && Date.now() - youthCache.at < 5 * 60_000) return youthCache.request;
-    const entry = { at: Date.now(), request: youth.read().then(result => {
-      if (youthCache === entry && !result.complete) youthCache = undefined;
+  function youthAgenda(from, through, refresh=false) {
+    const key = `${from}/${through}`;
+    const cached = youthWeeks.get(key);
+    if (cached && (!cached.finished || (!refresh && Date.now() - cached.at < 5 * 60_000))) return cached.request;
+    if (youthWeeks.size >= 8) youthWeeks.delete(youthWeeks.keys().next().value);
+    const entry = { at: Date.now(), finished:false, request: youth.read({from,through}).then(result => {
+      entry.finished = true;
+      if (youthWeeks.get(key) === entry && !result.complete) youthWeeks.delete(key);
       return result;
     }) };
-    youthCache = entry;
+    youthWeeks.set(key,entry);
     return entry.request;
   }
   const schoolWeeks = new Map();
@@ -119,7 +123,7 @@ export function apply(ctx) {
       const schoolData=await schoolWeek(data.from,data.through,data.refreshSchool===true);
       const secondary = {state:schoolData.state==='ok'?'pending':'not_connected',complete:false,entries:[]};
       const [enrollment, examData] = data.includeYouth === true && schoolData.state==='ok'
-        ? await Promise.all([youthAgenda(data.refreshYouth===true),examWeek(data.from,data.through,data.refreshYouth===true)])
+        ? await Promise.all([youthAgenda(data.from,data.through,data.refreshYouth===true),examWeek(data.from,data.through,data.refreshYouth===true)])
         : [secondary,secondary];
       if (epoch !== accountEpoch) {
         const unavailable={state:'not_connected',complete:false};
@@ -127,13 +131,13 @@ export function apply(ctx) {
       }
       const schoolEntries=[...schoolData.schoolEntries,...examData.entries,...(enrollment.state==='ok' ? enrollment.entries : [])];
       const merged=schoolEntries.length ? campus.agenda(data,{schoolEntries}) : local;
-      return {...merged, school:{state:schoolData.state,complete:schoolData.complete}, exams:{state:examData.state,complete:examData.complete}, youth:{state:enrollment.state,complete:enrollment.complete}};
+      return {...merged, school:{state:schoolData.state,complete:schoolData.complete}, exams:{state:examData.state,complete:examData.complete}, youth:{state:enrollment.state,complete:enrollment.complete,verifiedCount:enrollment.entries.length}};
     }
     if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth)_/.test(data.id)) {
       const epoch = accountEpoch;
       localMidnight(data.date);
       const rows=await schoolWeek(data.date,data.date);
-      const enrollment=data.id.startsWith('youth_') ? await youthAgenda() : {entries:[]};
+      const enrollment=data.id.startsWith('youth_') ? await youthAgenda(data.date,data.date) : {entries:[]};
       const examData=rows.state==='ok' && data.id.startsWith('school_') && !rows.schoolEntries.some(row=>row.id===data.id) ? await examWeek(data.date,data.date,false) : {entries:[]};
       if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新打开日程');
       return campus.mutateItem(data,{schoolEntries:[...rows.schoolEntries,...examData.entries,...enrollment.entries],includeSchool:true});
@@ -142,7 +146,7 @@ export function apply(ctx) {
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
     if(op==='school-logout') { invalidateAccountData(); return school.logout(); }
     if(op==='school-login') {
-      if(data.manual===true) invalidateAccountData();
+      if(data.manual===true && school.status().state!=='pending') invalidateAccountData();
       return school.login({manual:data.manual===true});
     }
     if(op==='school-credentials-save') {

@@ -14,7 +14,9 @@
  *     registered CAS service used by the platform's own login page;
  *   - `cas/client/checkSsoLogin` exchanges a CAS ticket over GET;
  *   - `item/scParticipateItem/list` is the enrolled list, filtered by the
- *     token on the server side.
+ *     token on the server side;
+ *   - `item/scItem/queryById` confirms the viewer's enrollment when the
+ *     listing does not carry an explicit registration flag.
  * The names and envelope were cross-checked against pyustc v1.2.1 and the
  * platform's own browser bundle; no upstream source is copied here.
  *
@@ -45,6 +47,8 @@ const MAX_BODY_CHARS = 2_000_000;
 const MAX_RESPONSE_ROWS = 5_000;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_PAGES = 4;
+const MAX_DETAIL_CHECKS = 12;
+const DETAIL_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_TOTAL = 2_000;
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_TICKET_CHARS = 512;
@@ -353,20 +357,15 @@ async function obtainToken(context, options) {
   }
 }
 
-async function listPage(context, token, pageNo, pageSize, options) {
+async function youthQuery(context, token, operation, payload, options) {
   const timestamp = clockValue(options.now);
   const params = new URLSearchParams();
   params.set('_t', String(timestamp));
-  params.set('requestParams', encryptEnvelope({
-    queryCatelog: 0,
-    pageNo,
-    pageSize,
-    _t: timestamp
-  }, token));
+  params.set('requestParams', encryptEnvelope({ ...payload, _t: timestamp }, token));
 
   let response;
   try {
-    response = await context.request.get(`${API_BASE}item/scParticipateItem/list?${params}`, {
+    response = await context.request.get(`${API_BASE}${operation}?${params}`, {
       timeout: options.timeout,
       maxRedirects: 0,
       failOnStatusCode: false,
@@ -412,12 +411,18 @@ async function listPage(context, token, pageNo, pageSize, options) {
       : { kind: 'failure' };
   }
 
-  const resultValue = body.result;
-  if (!resultValue || typeof resultValue !== 'object' || Array.isArray(resultValue)) {
-    return { kind: 'failure' };
-  }
-  const records = resultValue.records;
-  const total = Number(resultValue.total);
+  const value = body.result;
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? { kind: 'ok', value } : { kind: 'failure' };
+}
+
+async function listPage(context, token, pageNo, pageSize, options) {
+  const response = await youthQuery(context, token, 'item/scParticipateItem/list', {
+    queryCatelog: 0, pageNo, pageSize
+  }, options);
+  if (response.kind !== 'ok') return response;
+  const { records, total: rawTotal } = response.value;
+  const total = typeof rawTotal === 'string' && /^\d+$/.test(rawTotal) ? Number(rawTotal) : rawTotal;
   if (!Array.isArray(records) || records.length > MAX_RESPONSE_ROWS) {
     return { kind: 'failure' };
   }
@@ -456,6 +461,14 @@ function locationOf(record) {
   return cleanText(place.name, 300) || cleanText(place.address, 300);
 }
 
+function registration(record) {
+  switch (record?.booleanRegistration) {
+    case 1: case '1': return true;
+    case 0: case '0': return false;
+    default: return null;
+  }
+}
+
 function enrolledRow(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
 
@@ -463,9 +476,7 @@ function enrolledRow(record) {
   const title = cleanText(record.itemName ?? record.title, 200);
   if (!id || !title) return null;
 
-  // The official client displays “已报名” only for this per-viewer flag.
-  // The endpoint name and row presence are not evidence of registration.
-  if (record.booleanRegistration !== 1 && record.booleanRegistration !== '1') return null;
+  if (registration(record) !== true) return null;
 
   const start = localTime(record.st ?? record.startTime);
   const end = localTime(record.et ?? record.endTime);
@@ -506,6 +517,8 @@ function sortRows(rows) {
  * @param {number} [options.pageSize] 1..100, default 50
  * @param {number} [options.maxPages] 1..10, default 4
  * @param {number} [options.maxTotal] safety cap for upstream `total`
+ * @param {string} [options.from] inclusive Shanghai date of the first requested day
+ * @param {string} [options.through] inclusive Shanghai date of the last requested day
  * @returns {Promise<{state:'ok'|'empty'|'not_connected'|'failure',entries:object[],complete:boolean}>}
  */
 export async function readEnrolled({
@@ -514,7 +527,9 @@ export async function readEnrolled({
   requestTimeoutMs = DEFAULT_TIMEOUT_MS,
   pageSize = DEFAULT_PAGE_SIZE,
   maxPages = DEFAULT_MAX_PAGES,
-  maxTotal = DEFAULT_MAX_TOTAL
+  maxTotal = DEFAULT_MAX_TOTAL,
+  from,
+  through
 } = {}) {
   const options = {
     now: typeof now === 'function' ? now : Date.now,
@@ -539,11 +554,13 @@ export async function readEnrolled({
     return result('failure');
   }
 
+  const detailOptions = { ...options, timeout: Math.min(options.timeout, DETAIL_TIMEOUT_MS) };
   const entries = [];
   const seen = new Set();
   let total = null;
   let complete = true;
   let page = 1;
+  let detailChecks = 0;
 
   while (page <= options.maxPages) {
     let pageResult;
@@ -554,10 +571,8 @@ export async function readEnrolled({
     }
 
     if (pageResult.kind !== 'page') {
-      if (page === 1) {
-        return result(pageResult.kind === 'not_connected' ? 'not_connected' : 'failure');
-      }
-      return result('ok', sortRows(entries), false);
+      if (entries.length > 0) return result('ok', sortRows(entries), false);
+      return result(pageResult.kind === 'not_connected' ? 'not_connected' : 'failure');
     }
 
     if (total === null) {
@@ -567,19 +582,28 @@ export async function readEnrolled({
       complete = false;
     }
 
-    for (const record of pageResult.records) {
-      const row = enrolledRow(record);
-      if (!row) {
-        complete = false;
-        continue;
+    for (let record of pageResult.records) {
+      const id = cleanId(record?.id ?? record?.itemId);
+      if (!id || seen.has(id)) { complete = false; continue; }
+      seen.add(id);
+      const start = localTime(record.st ?? record.startTime);
+      if (start && ((from && start.date < from) || (through && start.date > through))) continue;
+      if (registration(record) === false) continue;
+      if (registration(record) == null && detailChecks < MAX_DETAIL_CHECKS) {
+        detailChecks += 1;
+        const detail = await youthQuery(context, token, 'item/scItem/queryById', {id}, detailOptions);
+        if (detail.kind === 'ok' && cleanId(detail.value.id) === id && registration(detail.value) !== null) {
+          record = { ...record, ...detail.value };
+        }
       }
-      if (seen.has(row.id)) continue;
-      seen.add(row.id);
+      if (registration(record) === false) continue;
+      const row = enrolledRow(record);
+      if (!row) { complete = false; continue; }
+      if ((from && row.date < from) || (through && row.date > through)) continue;
       entries.push(row);
-      if (entries.length > options.maxTotal) return result('failure');
     }
 
-    if (pageResult.records.length === 0 || page * options.pageSize >= total) break;
+    if (seen.size >= total || !pageResult.records.length) break;
     if (page >= options.maxPages) {
       complete = false;
       break;
@@ -587,11 +611,9 @@ export async function readEnrolled({
     page += 1;
   }
 
-  if (total === 0) {
-    return entries.length === 0 ? result('empty') : result('failure');
-  }
-  if (entries.length === 0) return result('failure');
-  if (total !== null && entries.length !== total) complete = false;
+  complete &&= seen.size === total;
+  if (total === 0) return complete ? result('empty') : result('failure');
+  if (entries.length === 0 && !complete) return result('failure');
   return result('ok', sortRows(entries), complete);
 }
 
@@ -623,12 +645,12 @@ function notConnectedError(error) {
 export function createYouth({ withSchoolContext, acquireContext, ...options } = {}) {
   if (typeof withSchoolContext === 'function') {
     return Object.freeze({
-      async read() {
+      async read({ from, through } = {}) {
         let captured = null;
         try {
           const returned = await withSchoolContext(async context => {
             captured = context
-              ? await readEnrolled({ context, ...options })
+              ? await readEnrolled({ context, ...options, from, through })
               : result('not_connected');
             return captured;
           });
@@ -647,7 +669,7 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
   }
 
   return Object.freeze({
-    async read() {
+    async read({ from, through } = {}) {
       let context;
       try {
         context = await acquireContext();
@@ -655,7 +677,7 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
         return result(notConnectedError(error) ? 'not_connected' : 'failure');
       }
       if (!context) return result('not_connected');
-      return readEnrolled({ context, ...options });
+      return readEnrolled({ context, ...options, from, through });
     }
   });
 }

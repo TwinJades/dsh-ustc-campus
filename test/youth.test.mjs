@@ -72,7 +72,7 @@ function contextWith(handler) {
   return { context, calls };
 }
 
-function connectedHandler({ records = [], total = records.length, onPage = null } = {}) {
+function connectedHandler({ records = [], total = records.length, onPage = null, details = {} } = {}) {
   return call => {
     const url = new URL(call.url);
     if (url.hostname === 'passport.ustc.edu.cn') {
@@ -99,6 +99,11 @@ function connectedHandler({ records = [], total = records.length, onPage = null 
       return reply(call.url, {
         body: { success: true, result: { records, total } }
       });
+    }
+    if (url.pathname.endsWith('/item/scItem/queryById')) {
+      const { payload } = envelopeOf(call);
+      assert.equal(payload._t, NOW);
+      return reply(call.url, { body: { success: true, result: details[payload.id] ?? {} } });
     }
     assert.fail(`unexpected request ${call.url}`);
   };
@@ -386,6 +391,30 @@ test('a populated participation response never counts rows without affirmative e
   const row={id:A_ID,itemName:'未确认的合成活动',st:'2025-12-21 19:00:00',et:'2025-12-21 20:00:00'};
   const {context}=contextWith(connectedHandler({records:[row,{...row,id:B_ID,booleanRegistration:0}]}));
   assert.deepEqual(await readEnrolled({context,now:()=>NOW}), {state:'failure',entries:[],complete:false});
+});
+
+test('verifies only relevant ambiguous activities against their own official detail', async () => {
+  const date = '2025-12-21';
+  const row = {id:A_ID,itemName:'本人活动',st:`${date} 19:00:00`,et:`${date} 20:00:00`};
+  const old = {...row,id:B_ID,st:'2025-12-01 19:00:00',et:'2025-12-01 20:00:00'};
+  const other = {...row,id:'other',booleanRegistration:0};
+  const {context,calls}=contextWith(connectedHandler({records:[old,row,other],details:{[A_ID]:{id:A_ID,booleanRegistration:1}}}));
+  const output = await readEnrolled({context,now:()=>NOW,from:date,through:date});
+  assert.equal(output.complete,true);
+  assert.deepEqual(output.entries.map(entry=>entry.id),[`youth_${A_ID}`]);
+  assert.deepEqual(calls.filter(call=>call.url.includes('/queryById')).map(call=>envelopeOf(call).payload.id),[A_ID]);
+
+  const disjoint=contextWith(connectedHandler({records:[old]}));
+  assert.deepEqual(await readEnrolled({context:disjoint.context,now:()=>NOW,from:date,through:date}),{state:'ok',entries:[],complete:true});
+  assert.ok(!disjoint.calls.some(call=>call.url.includes('/queryById')));
+});
+
+test('does not treat a mismatched detail or contradictory total as proof', async () => {
+  const row={id:A_ID,itemName:'未核实活动',st:'2025-12-21 19:00:00',et:'2025-12-21 20:00:00'};
+  for(const inputs of [{records:[row],details:{[A_ID]:{id:B_ID,booleanRegistration:1}}},{records:[row],total:0}]) {
+    const {context}=contextWith(connectedHandler(inputs));
+    assert.deepEqual(await readEnrolled({context,now:()=>NOW}),{state:'failure',entries:[],complete:false});
+  }
 });
 
 test('an upstream total that looks like an all-school dump is refused before reading rows', async () => {

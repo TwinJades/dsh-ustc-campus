@@ -68,10 +68,12 @@ function mount(root) {
   schoolStatus.className = 'campus-school-status';
   let schoolTimer;
   const schoolButtons = row();
-  school.append(el('p','保存后在后台登录，不弹出教务窗口。密码只存本机 Windows 凭据管理器。','campus-muted'),schoolStatus);
+  school.append(el('p','学校浏览器平时最小化。遇到验证时可从任务栏打开。密码只存本机 Windows 凭据管理器。','campus-muted'),schoolStatus);
   const showSchool = result => {
     schoolStatus.dataset.state = result.state;
     avatar.dataset.state = result.state;
+    avatar.title = result.reason==='mfa' ? '学校账号：需要本人验证' : '学校账号';
+    showVerification.hidden = result.state!=='pending' || result.reason!=='mfa';
     let stateLabel = { connected:'已登录', pending:'等候本人登录', expired:'登录已失效', signed_out:'未登录', unavailable:'暂无法核对', unknown:'尚未核对' }[result.state];
     if (result.state === 'pending' && result.reason === 'auto') stateLabel = '正在后台登录';
     else if (result.reason === 'mfa') stateLabel = '需要本人验证';
@@ -79,24 +81,30 @@ function mount(root) {
   };
   const signIn = manual => task(schoolStatus, async () => {
     loginSchool.disabled = true;
+    showVerification.disabled = true;
     schoolStatus.textContent = '正在连接学校…';
     try {
       const state = await call('school-login',{manual});
       showSchool(state);
       watchSchool(state.state);
       if(state.state==='connected') await loadAgenda(true);
-    } finally { loginSchool.disabled = false; }
+    } finally { loginSchool.disabled = false; showVerification.disabled = false; }
   });
   function watchSchool(state) {
     if(state!=='pending' || schoolTimer) return;
     schoolTimer=setInterval(()=>void task(schoolStatus,async()=>{
       const status=await call('school-status');
+      const needsVerification=status.state==='pending' && status.reason==='mfa';
+      if (needsVerification && showVerification.hidden) agendaStatus.append(' · 学校需要本人验证，请从任务栏打开学校浏览器');
       showSchool(status);
       if(status.state==='pending') return;
       clearInterval(schoolTimer); schoolTimer=undefined;
       if(status.state==='connected') await loadAgenda(true);
     }),2000);
   }
+  const showVerification = button('打开学校验证',()=>signIn(true));
+  showVerification.hidden = true;
+  school.append(showVerification);
   const loginSchool = button('在学校网页手动登录',()=>signIn(true));
   loginSchool.hidden=true;
   schoolButtons.append(loginSchool, button('重新核对状态', () => task(schoolStatus, async () => {
@@ -242,14 +250,21 @@ function mount(root) {
     const missing = [...(!has('course') && !data.school ? ['尚未导入课表'] : []), ...(!has('exam') && (!data.exams || data.exams.state==='not_connected') ? ['尚未导入考试'] : [])];
     agendaStatus.textContent = [`${data.from} 至 ${data.through} · ${data.entries.length} 项`, ...missing,
       ...(data.truncated ? ['安排未完整展开，请勿视为完整课表'] : []), ...(data.warnings ?? [])].join(' · ');
-    if (data.school?.state==='pending') { agendaStatus.append(' · 正在重新登录学校'); watchSchool('pending'); }
+    if (data.school?.state==='pending') {
+      agendaStatus.append(avatar.title.includes('本人验证') ? ' · 请从任务栏打开学校浏览器，完成本人验证' : ' · 正在重新登录学校');
+      watchSchool('pending');
+    }
     else if (data.school?.state==='expired') agendaStatus.append(' · 学校登录已失效，点右上角学校账号重新登录');
     else if (data.school?.state==='signed_out') agendaStatus.append(' · 登录学校账号后同步教务课表');
     else if (data.school && (data.school.state!=='ok' || !data.school.complete)) agendaStatus.append(' · 学校课表未完整同步');
     if(data.exams?.state==='unavailable' || (['ok','empty'].includes(data.exams?.state) && !data.exams.complete)) agendaStatus.append(' · 官方考试安排未完整同步');
     if(data.youth?.state==='failure') agendaStatus.append(' · 本人二课未能同步，不代表没有报名');
-    else if(data.school?.state==='ok' && data.youth?.state==='not_connected') agendaStatus.append(' · 青春科大尚未认证');
-    else if(data.youth?.state==='ok' && !data.youth.complete) agendaStatus.append(' · 二课记录未完整同步');
+    else if(data.youth?.state==='not_connected') agendaStatus.append(data.school?.state==='ok' ? ' · 青春科大尚未认证' : ' · 登录学校账号后可同步本人二课');
+    else if(data.youth?.state==='empty') agendaStatus.append(' · 青春科大未返回本人报名记录');
+    else if(data.youth?.state==='ok') {
+      const inWeek=data.entries.filter(item=>item.id.startsWith('youth_')).length;
+      agendaStatus.append(` · 本周二课：核对 ${data.youth.verifiedCount} 项，显示 ${inWeek} 项${data.youth.complete?'':'（同步不完整）'}`);
+    }
     if(data.youth?.state==='pending' && !includeYouth) {
       agendaStatus.append(' · 正在同步本人二课');
       void loadAgenda(false,true,refreshSchool,id).catch(()=>{
@@ -267,7 +282,13 @@ function mount(root) {
     if (!data.entries.length && data.truncated) agendaStatus.append(' · 本周结果不完整');
     renderWeek(start,data.entries);
   }
-  agenda.append(link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login'));
+  const refreshYouthButton=button('同步本人二课',()=>task(agendaStatus,async()=>{
+    refreshYouthButton.disabled=true;
+    agendaStatus.textContent='正在核对本周已报名二课…';
+    try { await loadAgenda(false,true,true); }
+    finally { refreshYouthButton.disabled=false; }
+  }));
+  agenda.append(row(refreshYouthButton,link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login')));
   const bbDialog=el('dialog'); bbDialog.setAttribute('aria-label','BB 提交确认'); shell.append(bbDialog);
   const bbStatus=live(), bbList=el('div');
   bbDialog.append(el('h2','BB 提交确认'),el('p','核对作业与材料后，在 Windows 确认窗批准才会提交。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));

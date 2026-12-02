@@ -297,7 +297,8 @@ test('summary verifies read-only fixed paths and returns only derived counts', a
   assert.equal(summary.scheduleAvailable, true);
   assert.equal(summary.source, SCHOOL_SOURCE);
   assert.equal(launcher.launches.length, 1);
-  assert.equal(launcher.launches[0].options.headless, true);
+  assert.equal(launcher.launches[0].options.headless, false);
+  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
   assert.deepEqual(calls, [
     SCHOOL_SOURCE,
     `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
@@ -1386,7 +1387,7 @@ test('manual login never fills or reads a password field', async (t) => {
   await school.close();
 });
 
-test('saved sign-in submits once in a headless browser', async (t) => {
+test('saved sign-in submits once in a minimized browser', async (t) => {
   const dir = tempDir(t);
   const vault = fakeVault({ username: 'PB000002', password: 'saved-password' });
   const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
@@ -1395,7 +1396,8 @@ test('saved sign-in submits once in a headless browser', async (t) => {
 
   const pending = await school.login();
   assert.equal(pending.state, 'pending');
-  assert.equal(launcher.launches[0].options.headless, true);
+  assert.equal(launcher.launches[0].options.headless, false);
+  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
   await waitFor(async () => (await school.status()).state === 'connected', 'stored login did not connect');
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills, [
@@ -1416,7 +1418,7 @@ test('requesting silent login without saved credentials never opens a school win
   assert.equal(launcher.launches.length,0);
 });
 
-test('an initial silent sign-in that needs MFA stops and asks for manual login', async t => {
+test('initial sign-in keeps the browser available while MFA is pending', async t => {
   const dir = tempDir(t);
   const cas = fakeCasPage({afterSubmit:async()=>cas.setBody('请输入验证码')});
   const context = fakeContext({page:cas});
@@ -1424,17 +1426,17 @@ test('an initial silent sign-in that needs MFA stops and asks for manual login',
   const school = createSchool({dir,launcher,vault:fakeVault({username:'PB000002',password:'synthetic'}),pollIntervalMs:1,loginTimeoutMs:200});
   t.after(()=>school.close());
   assert.equal((await school.login()).reason,'auto');
-  await waitFor(()=>context.closed,'Headless session did not stop at MFA');
+  await waitFor(()=>school.status().reason==='mfa','Separate user verification was not announced');
   const after = school.status();
-  assert.equal(after.state,'signed_out');
-  assert.equal(after.reason,'mfa');
-  assert.match(after.message,/手动登录/);
+  assert.equal(after.state,'pending');
+  assert.equal(context.closed,false);
+  assert.match(after.message,/任务栏/);
   assert.equal(cas.clicks,1);
   assert.equal(launcher.launches.length,1);
-  assert.equal(launcher.launches[0].options.headless,true);
+  assert.equal(launcher.launches[0].options.headless,false);
 });
 
-test('an expired session reconnects once in a headless background window', async (t) => {
+test('an expired session reconnects once in a minimized browser', async (t) => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);
   const vault = fakeVault({ username: 'PB000003', password: 'auto-password' });
@@ -1451,7 +1453,8 @@ test('an expired session reconnects once in a headless background window', async
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000003', 'auto-password']);
   assert.equal(vault.state.reads, 1);
-  assert.equal(launcher.launches[1].options.headless, true);
+  assert.equal(launcher.launches[1].options.headless, false);
+  assert.ok(launcher.launches[1].options.args.includes('--start-minimized'));
   assert.equal(loginContext.closed, false, 'the reconnected context is retained');
 
   const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
@@ -1532,39 +1535,43 @@ test('a changed form action is never submitted to', async (t) => {
   await school.close();
 });
 
-test('MFA is never automated: background stops and a user login waits for the person', async (t) => {
+test('MFA hands off the same browser without submitting again and resumes after verification', async (t) => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);
   const vault = fakeVault({ username: 'PB000007', password: 'mfa-password' });
-  const autoCas = fakeCasPage({ afterSubmit: async () => autoCas.setBody('请输入验证码') });
-  const userCas = fakeCasPage({ afterSubmit: async () => userCas.setBody('请输入验证码') });
-  const autoContext = fakeContext({ page: autoCas, request: mockRequest() });
-  const userContext = fakeContext({ page: userCas, request: mockRequest() });
-  const launcher = makeLauncher({
-    context: (index) => {
-      if (index === 1) return autoContext;
-      if (index === 2) return userContext;
-      return expiredContext();
-    }
+  const cas = fakeCasPage({ afterSubmit: async () => cas.setBody('请输入验证码') });
+  const context = fakeContext({ page: cas, request: mockRequest() });
+  let windowState = 'normal';
+  const states = [];
+  let shown = 0;
+  cas.bringToFront = async () => { shown += 1; };
+  context.newCDPSession = async () => ({
+    async send(method, params) {
+      if (method === 'Browser.getWindowForTarget') return { windowId:1, bounds:{windowState} };
+      assert.equal(method,'Browser.setWindowBounds');
+      assert.equal(params.windowId,1);
+      states.push(windowState=params.bounds.windowState);
+    },
+    async detach() {}
   });
-  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+  const launcher = makeLauncher({context:index=>index===1?context:expiredContext()});
+  const school = createSchool({dir,launcher,vault,pollIntervalMs:1,loginTimeoutMs:500});
+  t.after(()=>school.close());
 
   await school.summary();
-  await waitFor(async () => {
-    const status = await school.status();
-    return status.state === 'expired' && status.reason === 'mfa';
-  }, 'background MFA did not stop');
-  assert.equal(autoCas.clicks, 1);
-  assert.equal(autoContext.closed, true);
-
-  const pending = await school.login({manual:true});
-  assert.equal(pending.state, 'pending');
-  assert.equal(pending.reason, 'auth');
-  assert.equal(userCas.clicks, 0, 'manual mode leaves the official form to the student');
-  assert.equal(userContext.closed, false, 'the window stays open for the user');
-  assert.equal(launcher.launches[2].options.headless, false);
-  await school.close();
-  assert.equal(userContext.closed, true);
+  await waitFor(()=>school.status().reason==='mfa','MFA handoff did not become available');
+  assert.equal(context.closed,false);
+  assert.deepEqual(states,['minimized']);
+  assert.equal(shown,0,'the verification page is not brought forward automatically');
+  assert.equal((await school.login({manual:true})).reason,'mfa');
+  assert.equal(shown,1);
+  assert.deepEqual(states,['minimized','normal']);
+  cas.advance(INFO_URL); // The user, not the plugin, completes the challenge.
+  await waitFor(()=>school.status().state==='connected','verified session did not connect');
+  assert.deepEqual(states,['minimized','normal','minimized']);
+  assert.equal(cas.clicks,1);
+  assert.deepEqual(cas.fills.map(entry=>entry.field),['username','password']);
+  assert.equal(launcher.launches.length,2,'showing verification must not relaunch the browser');
 });
 
 test('saving a different account is refused while the old session is live', async (t) => {
@@ -1663,7 +1670,8 @@ test('stored login follows the official unified-login anchor once and submits th
   assert.equal(cas.anchorClicks, 1, 'the official entry is followed once');
   assert.equal(cas.clicks, 1, 'the live-shaped form is submitted once');
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000011', 'entry-password']);
-  assert.equal(launcher.launches[0].options.headless, true);
+  assert.equal(launcher.launches[0].options.headless, false);
+  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
   await school.close();
 });
 

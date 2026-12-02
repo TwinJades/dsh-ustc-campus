@@ -166,7 +166,7 @@ function messageFor(state, reason) {
     case 'connected':
       return '已连接教务系统，可读取课表摘要。';
     case 'pending':
-      if (reason === 'mfa') return '请在打开的独立浏览器窗口完成学校的二次验证。';
+      if (reason === 'mfa') return '请从任务栏打开学校浏览器，或点「打开学校验证」，亲自完成二次验证。';
       if (reason === 'auto') return '正在使用已保存的凭据重新连接教务系统。';
       return '请在打开的独立浏览器窗口完成统一身份认证。';
     case 'expired':
@@ -274,6 +274,16 @@ async function defaultLauncher(profileDir, options) {
     }
   }
   throw new LaunchError('browser');
+}
+
+async function setSchoolWindowState(context, page, windowState) {
+  const cdp = await context.newCDPSession(page);
+  try {
+    const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+    if (bounds.windowState !== windowState) {
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+    }
+  } finally { await cdp.detach(); }
 }
 
 async function locatorCount(locator) {
@@ -815,22 +825,26 @@ export function createSchool({
     return autoTask;
   }
 
-  async function launch(headless) {
+  async function launch(mode) {
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     let context;
     try {
       context = await launcher(profileDir, {
-        headless,
+        headless: mode === 'cleanup',
         acceptDownloads: false,
         locale: 'zh-CN',
         timezoneId: 'Asia/Shanghai',
         viewport: { width: 1100, height: 780 },
-        args: ['--no-first-run', '--no-default-browser-check']
+        args: ['--no-first-run', '--no-default-browser-check', ...(mode === 'minimized' ? ['--start-minimized'] : [])]
       });
     } catch (error) {
       throw new LaunchError(error?.reason === 'network' ? 'network' : 'browser');
     }
     if (!context || typeof context.close !== 'function') throw new LaunchError('browser');
+    if (mode === 'minimized' && typeof context.newCDPSession === 'function') {
+      try { await setSchoolWindowState(context, await pickPage(context), 'minimized'); }
+      catch (error) { await closeQuietly(context); throw new LaunchError('browser'); }
+    }
     return context;
   }
 
@@ -1324,7 +1338,7 @@ export function createSchool({
   }
 
   async function runStoredLogin(session, credentials) {
-    const deadline = now() + autoMs;
+    let deadline = now() + autoMs;
     let submitted = false;
     let last = null;
     let formMisses = 0;
@@ -1346,8 +1360,20 @@ export function createSchool({
           saveUnavailable('origin');
           return;
         }
+        if (session.reason !== 'mfa' && (current.hostname === CAS_HOST || submitted && current.hostname !== JW_HOST)) {
+          const text = await pageBodyText(session.page);
+          if (CAS_BAD_CREDENTIALS.test(text) && submitted) {
+            saveNotConnected(Boolean(record?.connectedAt), 'credentials');
+            return;
+          }
+          if (CAS_MFA.test(text) && (submitted || !exactLoginUrl(current))) {
+            session.reason = 'mfa';
+            deadline = now() + loginMs;
+            credentials = null;
+          }
+        }
         if (current.hostname === JW_HOST) {
-          if (current.pathname === '/login' && !session.followedUnified) {
+          if (session.reason !== 'mfa' && current.pathname === '/login' && !session.followedUnified) {
             const followed = await followUnifiedLogin(session.page, current);
             if (closed || loggingOut || record?.credentialPause === true) return;
             if (followed.kind === 'clicked') {
@@ -1377,8 +1403,12 @@ export function createSchool({
           const inspected = await serialized(() => inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
           if (closed || loggingOut || record?.credentialPause === true) return;
           if (inspected.kind === 'connected') {
+            if (typeof session.context.newCDPSession === 'function') {
+              await setSchoolWindowState(session.context, session.page, 'minimized').catch(() => {});
+            }
+            if (closed || loggingOut || session.stopped) return;
             const saved = saveConnected(inspected);
-            if (!closed && saved.state === 'connected') retainSession(session);
+            if (saved.state === 'connected') retainSession(session);
             return;
           }
           if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
@@ -1389,19 +1419,7 @@ export function createSchool({
           await sleep(pollMs);
           continue;
         }
-        if (current.hostname !== CAS_HOST) {
-          // An official intermediate host (for example passport.ustc.edu.cn)
-          // is only followed by the browser's redirect chain; never filled.
-          last = 'timeout';
-          await sleep(pollMs);
-          continue;
-        }
-        if (!exactLoginUrl(current)) {
-          const text = await pageBodyText(session.page);
-          if (submitted && CAS_MFA.test(text)) {
-            saveNotConnected(Boolean(record?.connectedAt), 'mfa');
-            return;
-          }
+        if (session.reason === 'mfa' || !exactLoginUrl(current)) {
           last = 'timeout';
           await sleep(pollMs);
           continue;
@@ -1428,14 +1446,6 @@ export function createSchool({
             await sleep(pollMs);
             continue;
           }
-        }
-        const text = await pageBodyText(session.page);
-        if (submitted && CAS_MFA.test(text)) {
-          saveNotConnected(Boolean(record?.connectedAt), 'mfa');
-          return;
-        } else if (submitted && CAS_BAD_CREDENTIALS.test(text)) {
-          saveNotConnected(Boolean(record?.connectedAt), 'credentials');
-          return;
         }
         await sleep(pollMs);
       }
@@ -1472,7 +1482,7 @@ export function createSchool({
     let context;
     let page;
     try {
-      context = await launch(credentials !== null);
+      context = await launch(credentials ? 'minimized' : 'interactive');
       startingContext = context;
       if (closed || loggingOut) {
         await closeQuietly(context);
@@ -1524,7 +1534,16 @@ export function createSchool({
   async function login({manual = false} = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
     if (loggingOut) return view('signed_out', { reason: 'logout' });
-    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
+    if (activeLogin) {
+      const session = activeLogin;
+      if (manual && (session.reason === 'mfa' || session.reason === 'auth')) {
+        if (typeof session.context.newCDPSession === 'function') {
+          await setSchoolWindowState(session.context, session.page, 'normal');
+        }
+        await session.page.bringToFront?.();
+      }
+      return status();
+    }
     if (autoTask) return view('pending', { reason: 'auto' });
     if (live) return summary();
     if (loginStarting) return loginStarting;
@@ -1570,7 +1589,7 @@ export function createSchool({
 
       let context;
       try {
-        context = await launch(true);
+        context = await launch('minimized');
         verifyContext = context;
         if (closed) return view('unavailable', { reason: 'closed' });
         const result = await serialized(() => inspect(context, { priorConnected: Boolean(record?.connectedAt) }));
@@ -1662,7 +1681,7 @@ export function createSchool({
         if (live) {
           context = live.context;
         } else {
-          context = await launch(true);
+          context = await launch('minimized');
           verifyContext = context;
           temporary = true;
         }
@@ -1758,7 +1777,7 @@ export function createSchool({
     if (!existsSync(profileDir)) return true;
     let context;
     try {
-      context = await launch(true);
+      context = await launch('cleanup');
       verifyContext = context;
       if (closed) return false;
       if (typeof context.clearCookies !== 'function') return false;
