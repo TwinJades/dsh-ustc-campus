@@ -31,6 +31,7 @@ process.on('message', async ({type, value}) => {
       }
       process.send({type:'outcome', ...outcome, approvals, posts:fake.sim.posts});
     } else if (type === 'decision') decide(value);
+    else if (type === 'clock') Date.now = () => value;
   } catch (error) {
     process.send({type:'error', message:error.stack});
   }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -322,7 +323,8 @@ async function startWorker({dir, cleanup}) {
   return {
     next,
     send: (type, value) => child.send({type, value}),
-    async stop() { child.disconnect(); await exited; }
+    async stop() { child.disconnect(); await exited; },
+    async crash() { child.kill(); assert.deepEqual(await exited, [null, 'SIGTERM']); }
   };
 }
 
@@ -377,4 +379,36 @@ test('cancelling a shared BB approval lets another process request a new one', {
   b.send('decision', 'approved');
   assert.deepEqual(await bOutcome, {type:'outcome', state:'verified', approvals:1, posts:1});
   await Promise.all([a.stop(), b.stop()]);
+});
+
+test('a crashed BB confirmer blocks only until its approval lease expires', { timeout: 8_000 }, async (t) => {
+  const shared = workerDirectory(t);
+  const a = await startWorker(shared);
+  const prepared = a.next('prepared');
+  a.send('prepare');
+  const {preparationId} = await prepared;
+  const aWindow = a.next('window');
+  a.send('confirm');
+  await aWindow;
+  const journal = JSON.parse(readFileSync(join(shared.dir, 'bb-submissions.json'), 'utf8'));
+  const deadline = journal.jobs.find(job => job.id === preparationId).approval.expiresAt;
+  assert.ok(deadline > Date.now() && deadline <= Date.now() + 120_000);
+  await a.crash();
+
+  const b = await startWorker(shared);
+  const bPrepared = b.next('prepared');
+  b.send('prepare');
+  await bPrepared;
+  const blocked = b.next('outcome');
+  b.send('confirm');
+  assert.deepEqual(await blocked, {type:'outcome', code:'approval_pending', approvals:0, posts:0});
+
+  // Advance only the worker's clock, not the persisted lease or system time.
+  b.send('clock', deadline + 1);
+  const bWindow = b.next('window'), recovered = b.next('outcome');
+  b.send('confirm');
+  await bWindow;
+  b.send('decision', 'approved');
+  assert.deepEqual(await recovered, {type:'outcome', state:'verified', approvals:1, posts:1});
+  await b.stop();
 });
