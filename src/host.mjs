@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
@@ -12,6 +11,7 @@ import { createLibrarySpaces } from './library-spaces.mjs';
 import { createLibraryBooking } from './library-booking.mjs';
 import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
+import { approvalFailure, approvalText, createNativeApproval } from './native-approval.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
 
@@ -52,7 +52,8 @@ export function apply(ctx) {
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir) });
   const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
-  const bbActions=createBbActions({bb});
+  const approve = createNativeApproval();
+  const bbActions=createBbActions({bb,approve});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const grades = createGrades({withSchoolContext:school.withSchoolContext});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
@@ -60,10 +61,13 @@ export function apply(ctx) {
   const exams = createExams({withSchoolContext:school.withSchoolContext});
   const transit = createCampusTransit();
   const libraryApprovals = new Map();
+  let accountSignal = new AbortController();
   let youthCache;
   let accountEpoch = 0;
   function invalidateAccountData() {
     accountEpoch++;
+    accountSignal.abort();
+    accountSignal = new AbortController();
     schoolWeeks.clear();
     examWeeks.clear();
     youthCache = undefined;
@@ -108,7 +112,7 @@ export function apply(ctx) {
     });
     schoolWeeks.set(key,{at:Date.now(),request}); return request;
   }
-  async function dispatchOwner(op,data) {
+  async function dispatchOwner(op,data,signal) {
     if(op==='agenda') {
       const epoch = accountEpoch;
       const local=campus.agenda(data);
@@ -147,7 +151,7 @@ export function apply(ctx) {
       return result;
     }
     if(op==='bb-requests') return bbActions.list();
-    if(op==='bb-confirm') return bbActions.confirm(data);
+    if(op==='bb-request-approval') return bbActions.confirm(data,AbortSignal.any([signal,accountSignal.signal]));
     if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
@@ -160,18 +164,29 @@ export function apply(ctx) {
       const result=await libraryBooking.prepare(data);
       if (epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新准备预约');
       if (result.state!=='ready') return result;
-      const confirmation=randomUUID();
       for (const [id,item] of libraryApprovals) if(item.expiry<=Date.now()) libraryApprovals.delete(id);
-      libraryApprovals.set(result.planId,{confirmation,digest:result.digest,expiry:Date.parse(result.plan.expiresAt)});
-      return {...result,confirmation};
+      libraryApprovals.set(result.planId,{plan:result.plan,digest:result.digest,expiry:Date.parse(result.plan.expiresAt),busy:false});
+      return result;
     }
-    if(op==='library-booking-confirm') {
+    if(op==='library-booking-request-approval') {
       const approval=libraryApprovals.get(data.planId);
-      if(!approval || approval.expiry<=Date.now() || approval.confirmation!==data.confirmation || approval.digest!==data.digest) throw new CampusInputError('预约确认已失效，请重新核对时段和材料');
-      libraryApprovals.delete(data.planId);
-      return libraryBooking.confirm({planId:data.planId,digest:data.digest,authorized:true});
+      if(!approval || approval.busy || approval.expiry<=Date.now() || approval.digest!==data.digest) throw new CampusInputError('预约草稿不可确认，请重新核对时段和材料');
+      const approvalSignal=AbortSignal.any([signal,accountSignal.signal]);
+      const p=approval.plan;
+      approval.busy=true;
+      try {
+        const decision=await approve('library', [
+          `场地：西区图书馆 · ${approvalText(p.resource.devName)}`, `位置：${approvalText(p.resource.labName||'未提供')}`, `时段：${p.begin} 至 ${p.end}（北京时间）`,
+          `人数：${p.people}（含本人）`, `其他参加者：${p.participants.map(approvalText).join('、')||'无'}`, `用途：${approvalText(p.purpose)}`
+        ].join('\n'), approvalSignal);
+        if(decision!=='approved') throw new CampusInputError(approvalFailure(decision));
+        if(approvalSignal.aborted || libraryApprovals.get(data.planId)!==approval || approval.expiry<=Date.now()) throw new CampusInputError('确认已失效，没有提交');
+        libraryApprovals.delete(data.planId);
+        return await libraryBooking.confirm({planId:data.planId,digest:approval.digest,authorized:true},approvalSignal);
+      } finally { approval.busy=false; }
     }
     if(op==='library-booking-status') return libraryBooking.status({planId:data.planId});
+    if(op==='library-booking-reservations') return libraryBooking.reservations({date:data.date});
     if(op==='library-booking-unresolved') return libraryBooking.unresolved();
     return dispatch(campus,school,op,data);
   }
@@ -182,7 +197,7 @@ export function apply(ctx) {
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
-  ctx.effect(() => async () => { campus.close(); await school.close(); });
+  ctx.effect(() => async () => { accountSignal.abort(); campus.close(); await school.close(); });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
@@ -201,7 +216,7 @@ export function apply(ctx) {
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); }
         catch { throw new CampusInputError('无法解析 JSON 请求'); }
         if (!body || typeof body !== 'object' || (body.data != null && typeof body.data !== 'object')) throw new CampusInputError('请求格式无效');
-        const value = await dispatchOwner(body.op, body.data ?? {});
+        const value = await dispatchOwner(body.op, body.data ?? {}, request.signal);
         return Response.json({ value }, { headers });
       } catch (error) {
         if (error instanceof CampusInputError || error instanceof BbError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });

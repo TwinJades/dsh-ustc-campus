@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { BB_ORIGIN, BbError } from './bb.mjs';
+import { approvalFailure, approvalText } from './native-approval.mjs';
 
 const officialLogin = new URL('https://passport.ustc.edu.cn/login');
 const callback = new URL('/webapps/bb-SSOIntegrationDemo-BBLEARN/execute/authValidate/customLogin', BB_ORIGIN);
@@ -25,7 +26,7 @@ export async function openBbSession(context) {
   } finally { await page.close(); }
 }
 
-export function createBbActions({bb}) {
+export function createBbActions({bb, approve}) {
   const drafts=new Map();
   let generation=0;
   function prune() {
@@ -55,20 +56,28 @@ export function createBbActions({bb}) {
     try {
       row.preparation=await bb.prepareSubmission({...row.assignment,files,comment,resubmit,allowLate});
       if(epoch!==generation) throw new BbError('学校账号已切换，请重新准备。');
-      if(row.preparation.canExecute) row.confirmation=randomUUID();
     }
     finally { row.busy=false; }
     return view(row);
   }
-  async function confirm({id,sha256,confirmation}) {
+  async function confirm({id,sha256}, signal) {
     const row=item(id), p=row.preparation;
-    if(row.busy || !p || p.state!=='ready' || !p.canExecute || p.contentSha256!==sha256 || !row.confirmation || row.confirmation!==confirmation) {
-      throw new BbError('待确认的提交目标、材料或确认令牌不匹配');
+    if(row.busy || !p || p.state!=='ready' || !p.canExecute || p.contentSha256!==sha256) {
+      throw new BbError('待确认的提交目标或材料不匹配');
     }
-    row.confirmation=null;
+    const epoch=generation;
     row.busy=true;
-    try { row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:sha256,confirmedByUser:true}); return view(row); }
-    finally { row.busy=false; }
+    try {
+      const decision=await approve('bb', [
+        `作业：${approvalText(row.assignment.title)}`, `课程编号：${approvalText(row.assignment.courseId)}　作业编号：${approvalText(row.assignment.contentId)}`,
+        `操作：${p.resubmit?'重交':'首次提交'}　${p.allowLate?'允许迟交':'不允许迟交'}`, `截止：${approvalText(p.dueText)}`,
+        '', ...p.files.map(f=>`附件：${approvalText(f.filename)}（${f.sizeBytes} 字节）`), '', `附言：${approvalText(p.comment||'无')}`
+      ].join('\n'), signal);
+      if(decision!=='approved') throw new BbError(approvalFailure(decision));
+      if(signal?.aborted || epoch!==generation || drafts.get(id)!==row || Date.now()-row.created>TTL) throw new BbError('确认已失效，没有提交');
+      row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:sha256,confirmedByUser:true},signal);
+      return view(row);
+    } finally { row.busy=false; }
   }
   async function status(id) {
     const row=item(id);
@@ -81,7 +90,7 @@ export function createBbActions({bb}) {
   }
   return {
     request,prepare,confirm,status,
-    list:()=>{prune();return [...drafts.values()].map(row=>({...view(row),confirmation:row.confirmation??null}));},
+    list:()=>{prune();return [...drafts.values()].map(view);},
     clear:()=>{generation++;drafts.clear();}
   };
 }

@@ -270,7 +270,7 @@ function mount(root) {
   agenda.append(link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login'));
   const bbDialog=el('dialog'); bbDialog.setAttribute('aria-label','BB 提交确认'); shell.append(bbDialog);
   const bbStatus=live(), bbList=el('div');
-  bbDialog.append(el('h2','BB 提交确认'),el('p','只处理你要求的具体作业。核对作业与材料后，只有你点确认才会实际提交。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));
+  bbDialog.append(el('h2','BB 提交确认'),el('p','核对作业与材料后，在 Windows 确认窗批准才会提交。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));
   async function loadBbRequests() {
     const rows=await call('bb-requests');bbList.replaceChildren();
     if(!rows.length) bbList.append(el('p','没有待确认的请求。可先在聊天中要求提交一项具体 BB 作业。'));
@@ -309,8 +309,8 @@ function mount(root) {
       } else if(prepared.state==='ready' && !prepared.canExecute) {
         panel.append(el('p',prepared.deadlineKnown?'已过截止时间，当前未允许迟交。':'无法核实截止时间，不会提交。'));
       }
-      if(prepared.state==='ready'&&prepared.canExecute&&item.confirmation) {
-        const confirm=button('确认提交到 BB',event=>{if(!event.isTrusted)return;void task(bbStatus,async()=>{confirm.disabled=true;try{await call('bb-confirm',{id:item.id,sha256:prepared.contentSha256,confirmation:item.confirmation});await loadBbRequests();}finally{confirm.disabled=false;}});});panel.append(confirm);
+      if(prepared.state==='ready'&&prepared.canExecute) {
+        const confirm=button('打开 Windows 提交确认',()=>task(bbStatus,async()=>{confirm.disabled=true;try{await call('bb-request-approval',{id:item.id,sha256:prepared.contentSha256});await loadBbRequests();}finally{confirm.disabled=false;}}));panel.append(confirm);
       }
       if(prepared.state==='uncertain') panel.append(button('只读核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
     }
@@ -332,14 +332,14 @@ function mount(root) {
       if(p.participants.length) libraryReview.append(el('p',`参与人账号：${p.participants.join('、')}`));
     }
     if(result.reservation) libraryReview.append(el('p',`已在本人预约列表读到记录：${result.reservation.id}。审核或生效状态以校方为准。`));
-    if(result.state==='ready' && result.confirmation) {
-      const confirm=button('确认向图书馆提交预约',event=>{
-        if(!event.isTrusted) return;
+    if(result.state==='ready' && result.planId && result.digest) {
+      const confirm=button('打开 Windows 预约确认',()=>{
         confirm.disabled=true;
         void task(libraryStatus,async()=>{
-          try { showBooking(await call('library-booking-confirm',{planId:result.planId,digest:result.digest,confirmation:result.confirmation})); }
+          try { showBooking(await call('library-booking-request-approval',{planId:result.planId,digest:result.digest})); }
           catch(error) {
-            libraryReview.replaceChildren(el('p','未取得预约结果。请先只读核对，不要重复提交。'),button('只读核对预约',()=>checkBooking(result.planId)));
+            if(lifetime.signal.aborted)return;
+            confirm.disabled=false;
             throw error;
           }
         });
@@ -390,11 +390,22 @@ function mount(root) {
       libraryKind.replaceChildren(...result.items.map(x=>new Option(x.kindName,String(x.kindId))));
       searchRooms.disabled=!result.items.length;
     });
+    const officialList=el('div');
+    libraryHistory.append(button('查询该日本人官方预约',()=>task(libraryStatus,async()=>{
+      const result=await call('library-booking-reservations',{date:libraryDate.value});
+      officialList.replaceChildren(el('p',result.message??(result.items.length?`${result.date} · 图书馆官方预约记录`:`${result.date} · 校方未返回预约记录`)));
+      for(const x of result.items) {
+        const spaces=x.resources.map(r=>[r.labName,r.devName||r.roomName].filter(Boolean).join(' ')).filter(Boolean).join('、');
+        const status=typeof x.status==='number'?`校方状态码 ${x.status}`:(x.status??'状态未公布');
+        officialList.append(el('p',[spaces,x.begin,x.end,status,`记录编号 ${x.id}`].filter(Boolean).join(' · ')));
+      }
+    })),officialList);
+    const unresolvedList=el('div');
     libraryHistory.append(button('查看待核实预约',()=>task(libraryStatus,async()=>{
       const result=await call('library-booking-unresolved');
-      libraryHistory.replaceChildren(el('p',result.message??(result.items.length?'待核实预约':'没有待核实预约')));
-      for(const x of result.items) libraryHistory.append(button(`${x.resource.devName||'学习空间'} · ${x.begin} · 核对`,()=>checkBooking(x.planId)));
-    })));
+      unresolvedList.replaceChildren(el('p',result.message??(result.items.length?'待核实预约':'没有待核实预约')));
+      for(const x of result.items) unresolvedList.append(button(`${x.resource.devName||'学习空间'} · ${x.begin} · 核对`,()=>checkBooking(x.planId)));
+    })),unresolvedList);
   }));
   const refreshAgenda = () => task(agendaStatus, loadAgenda);
   const currentWeek = button('回到本周', () => { week = monday(); refreshAgenda(); });

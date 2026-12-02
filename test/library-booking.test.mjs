@@ -427,7 +427,7 @@ test('confirm requires the exact digest and explicit authorization before any se
 });
 
 test('confirm submits once, then verifies only through the official personal records', async () => {
-  const state = server();
+  const state = server({post:{code:'0'}});
   state.onPost = (current) => {
     current.mineRows.push(reservation());
   };
@@ -750,6 +750,25 @@ test('room lookup and personal records are read through bounded pagination', asy
   assert.equal(incompleteOut.reason, 'records_incomplete');
 });
 
+test('official appointment history shows reservation state without exposing member data or writing', async()=>{
+  const current=server({mineRows:[reservation({resvStatus:256})]});
+  const {booking,calls}=bookingFor(current);
+  const result=await booking.reservations({date:'2026-12-04'});
+  assert.equal(result.state,'ok');
+  assert.equal(result.items[0].id,reservation().uuid);
+  assert.equal(result.items[0].status,256);
+  assert.doesNotMatch(JSON.stringify(result),/U1|U2|private-memo|13800000000/);
+  assert.equal(posts(calls).length,0);
+  current.mineRows=[];
+  assert.equal((await booking.reservations({date:'2026-12-04'})).state,'empty');
+  current.minePages=[Array.from({length:50},(_,i)=>reservation({uuid:`row-${i}`})),[reservation({uuid:'row-0'})]];
+  current.mineCount=51;
+  const incomplete=await booking.reservations({date:'2026-12-04'});
+  assert.equal(incomplete.complete,false);
+  assert.equal(incomplete.reason,'incomplete');
+  assert.equal(posts(calls).length,0);
+});
+
 test('the school browser page is reused, guarded, and closed before returning', async () => {
   const state = server();
   const page = fakePage();
@@ -1040,6 +1059,24 @@ test('a separate plan cannot double-book a slot with an unresolved first send', 
     assert.equal(posts(first.calls).length,1);
     assert.equal(posts(fresh.calls).length,0);
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('disconnecting during official preflight prevents an approved reservation from sending', async () => {
+  const abort = new AbortController();
+  const state = server();
+  const {context,calls} = contextFor(state);
+  const get=context.request.get;
+  context.request.get=async (url,options)=>{
+    if(new URL(url).pathname==='/ic-web/sysConfig/public') abort.abort();
+    return get(url,options);
+  };
+  const booking=createLibraryBooking({withSchoolContext:fn=>fn(context),now:()=>NOW});
+  const p=await booking.prepare(input());
+  assert.equal(p.state,'ready');
+  const result=await booking.confirm({planId:p.planId,digest:p.digest,authorized:true},abort.signal);
+  assert.equal(result.reason,'confirmation_expired');
+  assert.equal(result.requestSent,false);
+  assert.equal(posts(calls).length,0);
 });
 
 test('the factory validates its accessor and clock', () => {

@@ -757,7 +757,8 @@ function makeRouteRequest(request) {
   };
 }
 
-async function sendForm(context, plan, current, html, target, advance, files) {
+async function sendForm(context, plan, current, html, target, advance, files, signal) {
+  requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
   let formHtml = html;
   let pageTarget = target;
   if (current.kind === 'history') {
@@ -793,7 +794,9 @@ async function sendForm(context, plan, current, html, target, advance, files) {
           route.request().headers?.()?.['content-type'] ?? '',
           plan
         );
+        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
         await advance('submit_requested');
+        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
         state.posted = true;
         await route.fallback();
         return;
@@ -1195,7 +1198,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
       });
     },
 
-    async submitAssignment({ preparationId, expectedSha256, confirmedByUser } = {}) {
+    async submitAssignment({ preparationId, expectedSha256, confirmedByUser } = {}, signal) {
       requireValue(confirmedByUser === true,
         '提交需要用户在宿主界面明确确认后才能执行。', 'confirmation_required');
       requireValue(typeof preparationId === 'string' && /^[0-9a-f]{32}$/.test(preparationId),
@@ -1209,6 +1212,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
       let claimed = false;
       try {
         await run(async (context) => {
+          requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
           requireValue(owners.get(preparationId) === context,
             '准备记录不属于当前已授权的 BB 会话；请在本会话重新准备，旧记录不能执行。', 'owner_mismatch');
           claimed = await store.claim(preparationId, expectedSha256);
@@ -1248,7 +1252,8 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
             current.html,
             current.target,
             (phase) => store.advance(preparationId, phase),
-            stored
+            stored,
+            signal
           );
 
           const after = await readSnapshot(context, assignment);

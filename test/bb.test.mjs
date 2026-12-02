@@ -508,18 +508,30 @@ test('a durable job cannot execute after the preparing process is gone', async (
   assert.equal(status.ownerBound, false);
 });
 
-test('the approval nonce is owner-only and cannot be omitted or replayed', async t => {
+test('BB confirmation depends only on the host dialog, not supplied approval fields', async t => {
   const {bb,fake}=makeBb(t);
-  const actions=createBbActions({bb});
+  let decision='cancelled';
+  let shown;
+  const actions=createBbActions({bb,approve:async (op,details)=>{shown={op,details};return decision;}});
   const draft=await actions.request({courseId:COURSE,contentId:CONTENT});
-  const ready=await actions.prepare({id:draft.id,files:[material()]});
+  const ready=await actions.prepare({id:draft.id,files:[material()],comment:'核对附件'});
   const sha256=ready.preparation.contentSha256;
-  assert.equal(ready.confirmation,undefined);
-  await assert.rejects(actions.confirm({id:draft.id,sha256}), /令牌/);
+  const args={id:draft.id,sha256,authorized:true,confirmation:'approved'};
+  await assert.rejects(actions.confirm(args), /已取消/);
   assert.equal(fake.sim.posts,0);
-  const [{confirmation}]=actions.list();
-  const result=await actions.confirm({id:draft.id,sha256,confirmation});
+  assert.equal(shown.op,'bb');
+  assert.match(shown.details,/作业："合成作业"\n课程编号："_1_1"/);
+  assert.match(shown.details,/synthetic\.pdf.*核对附件/s);
+  decision='unavailable';
+  await assert.rejects(actions.confirm(args), /未能取得/);
+  assert.equal(fake.sim.posts,0);
+  const aborted = new AbortController();
+  aborted.abort();
+  decision='approved';
+  await assert.rejects(actions.confirm(args,aborted.signal), /已失效/);
+  assert.equal(fake.sim.posts,0);
+  const result=await actions.confirm(args);
   assert.equal(result.preparation.state,'verified');
-  await assert.rejects(actions.confirm({id:draft.id,sha256,confirmation}), /令牌/);
+  await assert.rejects(actions.confirm(args), /不匹配/);
   assert.equal(fake.sim.posts,1);
 });

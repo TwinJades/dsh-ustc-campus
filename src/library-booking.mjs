@@ -79,19 +79,9 @@
  * account's unresolved plans. It never returns a digest, account names/IDs,
  * baseline ids, or another profile's plan data.
  *
- * Host wiring required by the integration owner:
- * - `createLibraryBooking({ withSchoolContext: school.withSchoolContext,
- *   dataDir: join(ctx.profileContext.dir, 'ustc-campus') })`
- * - HTTP dispatcher ops: `library-booking-prepare` -> prepare(data),
- *   `library-booking-confirm` -> confirm(data),
- *   `library-booking-status` -> status(data),
- *   `library-booking-unresolved` -> unresolved()
- * - `ctx.provide('ustcLibraryBooking', libraryBooking)`.
- * - UI must render `plan` and require the client to echo `digest` with an
- *   explicit confirmation action. On `manual_verification_required` it must
- *   stop and send the user to the official page; on `uncertain` it must offer
- *   only `status`, never another submit. On startup it may call `unresolved()`
- *   to offer receipt checks for this account's interrupted plans.
+ * The owner-only HTTP handler can request a native confirmation for the
+ * frozen plan. Only the host calls confirm() after that window approves;
+ * no renderer field grants authorization. An uncertain send is read-only.
  *
  * Transport helpers come from `library-spaces.mjs` (origin/session/parser
  * policy is shared). `readUserInfo` stays private here because the public
@@ -524,14 +514,11 @@ async function postJson(context, path, payload) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return { kind: 'uncertain', reason: 'unreadable' };
     }
-    const code = body.code;
-    const coded = typeof code === 'number'
-      ? Number.isFinite(code)
-      : (typeof code === 'string' && /^\d+$/.test(code));
-    // A response without a usable code did not confirm either acceptance or
-    // rejection; keep it uncertain and never retry it.
-    if (!coded) return { kind: 'uncertain', reason: 'non_code' };
-    return { kind: 'ok', body };
+    const value = body.code;
+    const code = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    // A response without a usable code did not confirm either acceptance or rejection.
+    if (!Number.isSafeInteger(code)) return { kind: 'uncertain', reason: 'non_code' };
+    return { kind: 'ok', code, body };
   } finally {
     await dispose(response);
   }
@@ -625,21 +612,27 @@ function mineUrl(date, page) {
 
 async function readMineAll(context, date) {
   const rows = [];
+  const seen = new Set();
   let total = null;
   for (let page = 1; page <= MAX_MINE_PAGES; page += 1) {
     const result = await getEnvelope(context, mineUrl(date, page));
     if (result.kind !== 'ok') return result;
     const data = result.envelope.data;
     if (!Array.isArray(data)) return { kind: 'failure' };
-    rows.push(...data.slice(0, MAX_TABLE_ROWS));
     const count = nonNegativeInteger(result.envelope.count, Number.MAX_SAFE_INTEGER);
-    if (count !== null) total = count;
-    if (total !== null && rows.length >= total) return { kind: 'ok', rows };
-    if (data.length === 0) break;
-    if (data.length < MINE_PAGE_SIZE && (total === null || rows.length >= total)) break;
+    if (count === null || (total !== null && count !== total) || data.length > MINE_PAGE_SIZE) return {kind:'incomplete'};
+    total = count;
+    for (const row of data) {
+      const id=uuidOf(row);
+      if (!id) return {kind:'failure'};
+      if (seen.has(id)) return {kind:'incomplete'};
+      seen.add(id);
+      rows.push(row);
+    }
+    if (rows.length === total) return {kind:'ok',rows};
+    if (rows.length > total || data.length < MINE_PAGE_SIZE) break;
   }
-  if (total !== null && rows.length < total) return { kind: 'incomplete' };
-  return { kind: 'ok', rows };
+  return {kind:'incomplete'};
 }
 
 async function resolveMembers(context, user, participants) {
@@ -1213,7 +1206,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     return { kind: 'uncertain', reason: 'not_visible' };
   }
 
-  async function confirmInContext(row, context) {
+  async function confirmInContext(row, context, signal) {
     const session = await openBookingSession(context);
     if (session.kind !== 'ok') {
       return view(row, { state: upstreamState(session.kind), reason: session.kind, message: MESSAGES.notConnectedAtConfirm });
@@ -1294,6 +1287,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       finish(row,'state_changed',{reason:'slot_already_requested',message:'同一场地的重叠时间已有已核实或待核实记录，请先检查原预约；未提交本计划。'});
       return view(row);
     }
+    if(signal?.aborted) return view(row,{state:'authorization_required',reason:'confirmation_expired',message:'确认已失效，没有提交。'});
     row.baselineIds = preWriteIds;
     row.state = 'executing';
     row.requestSent = true;
@@ -1330,7 +1324,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       syncDurable();
       return view(row);
     }
-    if (response.body.code !== 0) {
+    if (response.code !== 0) {
       finish(row, 'rejected', {
         accepted: false,
         reason: 'platform_rejected',
@@ -1359,7 +1353,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     return view(row);
   }
 
-  async function confirmPlan(row) {
+  async function confirmPlan(row, signal) {
     let captured = null;
     try {
       const returned = await withSchoolContext(async (context) => {
@@ -1367,7 +1361,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
           captured = view(row, { state: 'not_connected', reason: 'not_connected', message: MESSAGES.notConnectedAtConfirm });
           return captured;
         }
-        captured = await confirmInContext(row, context);
+        captured = await confirmInContext(row, context, signal);
         return captured;
       });
       if (isBookingResult(captured)) return captured;
@@ -1400,6 +1394,18 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         (context) => prepareInContext(input, context),
         (state) => failureResult(state)
       );
+    },
+
+    async reservations({date}={}) {
+      if(!parseDate(date)) return unresolvedResult('invalid',[],{reason:'date',message:'请选择有效日期。'});
+      return scoped(async context=>{
+        const session=await openBookingSession(context);
+        if(session.kind!=='ok') return unresolvedResult(upstreamState(session.kind),[],{message:MESSAGES.session});
+        const mine=await readMineAll(context,date);
+        if(mine.kind!=='ok') return unresolvedResult(upstreamState(mine.kind),[],{reason:mine.kind,message:MESSAGES.recordsUnreadable});
+        const items=mine.rows.map(publicReservation);
+        return {...unresolvedResult(items.length?'ok':'empty',items,{complete:true}),date};
+      },state=>unresolvedResult(state,[],{message:state==='not_connected'?MESSAGES.notConnected:MESSAGES.failure}),isUnresolvedResult);
     },
 
     async unresolved() {
@@ -1442,7 +1448,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       );
     },
 
-    async confirm(data) {
+    async confirm(data, signal) {
       const value = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
       const planId = typeof value.planId === 'string' ? value.planId.trim() : '';
       const digest = typeof value.digest === 'string' ? value.digest.trim() : '';
@@ -1478,7 +1484,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       }
       row.busy = true;
       try {
-        return await confirmPlan(row);
+        return await confirmPlan(row, signal);
       } finally {
         row.busy = false;
       }
