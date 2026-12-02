@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { createFeed } from '../src/feed.mjs';
+import { createFeed, FEED_SOURCES } from '../src/feed.mjs';
 import { createMaterials } from '../src/materials.mjs';
 import { fetchText, safeHttpUrl } from '../src/public-fetch.mjs';
 
@@ -85,6 +85,26 @@ function feedRoutes() {
   };
 }
 
+function allFeedRoutes() {
+  const routes = feedRoutes();
+  const extra = {
+    teach: 'teach.html',
+    'teach-exam': 'teach-exam.html',
+    ustc: 'ustc-notice.html',
+    youth: 'youth.html',
+    stuhome: 'stuhome.html',
+    library: 'library.html'
+  };
+  for (const [id, file] of Object.entries(extra)) {
+    routes[FEED_SOURCES[id].url] = { body: fixture(file) };
+  }
+  routes[FEED_SOURCES['library-lecture'].url] = { body: fixture('library-lecture.html') };
+  routes['https://lib.ustc.edu.cn/lecture/badge/'] = { body: fixture('library-detail-badge.html') };
+  routes['https://lib.ustc.edu.cn/lecture/plain/'] = { body: fixture('library-detail-plain.html') };
+  routes['https://lib.ustc.edu.cn/lecture/missing/'] = { body: fixture('library-detail-plain2.html') };
+  return routes;
+}
+
 function materialsRoutes() {
   return {
     [MATERIALS_INDEX]: {
@@ -134,6 +154,7 @@ test('feed parses the real news and LUG page structures', async () => {
     'location',
     'past',
     'reason',
+    'secondClassroom',
     'source',
     'start',
     'time',
@@ -141,7 +162,7 @@ test('feed parses the real news and LUG page structures', async () => {
     'url'
   ]);
   assert.equal(all.items.length, 9);
-  assert.equal(all.sources.length, 2);
+  assert.equal(all.sources.length, 9);
 
   const news = all.items.find((item) => item.title.includes('固态钍核光钟'));
   assert.ok(news);
@@ -161,7 +182,7 @@ test('feed parses the real news and LUG page structures', async () => {
   assert.equal(coding.start, Date.UTC(2026, 11, 4, 6, 0));
   assert.equal(coding.end, Date.UTC(2026, 11, 4, 7, 30));
   assert.equal(coding.url, 'https://lug.ustc.edu.cn/news/2026/12/CodingAgent/');
-  assert.match(coding.reason, /未来可参加/);
+  assert.match(coding.reason, /尚未开始/);
   assert.doesNotMatch(coding.reason, /报名/);
   assert.equal(coding.past, false);
 
@@ -415,7 +436,7 @@ test('feed is safe offline for the first launch', async () => {
   });
 
   const result = await feed.refresh({ force: true });
-  assert.equal(result.sources.length, 2);
+  assert.equal(result.sources.length, 9);
   assert.ok(result.sources.every((source) => source.error));
   assert.equal(result.sources.every((source) => source.fetchedAt === null), true);
 
@@ -747,7 +768,7 @@ test('cache write failures do not look like offline source failures', async () =
     write: () => {
       throw new Error('disk full');
     },
-    fetch: makeFetch(feedRoutes()),
+    fetch: makeFetch(allFeedRoutes()),
     now: () => NOW
   });
   const refreshed = await feed.refresh({ force: true });

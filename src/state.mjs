@@ -1,13 +1,23 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DAY, shDate, localMidnight, parseCalendar, calendarEntries } from './calendar.mjs';
 import { createFeed } from './feed.mjs';
 import { createMaterials } from './materials.mjs';
+import { createLocalItems, LocalItemError } from './local-items.mjs';
+import { sanitizeText } from './public-fetch.mjs';
 
 export const MAX_ICS = 1024 * 1024;
+const MAX_SCHOOL_ENTRIES = 2000;
 const localKinds = new Set(['course', 'exam']);
+const nonActivitySources = new Set(['news']);
+const readLabels = { schedule: '课表', saved: '收藏', items: '日程' };
 export class CampusInputError extends Error {}
+function clockMinutes(value) {
+  if (typeof value !== 'string') return null;
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
 const demoText = () => readFileSync(new URL('../demo/demo.ics', import.meta.url), 'utf8');
 
 export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {}) {
@@ -17,7 +27,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   const read = key => {
     try { return JSON.parse(readFileSync(join(dir, `${key}.json`), 'utf8')); }
     catch (error) {
-      if (error.code !== 'ENOENT') storageIssues.set(key, `无法读取本地${key === 'schedule' ? '课表' : key === 'saved' ? '收藏' : '缓存'}，原文件未修改`);
+      if (error.code !== 'ENOENT') storageIssues.set(key, `无法读取本地${readLabels[key] ?? '缓存'}，原文件未修改`);
     }
   };
   const write = (key, value) => {
@@ -30,6 +40,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   };
   const feed = createFeed({ read, write, now, fetch });
   const materials = createMaterials({ read, write, now, fetch });
+  const localItems = createLocalItems({ read, write, now });
   let schedule = read('schedule') ?? {};
   let saved = read('saved') ?? {};
   let recommendationAgenda;
@@ -40,14 +51,98 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     if (last < start || last - start >= 31 * DAY) throw new CampusInputError('请选择 1–31 天的日期区间');
     return { start, end: last + DAY };
   };
-  function agenda({ from, through, includeDemo = false }) {
+  function findImported(id, date, trustedEntries) {
+    let start;
+    try { start = localMidnight(date); }
+    catch { return null; }
+    const end = start + DAY;
+    for (const item of Object.values(schedule)) {
+      try {
+        const report = { warnings: [], truncated: false };
+        const entries = calendarEntries(item.calendar, {
+          start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75,
+        });
+        const found = entries.find(entry => entry.id === id);
+        if (found) return { ...found, date };
+      } catch { /* a broken source cannot prove the id is visible */ }
+    }
+    const activity = feed.query().items.find(item => item.id === id && item.secondClassroom && !item.past && item.date === date && Number.isFinite(item.start));
+    if (activity) return { ...activity, kind:'event', source:'公开二课' };
+    // School rows are never accepted from the client RPC body. Only a trusted
+    // host argument can prove that the id was actually shown for this date.
+    const trusted = schoolEntryList(trustedEntries, { from: date, through: date, hidden: new Set(), warnings: [] });
+    return trusted.find(entry => entry.id === id) ?? null;
+  }
+  function schoolEntryList(raw, { from, through, hidden, warnings }) {
+    if (raw == null) return [];
+    if (!Array.isArray(raw)) {
+      warnings.push('学校教务条目格式无效，已忽略');
+      return [];
+    }
+    if (raw.length > MAX_SCHOOL_ENTRIES) warnings.push(`学校教务条目过多，仅显示前 ${MAX_SCHOOL_ENTRIES} 条`);
+    const entries = [];
+    let skipped = 0;
+    for (const item of raw.slice(0, MAX_SCHOOL_ENTRIES)) {
+      if (!item || typeof item !== 'object') { skipped += 1; continue; }
+      const title = sanitizeText(item.title, 500);
+      if (!title) { skipped += 1; continue; }
+      const dateText = typeof item.date === 'string' ? item.date.trim() : '';
+      let midnight = null;
+      try { midnight = localMidnight(dateText); } catch { /* fall back to epoch */ }
+      const startClock = clockMinutes(item.startTime ?? (typeof item.start === 'string' ? item.start : null));
+      let start = Number.isFinite(item.start) ? item.start : null;
+      let date;
+      if (start != null) date = shDate(start);
+      else if (midnight != null) {
+        start = midnight + (startClock ?? 0) * 60_000;
+        date = dateText;
+      } else { skipped += 1; continue; }
+      if (date < from || date > through) continue;
+      const base = localMidnight(date);
+      const endClock = clockMinutes(item.endTime ?? (typeof item.end === 'string' ? item.end : null));
+      let end = start;
+      if (Number.isFinite(item.end)) end = Math.max(start, item.end);
+      else if (endClock != null) end = Math.max(start, base + endClock * 60_000);
+      const location = sanitizeText(item.location, 300)
+        || sanitizeText([item.campus, item.building, item.room].filter(value => typeof value === 'string' && value.trim()).join(' '), 300);
+      let id = sanitizeText(item.id, 200);
+      if (!id) {
+        // School rows have no upstream id; derive a stable one from the row so
+        // the same refetched occurrence keeps the same local tombstone.
+        id = `school_${createHash('sha1').update(JSON.stringify([date, start, end, title, location])).digest('hex').slice(0, 16)}`;
+      }
+      if (hidden.has(id)) continue;
+      let source = sanitizeText(item.source, 160);
+      if (!source || /^https?:\/\//i.test(source)) source = '学校教务';
+      entries.push({
+        id,
+        kind: item.kind === 'exam' ? 'exam' : 'course',
+        title,
+        date,
+        start,
+        end,
+        allDay: item.allDay === true || (startClock == null && !Number.isFinite(item.start)),
+        location,
+        source,
+        school: true,
+        external: true,
+      });
+    }
+    if (skipped) warnings.push(`学校教务条目有 ${skipped} 条缺少标题或日期，已忽略`);
+    return entries;
+  }
+  // `trusted` is supplied by the host, never by client RPC data or a model
+  // tool. Only a trusted school row may appear in the frontend calendar.
+  function agenda({ from, through, includeDemo = false } = {}, trusted = {}) {
     const { start, end } = range(from, through);
-    const entries = [], imported = [], warnings = [...storageIssues.values()];
+    const entries = [], imported = [], warnings = [...storageIssues.values(), ...localItems.warnings()];
     let truncated = false;
+    const hidden = localItems.hiddenIds();
     for (const [id, item] of Object.entries(schedule)) {
       if (item.demo && !includeDemo) continue;
       const report = { warnings: [], truncated: false };
-      entries.push(...calendarEntries(item.calendar, { start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75 }));
+      entries.push(...calendarEntries(item.calendar, { start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75 })
+        .filter(entry => !hidden.has(entry.id)));
       truncated ||= report.truncated;
       const issues = [...new Set([...(item.calendar.warnings ?? []), ...report.warnings])];
       imported.push({ id, label: item.label, kind: item.kind, demo: item.demo, importedAt: item.importedAt,
@@ -55,10 +150,20 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (issues.length || report.truncated) warnings.push(`${item.label}：${report.truncated ? '未完整展开' : '有日历警告'}${issues.length ? `（${issues[0]}）` : ''}`);
     }
     for (const item of Object.values(saved)) {
-      if (item.start != null ? item.start < end && Math.max(item.end ?? item.start, item.start + 1) > start : item.date >= from && item.date <= through) entries.push(item);
+      if (item.start != null ? item.start < end && Math.max(item.end ?? item.start, item.start + 1) > start : item.date >= from && item.date <= through) entries.push({ ...item, saved: true });
     }
+    if (trusted.includePublicActivities === true) {
+      for (const item of feed.query().items) {
+        if (!item.secondClassroom || item.past || item.start == null || item.start < start || item.start >= end || hidden.has(item.id) || Object.hasOwn(saved,item.id)) continue;
+        entries.push({ ...item, kind:'event', source:'公开二课 · 未核对报名', automatic:true });
+      }
+    }
+    const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
+    entries.push(...schoolEntryList(trustedEntries, { from, through, hidden, warnings }));
+    const personal = localItems.entriesIn(from, through);
+    entries.push(...personal.entries);
     entries.sort((a, b) => (a.start ?? localMidnight(a.date)) - (b.start ?? localMidnight(b.date)));
-    return { from, through, timezone: 'Asia/Shanghai', imported, entries, truncated, warnings };
+    return { from, through, timezone: 'Asia/Shanghai', imported, entries, unscheduled: personal.unscheduled, truncated, warnings };
   }
   function importCalendar({ kind, source, text, demo = false }) {
     if (!localKinds.has(kind)) throw new CampusInputError('请选择课程或考试');
@@ -97,7 +202,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       } : undefined });
     return { ...result, items: result.items.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
-  function saveEvent({ id, action = 'save' }) {
+  function saveEvent({ id, action = 'save' } = {}) {
     if (typeof id !== 'string' || !id || id.length > 200 || !['save', 'remove'].includes(action)) throw new CampusInputError('无效的活动 ID 或操作');
     if (action === 'remove') {
       if (!Object.hasOwn(saved, id)) return { status: 'not_saved', id };
@@ -108,15 +213,46 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
     if (Object.hasOwn(saved, id)) return { status: 'already_saved', event: saved[id] };
     const item = feed.query().items.find(item => item.id === id);
-    if (item?.source !== 'lug' || !item.date) throw new CampusInputError('找不到有明确日期的活动；请先查询资讯');
+    if (!item) throw new CampusInputError('找不到该活动；请先查询资讯');
+    // Only an official activity with a proven clock time can become an agenda
+    // event. News publications and date-only rows are never auto-saved.
+    if (nonActivitySources.has(item.source)) throw new CampusInputError('新闻不是活动，不能保存为日程');
+    if (!Number.isFinite(item.start) || typeof item.date !== 'string') {
+      throw new CampusInputError('只有官方活动列表中时间明确的场次可保存；仅有日期或时间未注明的信息不会保存');
+    }
     localMidnight(item.date);
-    const event = { id, kind: 'event', source: '科大 LUG', title: item.title, date: item.date,
-      time: item.time ?? null, start: item.start ?? null, end: item.end ?? null, location: item.location ?? '', url: item.url ?? null };
+    const event = { id, kind: 'event', source: item.source === 'lug' ? '科大 LUG' : '官方活动', activitySource: item.source,
+      title: item.title, date: item.date, time: item.time ?? null, start: item.start, end: item.end ?? item.start,
+      location: item.location ?? '', url: item.url ?? null };
     const next = { ...saved, [id]: event };
     write('saved', next); saved = next;
     recommendationAgenda = undefined;
     return { status: 'saved', event, note: '仅保存到本地日程，未报名' };
   }
-  return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, refresh: options => feed.refresh(options),
-    lookup: query => materials.lookup(query), close() { feed.close(); materials.close(); } };
+  function mutateItem(data, trusted = {}) {
+    try {
+      const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
+      const result = localItems.mutate(data, {
+        findImported: (id, date) => findImported(id, date, trustedEntries),
+        includeSchool: trusted?.includeSchool === true,
+      });
+      recommendationAgenda = undefined;
+      return result;
+    } catch (error) {
+      if (error instanceof LocalItemError) throw new CampusInputError(error.message);
+      throw error;
+    }
+  }
+  function findItems(data = {}, trusted = {}) {
+    try {
+      const result = localItems.findItems(data ?? {}, { includeSchool: trusted?.includeSchool === true });
+      return { ...result, warnings: [...new Set([...storageIssues.values(), ...result.warnings])] };
+    } catch (error) {
+      if (error instanceof LocalItemError) throw new CampusInputError(error.message);
+      throw error;
+    }
+  }
+  return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, mutateItem, findItems,
+    refresh: options => feed.refresh(options), lookup: query => materials.lookup(query),
+    close() { feed.close(); materials.close(); } };
 }

@@ -1,4 +1,6 @@
 import { createElement, useEffect, useRef } from 'react';
+import { material } from './material.mjs';
+import { layoutWeek } from './week-layout.mjs';
 
 export const inject = ['slots'];
 const PANEL = 'ustc-campus';
@@ -8,39 +10,7 @@ const iso = ms => new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeri
 const hour = ms => new Intl.DateTimeFormat('zh-CN', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(ms);
 const monday = () => { const day = Date.parse(`${iso(Date.now())}T00:00:00Z`); return day - (new Date(day).getUTCDay() + 6) % 7 * DAY; };
 const dates = ms => new Date(ms).toISOString().slice(0, 10);
-const labels = { course: '课程', exam: '考试', event: '收藏', news: '科大新闻网', lug: '科大 LUG' };
-const css = `
-.campus-workbench { overflow:auto; height:100%; color-scheme:light dark; color:inherit; font:inherit }
-.campus-shell { max-width:1100px; margin:auto; padding:clamp(16px,4vw,46px); line-height:1.55 }
-.campus-shell h1 { font-size:clamp(26px,4vw,42px); margin:0 }
-.campus-shell h2 { margin:0 0 .6rem; font-size:1.28rem }
-.campus-shell h3 { margin:0; font-size:1rem }
-.campus-shell p { margin:.45rem 0 }
-.campus-kicker { font-size:.8rem; font-weight:700; letter-spacing:.12em; opacity:.75 }
-.campus-card { border:1px solid color-mix(in srgb,currentColor 22%,transparent); border-radius:14px; padding:1.1rem; margin:1.2rem 0 }
-.campus-controls { display:flex; gap:.55rem; flex-wrap:wrap; align-items:end; margin:.65rem 0 }
-.campus-controls label { display:grid; gap:.2rem; font-size:.85rem; min-width:0 }
-.campus-shell button,.campus-shell input,.campus-shell select { font:inherit; color:inherit; background:transparent; border:1px solid color-mix(in srgb,currentColor 35%,transparent); border-radius:7px; padding:.3rem .55rem; max-width:100% }
-.campus-shell select option { color:CanvasText; background:Canvas }
-.campus-shell button { cursor:pointer }
-.campus-shell button:disabled { opacity:.65; cursor:wait }
-.campus-shell .campus-primary { background:#2357ad; border-color:#2357ad; color:#fff; font-weight:650 }
-.campus-shell .campus-school-status { border-inline-start:3px solid currentColor; background:color-mix(in srgb,currentColor 5%,transparent); padding:.55rem .7rem }
-.campus-school-status[data-state="connected"] { border-color:#258058 }
-.campus-school-status[data-state="unavailable"],.campus-school-status[data-state="expired"] { border-color:#b96223 }
-.campus-shell .campus-inline { display:flex; flex-direction:row-reverse; align-items:center; gap:.35rem; align-self:center }
-.campus-shell :focus-visible { outline:2px solid Highlight; outline-offset:2px }
-.campus-shell a { color:LinkText; text-decoration:underline }
-.campus-muted { opacity:.77; font-size:.88rem }
-.campus-days { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr)); gap:.7rem }
-.campus-day { border:1px solid color-mix(in srgb,currentColor 17%,transparent); border-radius:9px; padding:.65rem; min-width:0; overflow-wrap:anywhere }
-.campus-list { list-style:none; padding:0; margin:.4rem 0 }
-.campus-list li { padding:.45rem 0; overflow-wrap:anywhere }
-.campus-list li+li { border-top:1px solid color-mix(in srgb,currentColor 15%,transparent) }
-.campus-list button { margin:.25rem 0 }
-.campus-shell details { margin:.85rem 0 }
-.campus-shell summary { cursor:pointer }
-`;
+const labels = { course:'课程', exam:'考试', event:'活动', task:'待办', note:'便笺' };
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -74,58 +44,194 @@ function mount(root) {
   const fail = (where, error) => { if (!lifetime.signal.aborted) where.textContent = error.message; };
   const task = async (status, work) => { try { await work(); } catch (error) { fail(status, error); } };
   const shell = el('main', null, 'campus-shell');
-  const style = el('style', css);
-  root.append(style, shell);
-  shell.append(el('p', '校园 · 本地工作台', 'campus-kicker'), el('h1', '科大校园工作台'),
-    el('p', '独立非官方插件 · 北京时间（Asia/Shanghai）', 'campus-muted'));
-  function section(title) { const panel = el('section', null, 'campus-card'); panel.append(el('h2', title)); shell.append(panel); return panel; }
+  root.append(el('style', material), shell);
+  const bar = el('header', null, 'campus-bar'), nav = el('nav'); nav.setAttribute('aria-label','校园页面');
+  const calendarPage = el('div'), newsPage = el('div');
+  const avatar = button(null, () => school.showModal()); avatar.className = 'campus-avatar'; avatar.setAttribute('aria-label','学校账号'); avatar.title = '学校账号';
+  const avatarIcon = document.createElementNS('http://www.w3.org/2000/svg','svg'); avatarIcon.setAttribute('viewBox','0 0 24 24'); avatarIcon.setAttribute('aria-hidden','true');
+  const avatarPath = document.createElementNS(avatarIcon.namespaceURI,'path'); avatarPath.setAttribute('d','M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2-7 5v1h14v-1c0-3-3-5-7-5Z'); avatarIcon.append(avatarPath); avatar.append(avatarIcon);
+  const calendarNav = button('时间安排', () => showPage(false)), newsNav = button('资讯', () => showPage(true));
+  function showPage(news) {
+    calendarPage.hidden = news; newsPage.hidden = !news;
+    (news ? newsNav : calendarNav).setAttribute('aria-current','page');
+    (news ? calendarNav : newsNav).removeAttribute('aria-current'); root.scrollTop = 0;
+  }
+  nav.append(calendarNav,newsNav); bar.append(nav,avatar); shell.append(bar,calendarPage,newsPage);
+  calendarPage.append(el('h1','时间安排'),el('p','校园工作台 · 北京时间','campus-muted'));
+  newsPage.append(el('h1','校园资讯'),el('p','公开来源 · 原文可复查','campus-muted'));
+  showPage(false);
+  function section(page,title) { const panel = el('section', null, 'campus-card'); panel.append(el('h2', title)); page.append(panel); return panel; }
 
-  const school = section('学校教务');
+  const school = el('dialog'); school.setAttribute('aria-label','学校账号'); shell.append(school);
+  school.append(el('h2','学校账号'));
   const schoolStatus = live();
   schoolStatus.className = 'campus-school-status';
   let schoolTimer;
   const schoolButtons = row();
-  school.append(el('p', '在独立浏览器窗口完成统一身份认证。这里只读核对本人课表，不代填密码或验证码。', 'campus-muted'), schoolButtons, schoolStatus);
+  school.append(el('p', '可在此保存凭据并自动重登，也可只在学校页面手动登录。验证码和二次验证由本人完成。', 'campus-muted'), schoolButtons, schoolStatus);
   const showSchool = result => {
     schoolStatus.dataset.state = result.state;
+    avatar.dataset.state = result.state;
     const stateLabel = { connected:'已登录', pending:'等候本人登录', expired:'登录已失效', signed_out:'未登录', unavailable:'暂无法核对', unknown:'尚未核对' }[result.state];
     schoolStatus.textContent = [stateLabel, result.message, result.state === 'connected' && Number.isInteger(result.count) ? `当前学期 ${result.count} 个已选教学班` : null].filter(Boolean).join(' · ');
   };
-  const loginSchool = button('前往学校登录', () => task(schoolStatus, async () => {
+  const signIn = manual => task(schoolStatus, async () => {
     loginSchool.disabled = true;
-    schoolStatus.textContent = '正在打开学校登录窗口…';
+    schoolStatus.textContent = '正在连接学校…';
     try {
-      const state = await call('school-login');
+      const state = await call('school-login',{manual});
       showSchool(state);
       clearInterval(schoolTimer);
       if (state.state === 'pending') schoolTimer = setInterval(() => void task(schoolStatus, async () => {
         const status = await call('school-status');
         showSchool(status);
         if (status.state !== 'pending') clearInterval(schoolTimer);
+        if (status.state === 'connected') await loadAgenda(true);
       }), 3000);
     } finally { loginSchool.disabled = false; }
-  }));
+  });
+  const loginSchool = button('在学校网页手动登录',()=>signIn(true));
   loginSchool.className = 'campus-primary';
   schoolButtons.append(loginSchool, button('重新核对状态', () => task(schoolStatus, async () => {
     schoolStatus.textContent = '正在核对教务课表…';
     showSchool(await call('school-summary'));
+    await loadAgenda(true);
   })), link('官方课表查询页 ↗', 'https://jw.ustc.edu.cn/for-std/course-table'));
-  school.append(el('p', '查询页可能要求在你的常用浏览器另行登录；聊天仅读取连接状态与教学班数量，不读取课表明细。', 'campus-muted'));
+  const credentialPanel=el('details'); credentialPanel.append(el('summary','保存账号密码并自动登录'));
+  const credentialForm=el('form',null,'campus-fields');
+  const username=el('input'),password=el('input');
+  username.name='username'; username.autocomplete='username'; username.required=true; username.spellcheck=false;
+  username.setAttribute('autocapitalize','none'); username.setAttribute('autocorrect','off'); username.maxLength=160;
+  password.name='password'; password.type='password'; password.autocomplete='current-password'; password.required=true; password.maxLength=512;
+  const credentialState=live(), saveCredential=el('button','保存并自动登录','campus-primary'); saveCredential.type='submit';
+  const reauth=button('用已保存账号登录',()=>signIn(false));
+  const forget=button('删除已保存的凭据',()=>task(credentialState,async()=>paintCredentials(await call('school-credentials-forget'))));
+  function paintCredentials(status) {
+    credentialState.textContent=status.requiresLogout?'更换账号前，请先退出当前学校账号。':!status.available?'现在无法访问 Windows 凭据管理器。':status.enabled?'已保存到 Windows 凭据管理器，自动登录已启用。':status.saved?'已保存，自动登录已暂停。':'尚未保存凭据。';
+    credentialForm.hidden=!status.available||status.requiresLogout; forget.hidden=!status.saved; reauth.hidden=!status.enabled;
+  }
+  credentialForm.append(label('学校账号',username),label('密码',password),saveCredential);
+  credentialForm.onsubmit=event=>{event.preventDefault();void task(credentialState,async()=>{
+    const data={username:username.value,password:password.value};credentialForm.reset();saveCredential.disabled=true;
+    try{const result=await call('school-credentials-save',data);paintCredentials(result);if(result.enabled) await signIn(false);else if(result.available&&!result.requiresLogout) credentialState.textContent='没有保存凭据，请检查账号和密码后再试。';}finally{saveCredential.disabled=false;}
+  });};
+  credentialPanel.ontoggle=()=>{if(credentialPanel.open) void task(credentialState,async()=>paintCredentials(await call('school-credential-status')));};
+  school.addEventListener('close',()=>credentialForm.reset());
+  credentialPanel.append(credentialForm,credentialState,row(reauth,forget));school.append(credentialPanel);
+  school.append(el('p','查询页可能要求在常用浏览器另行登录。聊天仅读取连接状态与教学班数量。','campus-muted'));
+  school.append(button('退出此插件的学校账号',()=>task(schoolStatus,async()=>{
+    const result=await call('school-logout');showSchool(result); clearInterval(schoolTimer);
+    if(credentialPanel.open) paintCredentials(await call('school-credential-status')); await loadAgenda();
+  })));
+  school.append(row(button('关闭',()=>school.close())));
   void task(schoolStatus, async () => showSchool(await call('school-status')));
 
-  const agenda = section('每周安排');
+  const agenda = section(calendarPage,'每周日历');
   const agendaStatus = live(), importStatus = live(), days = el('div', null, 'campus-days'), importedSources = el('ul', null, 'campus-list');
+  const taskList=el('ul',null,'campus-list'),noteList=el('ul',null,'campus-list campus-notes'),trash=el('ul',null,'campus-list');
+  const editor = el('dialog'); editor.setAttribute('aria-label','日程事项'); shell.append(editor);
+  function editItem(item, suggestedDate, suggestedTime, suggestedKind = 'event') {
+    const heading = el('h2',item?'编辑事项':'新建事项'), form = el('form',null,'campus-fields');
+    const kind = select([['event','活动'],['task','待办'],['note','便笺']]); kind.value = item?.kind ?? suggestedKind;
+    const input = (type,value) => { const x = el('input'); x.type = type; x.value = value ?? ''; return x; };
+    const title = input('text',item?.title); title.required = true; title.autofocus = true;
+    const day = input('date',item?.date ?? suggestedDate), start = input('time',item?.startTime ?? (item?.start != null && !item.allDay ? hour(item.start) : suggestedTime));
+    const end = input('time',item?.endTime ?? (item?.end > item?.start && !item.allDay ? hour(item.end) : ''));
+    const place = input('text',item?.location), note = el('textarea'); note.value = item?.notes ?? '';
+    const done = input('checkbox'); done.checked = item?.done ?? false;
+    const status = live(), submit = el('button','保存','campus-primary'); submit.type='submit';
+    const actions = el('div',null,'campus-actions');
+    actions.append(button('取消',()=>editor.close()),submit);
+    form.append(label('类型',kind),label('标题',title),label('日期（便笺和待办可留空）',day),row(label('开始',start),label('结束',end)),label('地点',place),label('备注',note),label('已完成',done),status,actions);
+    form.onsubmit = event => { event.preventDefault(); void task(status,async()=>{
+      submit.disabled=true;
+      try { await call('item-mutate',{action:item?'update':'create',id:item?.id,kind:kind.value,title:title.value,date:day.value,startTime:start.value,endTime:end.value,location:place.value,notes:note.value,done:done.checked}); editor.close(); await loadAgenda(); }
+      finally { submit.disabled=false; }
+    }); };
+    editor.replaceChildren(heading,form); editor.showModal();
+  }
+  function removeItem(item, date) {
+    const status = live(), cancel = button('取消',()=>editor.close()); cancel.autofocus = true;
+    editor.replaceChildren(el('h2',item.personal?'移除事项':'从本地日历移除'),el('p',`${item.title}。不修改学校或原始导入文件。`),status,row(cancel,button('确认移除',()=>task(status,async()=>{
+      if (item.saved) await call('save',{id:item.id,action:'remove'});
+      else await call('item-mutate',{action:'remove',id:item.id,date});
+      editor.close(); await loadAgenda();
+    })))); editor.showModal();
+  }
+  function showItem(item, date) {
+    const title = el('h2',item.title), info = el('div');
+    const when = item.allDay ? '全天' : item.start == null ? item.time : `${hour(item.start)}${item.end > item.start ? '–'+hour(item.end) : ''}`;
+    for(const value of [date,when,item.location,item.source,item.notes]) if(value) info.append(el('p',value));
+    if(item.url) info.append(link('查看来源 ↗',item.url));
+    const close = button('关闭',()=>editor.close()); close.autofocus = true;
+    const actions = [close];
+    if(item.personal) actions.push(button('编辑',()=>{editor.close();editItem(item);}));
+    actions.push(button(item.school?'隐藏这一次':'移除',()=>{editor.close();removeItem(item,date);}));
+    editor.replaceChildren(title,info,row(...actions)); editor.showModal();
+  }
+  function renderWeek(start, entries) {
+    const {start:first,end:last,days:columns} = layoutWeek(start,entries);
+    const header=el('div',null,'campus-week-row'), allDay=el('div',null,'campus-week-row'), timeline=el('div',null,'campus-week-row');
+    const datesHeader=el('div',null,'campus-week-header'); datesHeader.append(header,allDay);
+    const ruler=el('div',null,'campus-ruler');
+    header.append(el('span','GMT+8','campus-week-label')); allDay.append(el('span','全天','campus-week-label')); timeline.append(ruler);
+    const today=iso(Date.now());
+    for(let minute=first;minute<last;minute+=60) {
+      const tick=el('span',`${String(minute/60).padStart(2,'0')}:00`); tick.style.top=`${minute-first}px`; ruler.append(tick);
+    }
+    ruler.style.height=`${last-first}px`;
+    for(const [index,day] of columns.entries()) {
+      const heading=el('div',null,'campus-week-day'); heading.dataset.today=String(day.date===today);
+      heading.append(el('span',`周${'一二三四五六日'[index]}`),el('strong',day.date.slice(-2).replace(/^0/,''))); header.append(heading);
+      const tray=el('div',null,'campus-all-day'), track=el('div',null,'campus-track'); allDay.append(tray);timeline.append(track);
+      function eventButton(item,timed) {
+        const date=item.start==null ? item.date : iso(item.start);
+        const chip=button(null,()=>showItem(item,date)); chip.className='campus-event'; chip.dataset.kind=item.kind;
+        const time=timed ? hour(item.start) : '';
+        chip.title=[item.title,time,item.location].filter(Boolean).join(' · ');
+        chip.append(el('strong',item.title)); if(time) chip.append(el('span',time));
+        if(item.done) chip.dataset.done='true';
+        return chip;
+      }
+      for(const item of day.untimed) tray.append(eventButton(item,false));
+      for(const block of day.timed) {
+        const chip=eventButton(block.item,true);
+        chip.style.top=`${block.from-first}px`; chip.style.height=`${block.visualEnd-block.from}px`;
+        chip.style.insetInlineStart=`${block.lane/block.lanes*100}%`; chip.style.width=`calc(${100/block.lanes}% - 3px)`; track.append(chip);
+      }
+      track.onclick=event=>{
+        if(event.target!==track) return;
+        const minute=Math.floor((first+event.offsetY)/15)*15;
+        editItem(null,day.date,`${String(Math.floor(minute/60)).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}`);
+      };
+    }
+    days.replaceChildren(datesHeader,timeline);
+  }
   const showDemo = el('input'); showDemo.type = 'checkbox';
   let week = monday(), agendaSeq = 0, feedSeq = 0;
-  async function loadAgenda() {
+  async function loadAgenda(refreshSchool = false) {
     const id = ++agendaSeq, start = week;
-    const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked });
+    const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked, refreshSchool });
     if (id !== agendaSeq) return;
+    const openTasks=[], openNotes=[];
+    for(const item of data.unscheduled ?? []) {
+      const li=el('li',null,item.kind==='task'?'campus-task':'campus-note');
+      if(item.kind==='task') {
+        const check=el('input');check.type='checkbox';check.checked=item.done;check.setAttribute('aria-label',`完成 ${item.title}`);
+        check.onchange=()=>void task(agendaStatus,async()=>{const done=check.checked;try{await call('item-mutate',{action:'update',id:item.id,done});}catch(error){check.checked=!done;throw error;}await loadAgenda();}); li.append(check);
+      }
+      const open=button(item.title,()=>showItem(item));open.className='campus-item-title';li.append(open);
+      if(item.notes) li.append(el('p',item.notes,'campus-muted'));
+      (item.kind==='task'?openTasks:openNotes).push(li);
+    }
+    taskList.replaceChildren(...(openTasks.length?openTasks:[el('li','没有未排期的待办','campus-muted')]));
+    noteList.replaceChildren(...(openNotes.length?openNotes:[el('li','还没有便笺','campus-muted')]));
     currentWeek.disabled = start === monday();
-    const has = type => data.imported.some(x => !x.demo && x.kind === type);
+    const has = type => (type==='course' && data.school?.state==='ok') || data.imported.some(x => !x.demo && x.kind === type);
     const missing = [...(!has('course') ? ['尚未导入课表'] : []), ...(!has('exam') ? ['尚未导入考试'] : [])];
     agendaStatus.textContent = [`${data.from} 至 ${data.through} · ${data.entries.length} 项`, ...missing,
       ...(data.truncated ? ['安排未完整展开，请勿视为完整课表'] : []), ...(data.warnings ?? [])].join(' · ');
+    if (data.school && (data.school.state!=='ok' || !data.school.complete)) agendaStatus.append(' · 学校课表未完整同步');
     importedSources.replaceChildren(...data.imported.map(item => {
       const li = el('li', `${labels[item.kind]} · ${item.label}${item.truncated ? '（未完整展开）' : ''} `);
       const remove = button('移除此来源', () => { remove.replaceWith(button('确认移除此来源', () => task(importStatus, async () => {
@@ -134,37 +240,31 @@ function mount(root) {
       }))); });
       li.append(remove); return li;
     }));
-    if (!data.entries.length) {
-      days.replaceChildren(el('p', data.truncated ? '未能完整展开这一周。' : '这一周没有已记录的安排。', 'campus-muted'));
-      return;
-    }
-    const columns = Array.from({ length: 7 }, (_, i) => {
-      const date = dates(start + i * DAY), box = el('article', null, 'campus-day'), list = el('ul', null, 'campus-list');
-      box.append(el('h3', `周${'一二三四五六日'[i]} ${date.slice(5)}`), list);
-      for (const item of data.entries) {
-        const first = item.start == null ? item.date : iso(item.start);
-        const last = item.end > item.start ? iso(item.end - 1) : first;
-        if (date < first || date > last) continue;
-        const li = el('li');
-        const time = item.allDay ? '全天' : item.start == null ? item.time || '未公布时间' :
-          `${date === first ? hour(item.start) : '00:00'}${item.end > item.start ? '–' + (date === iso(item.end) ? hour(item.end) : '24:00') : ''}`;
-        li.append(el('strong', item.title), el('p', `${labels[item.kind]} · ${time}${item.location ? ' · ' + item.location : ''}`, 'campus-muted'), el('p', item.source, 'campus-muted'));
-        if (item.kind === 'event') li.append(button('取消收藏', () => task(agendaStatus, async () => {
-          await call('save', { id: item.id, action: 'remove' }); await Promise.all([loadAgenda(), loadFeed()]);
-        })));
-        list.append(li);
-      }
-      if (!list.childElementCount) box.append(el('p', '暂无已记录安排', 'campus-muted'));
-      return box;
-    });
-    days.replaceChildren(...columns);
+    if (!data.entries.length && data.truncated) agendaStatus.append(' · 本周结果不完整');
+    renderWeek(start,data.entries);
   }
+  agenda.append(el('p','明确标注二课的公开活动会自动显示；不代表已报名。', 'campus-muted'),link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login'));
   const refreshAgenda = () => task(agendaStatus, loadAgenda);
   const currentWeek = button('回到本周', () => { week = monday(); refreshAgenda(); });
   const demoLabel = label('显示示例', showDemo); demoLabel.className = 'campus-inline';
-  agenda.append(row(button('上周', () => { week -= 7 * DAY; refreshAgenda(); }),
+  const create=el('details',null,'campus-create'); create.append(el('summary','＋ 新建'));
+  const createMenu=el('div');
+  for(const kind of ['event','task','note']) {
+    createMenu.append(button(labels[kind],()=>{create.open=false;editItem(null,kind==='event'?iso(Date.now()):undefined,undefined,kind);}));
+  }
+  create.append(createMenu);
+  agenda.append(row(create,button('上周', () => { week -= 7 * DAY; refreshAgenda(); }),
     currentWeek, button('下周', () => { week += 7 * DAY; refreshAgenda(); }),
-    button('刷新安排', refreshAgenda), demoLabel), agendaStatus, days);
+    button('刷新安排', () => task(agendaStatus,()=>loadAgenda(true))), demoLabel), agendaStatus, days);
+  const tasks=section(calendarPage,'待办'),notes=section(calendarPage,'便笺');
+  tasks.append(taskList);notes.append(noteList);
+  const recycle = el('details'); recycle.append(el('summary','已移除事项'),trash);
+  recycle.ontoggle = () => { if(recycle.open) void task(agendaStatus,async()=>{
+    const result=await call('item-find'); trash.replaceChildren(...result.hidden.map(item=>{
+      const li=el('li',item.title); li.append(button('恢复',()=>task(agendaStatus,async()=>{await call('item-mutate',{action:'restore',id:item.id});li.remove();await loadAgenda();}))); return li;
+    })); if(!result.hidden.length) trash.append(el('li','没有已移除事项'));
+  }); };
+  agenda.append(recycle);
   showDemo.onchange = refreshAgenda;
   const importer = el('details'); importer.append(el('summary', '导入 ICS 或查看示例'));
   const kind = select([['course', '课程'], ['exam', '考试']]);
@@ -189,11 +289,12 @@ function mount(root) {
   })), importStatus, importedSources);
   agenda.append(importer);
 
-  const feed = section('资讯与活动');
-  const source = select([['', '所有来源'], ['news', '科大新闻网'], ['lug', '科大 LUG']]);
-  const sort = select([['time', '时间'], ['recommended', '推荐']]);
+  const feed = section(newsPage,'推荐与最新');
+  const source = select([['', '所有来源']]);
+  const sort = select([['recommended', '为你推荐'],['time', '按时间']]);
   const filter = el('input'); filter.type = 'search'; filter.maxLength = 160;
   const interest = el('input'); interest.type = 'text'; interest.maxLength = 256; interest.placeholder = '如 Linux、科研';
+  try { interest.value = localStorage.getItem('ustc-campus.interests') ?? ''; } catch { /* storage may be unavailable */ }
   const feedStatus = live(), feedList = el('ul', null, 'campus-list'), feedNodes = new Map();
   const feedArgs = () => ({ source: source.value || undefined, keyword: filter.value, sort: sort.value,
     interests: interest.value.split(/[,，、]+/).map(x => x.trim()).filter(Boolean) });
@@ -201,6 +302,7 @@ function mount(root) {
     const id = ++feedSeq;
     const data = await call('feed', feedArgs());
     if (id !== feedSeq) return;
+    if (!source.value && source.options.length===1) for(const s of data.sources) source.add(new Option(s.label,s.id));
     feedStatus.textContent = `${sort.value === 'recommended' ? '推荐排序' : '时间排序'} · ${data.items.length} 条 · ` + data.sources.map(s => `${s.label}：${s.fetchedAt != null ? `${iso(s.fetchedAt)} ${hour(s.fetchedAt)} 更新` : '无缓存'}${s.error ? `（${s.error}）` : ''}`).join('；');
     const active = new Set(data.items.map(item => item.id));
     for (const [key, node] of feedNodes) if (!active.has(key)) { node.remove(); feedNodes.delete(key); }
@@ -208,7 +310,7 @@ function mount(root) {
       let li = feedNodes.get(item.id);
       if (!li) {
         li = el('li'); li.append(el('strong'), el('p', null, 'campus-muted'));
-        if (item.source === 'lug' && item.date) li.append(button('收藏到本地日程', () => task(feedStatus, async () => {
+        if (item.start != null && item.date) li.append(button('收藏到本地日程', () => task(feedStatus, async () => {
           const action = li.lastElementChild.dataset.action;
           await call('save', { id: item.id, action }); await Promise.all([loadFeed(), loadAgenda()]);
         })));
@@ -218,8 +320,8 @@ function mount(root) {
       if (title.textContent !== item.title || title.dataset.url !== (item.url ?? '')) {
         title.replaceChildren(link(item.title, item.url)); title.dataset.url = item.url ?? '';
       }
-      li.children[1].textContent = [labels[item.source], item.source === 'news' ? `发布 ${item.date}` : item.date, item.time,
-        item.location, item.past && item.source === 'lug' ? '已结束' : null, item.reason].filter(Boolean).join(' · ');
+      li.children[1].textContent = [data.sources.find(s=>s.id===item.source)?.label ?? item.source, item.start == null ? `日期 ${item.date ?? '未注明'}` : item.date, item.time,
+        item.location, item.past && item.start != null ? '已结束' : null, item.reason].filter(Boolean).join(' · ');
       if (li.children.length === 3) {
         li.lastElementChild.dataset.action = item.saved ? 'remove' : 'save';
         li.lastElementChild.textContent = item.saved ? '取消收藏' : '收藏到本地日程';
@@ -236,9 +338,11 @@ function mount(root) {
   });
   const refresh = button('刷新资讯', () => sync(true));
   for (const field of [source, sort, filter, interest]) field.onchange = doFilter;
+  interest.onchange=()=>{try {localStorage.setItem('ustc-campus.interests',interest.value);} catch { /* storage may be unavailable */ } doFilter();};
+  feed.append(el('p','兴趣匹配和近期活动优先，已知日程冲突降权；不判断报名资格。','campus-muted'));
   feed.append(row(label('来源', source), label('排序', sort), label('关键词', filter), label('兴趣', interest), button('应用筛选', doFilter), refresh), feedStatus, feedList);
 
-  const materials = section('也西书架');
+  const materials = section(newsPage,'也西书架');
   const bookForm = el('form'), query = el('input'), search = el('button', '查资料'), bookStatus = live(), books = el('ul', null, 'campus-list');
   query.type = 'search'; query.required = true; query.maxLength = 160; query.placeholder = '如 数值分析 / 001046'; search.type = 'submit';
   bookForm.append(row(label('课号或课程名', query), search)); materials.append(bookForm, bookStatus, books);
@@ -259,8 +363,11 @@ function mount(root) {
     } finally { search.disabled = false; }
   }
   bookForm.onsubmit = event => { event.preventDefault(); void task(bookStatus, lookup); };
-  void refreshAgenda(); void doFilter().then(() => sync(false));
-  return () => { clearInterval(schoolTimer); lifetime.abort(); root.replaceChildren(); };
+  const onFocus = () => { if(!calendarPage.hidden) refreshAgenda(); };
+  window.addEventListener('focus', onFocus);
+  const feedTimer = setInterval(()=>{ if(!newsPage.hidden) void sync(false); }, 10 * 60_000);
+  void refreshAgenda(); void doFilter().then(()=>sync(false)).then(()=>{if(!calendarPage.hidden) refreshAgenda();});
+  return () => { window.removeEventListener('focus',onFocus); clearInterval(feedTimer); clearInterval(schoolTimer); lifetime.abort(); root.replaceChildren(); };
 }
 
 function CampusPage() {

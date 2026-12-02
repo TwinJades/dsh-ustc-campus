@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
   createSchool,
+  SCHOOL_CAS_LOGIN_URL,
   SCHOOL_LOGIN_URL,
   SCHOOL_PROFILE_DIR,
   SCHOOL_SOURCE,
@@ -41,6 +42,40 @@ const ACTIVITIES = {
     activities: [
       { courseName: '秘密课程甲', room: '神秘教室', weekday: 5 },
       { courseName: '秘密课程乙', room: '另一间教室', weekday: 3 }
+    ]
+  }
+};
+
+const WEEK_DATES = {
+  1: { 1: '2026-09-07', 2: '2026-09-08', 3: '2026-09-09', 4: '2026-09-10', 5: '2026-09-11', 6: '2026-09-12', 7: '2026-09-06' },
+  2: { 1: '2026-09-14', 2: '2026-09-15', 3: '2026-09-16', 4: '2026-09-17', 5: '2026-09-18', 6: '2026-09-19', 7: '2026-09-13' }
+};
+const DATED_LESSONS = {
+  lessons: LESSONS.lessons,
+  weekIndices: [1, 2],
+  oddWeekIndex2dayOfWeek2Date: WEEK_DATES
+};
+const DATED_ACTIVITIES = {
+  studentTableVm: {
+    activities: [
+      {
+        lessonId: 1001, courseCode: 'CS1001', courseName: '秘密课程甲', room: '神秘教室',
+        building: '教学楼', campus: '西区', weekday: 5, weeksArray: [1, 2],
+        startDate: '14:00', endDate: '15:30', startUnit: 5, endUnit: 6
+      },
+      {
+        lessonId: 1002, courseCode: 'CS1002', courseName: '秘密课程乙', room: '另一间教室',
+        building: '实验楼', campus: '东区', weekday: 3, weeksArray: [2],
+        startDate: '10:00', endDate: '11:40', startUnit: 3, endUnit: 4
+      },
+      {
+        lessonId: 1003, courseCode: 'CS1003', courseName: '周日课程', room: '周日教室',
+        weekday: 7, weeksArray: [2], startDate: '09:00', endDate: '10:00'
+      },
+      {
+        lessonId: 1004, courseCode: 'CS1004', courseName: '自定义日期', room: '自定义教室',
+        weekday: 1, weeksArray: [2], selfDefineDate: true
+      }
     ]
   }
 };
@@ -207,7 +242,7 @@ test('login opens the official page and returns pending without waiting for auth
   assert.equal((await school.status()).state, 'unavailable');
 });
 
-test('login completes in the background and exposes a unique selected count', async (t) => {
+test('login completes in the background and keeps the authenticated context for live summaries', async (t) => {
   const dir = tempDir(t);
   const calls = [];
   const page = fakePage();
@@ -228,14 +263,22 @@ test('login completes in the background and exposes a unique selected count', as
   assert.equal(status.source, SCHOOL_SOURCE);
   assert.equal(Number.isInteger(status.count), true);
 
-  await waitFor(() => launcher.contexts[0].closed, 'login browser was not closed');
+  assert.equal(launcher.contexts[0].closed, false, 'authenticated browser must stay open');
   assert.deepEqual(calls, [
     SCHOOL_SOURCE,
     `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
     `${PRINT_PREFIX}42/print-data/123456?weekIndex=`
   ]);
+  const liveSummary = await school.summary();
+  assert.equal(liveSummary.state, 'connected');
+  assert.equal(liveSummary.count, 2);
+  assert.equal(liveSummary.scheduleAvailable, true);
+  assert.equal(launcher.launches.length, 1, 'live summary must reuse the authenticated browser');
+  assert.equal(calls.length, 6, 'live summary must use the retained cookie jar');
+  summaryLeakCheck(liveSummary);
   summaryLeakCheck(status);
   await school.close();
+  assert.equal(launcher.contexts[0].closed, true, 'close must release the retained browser');
 });
 
 test('summary verifies read-only fixed paths and returns only derived counts', async (t) => {
@@ -774,5 +817,885 @@ test('a network failure while reading course data is reported as network', async
   assert.equal(summary.state, 'unavailable');
   assert.equal(summary.reason, 'network');
   assert.equal(summary.count, null);
+  await school.close();
+});
+
+test('agenda reuses the authenticated browser and serializes with summary', async (t) => {
+  const dir = tempDir(t);
+  const calls = [];
+  const base = mockRequest({ calls, data: DATED_LESSONS, print: DATED_ACTIVITIES });
+  let gate = null;
+  const page = fakePage();
+  const context = fakeContext({
+    page,
+    request: {
+      async get(url, options) {
+        if (gate?.pending) {
+          gate.pending = false;
+          gate.entered += 1;
+          await gate.wait;
+        }
+        return base.get(url, options);
+      }
+    }
+  });
+  context.cookies = () => assert.fail('cookies must never be read or exported');
+  context.storageState = () => assert.fail('storage state must never be exported');
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
+
+  await school.login();
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  calls.length = 0;
+
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  gate = { pending: true, entered: 0, wait };
+  const agendaPromise = school.agenda({ from: '2026-09-14', through: '2026-09-20' });
+  await waitFor(() => gate.entered === 1, 'agenda did not start');
+  const summaryPromise = school.summary();
+  await sleep(10);
+  assert.equal(gate.entered, 1, 'summary must wait for the agenda read to finish');
+  assert.equal(launcher.launches.length, 1);
+  release();
+
+  const [agenda, summary] = await Promise.all([agendaPromise, summaryPromise]);
+  assert.equal(summary.state, 'connected');
+  assert.equal(summary.count, 2);
+  assert.equal(agenda.state, 'ok');
+  assert.equal(agenda.entries.length, 2);
+  assert.equal(launcher.launches.length, 1, 'both operations must share the authenticated browser');
+  assert.equal(context.closed, false);
+  assert.deepEqual(calls, [
+    SCHOOL_SOURCE,
+    `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
+    `${PRINT_PREFIX}42/print-data/123456?weekIndex=`,
+    SCHOOL_SOURCE,
+    `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
+    `${PRINT_PREFIX}42/print-data/123456?weekIndex=`
+  ]);
+  await school.close();
+  assert.equal(context.closed, true);
+});
+
+test('agenda returns only platform-dated rows inside the requested range', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({ data: DATED_LESSONS, print: DATED_ACTIVITIES })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-14', through: '2026-09-20' });
+  assert.equal(result.state, 'ok');
+  assert.equal(result.timezone, 'Asia/Shanghai');
+  assert.equal(result.from, '2026-09-14');
+  assert.equal(result.through, '2026-09-20');
+  assert.equal(result.complete, false, 'a self-defined date was not expanded');
+  assert.deepEqual(result.entries.map((entry) => entry.date), ['2026-09-16', '2026-09-18']);
+  assert.deepEqual(result.entries.map((entry) => entry.start), ['10:00', '14:00']);
+  assert.equal(result.entries[1].end, '15:30');
+  assert.equal(result.entries[1].room, '神秘教室');
+  assert.equal(result.entries[1].building, '教学楼');
+  assert.equal(result.entries[1].campus, '西区');
+  assert.equal(result.entries[1].startUnit, 5);
+  assert.ok(result.warnings.includes('custom_dates_not_expanded:1'));
+
+  const serialized = JSON.stringify(result.entries);
+  for (const internal of ['lessonId', 'courseCode', 'CS1001', 'CS1002', '1001', '1002', '123456']) {
+    assert.ok(!serialized.includes(internal), `agenda leaked internal field ${internal}`);
+  }
+  assert.equal(existsSync(join(dir, SCHOOL_STATUS_FILE)), false, 'agenda must not persist timetable rows');
+  await school.close();
+});
+
+test('agenda follows the platform Sunday-first week mapping', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({ data: DATED_LESSONS, print: DATED_ACTIVITIES })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-13', through: '2026-09-13' });
+  assert.equal(result.state, 'ok');
+  assert.deepEqual(result.entries.map((entry) => entry.date), ['2026-09-13']);
+  assert.equal(result.entries[0].title, '周日课程');
+  assert.equal(result.entries[0].week, 2);
+  await school.close();
+});
+
+test('agenda does not invent dates when the week mapping is absent', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({
+        data: { lessons: DATED_LESSONS.lessons, weekIndices: DATED_LESSONS.weekIndices },
+        print: DATED_ACTIVITIES
+      })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-14', through: '2026-09-20' });
+  assert.equal(result.state, 'unavailable');
+  assert.equal(result.reason, 'date_mapping');
+  assert.deepEqual(result.entries, []);
+  await school.close();
+});
+
+test('agenda reports missing weekdays instead of guessing them', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({
+        data: {
+          lessons: DATED_LESSONS.lessons,
+          weekIndices: [1, 2],
+          oddWeekIndex2dayOfWeek2Date: { 2: { 1: '2026-09-14', 7: '2026-09-13' } }
+        },
+        print: DATED_ACTIVITIES
+      })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-14', through: '2026-09-18' });
+  assert.equal(result.state, 'ok');
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.entries, []);
+  assert.ok(result.warnings.includes('date_mapping_missing:2'));
+  await school.close();
+});
+
+test('agenda refuses an unbounded or invalid range before launching a browser', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher();
+  const school = createSchool({ dir, launcher });
+
+  for (const range of [
+    { from: '2026-09-01', through: '2026-10-10' },
+    { from: '2026-09-20', through: '2026-09-01' },
+    { from: 'not-a-date', through: '2026-09-01' }
+  ]) {
+    const result = await school.agenda(range);
+    assert.equal(result.state, 'unavailable');
+    assert.equal(result.reason, 'invalid_range');
+    assert.deepEqual(result.entries, []);
+  }
+  assert.equal(launcher.launches.length, 0);
+  await school.close();
+});
+
+test('agenda reports signed_out on a fresh profile and releases its temporary browser', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({ contextUrl: PASSPORT_URL, contextHtml: '<html>统一身份认证</html>' })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-14', through: '2026-09-20' });
+  assert.equal(result.state, 'signed_out');
+  assert.deepEqual(result.entries, []);
+  assert.equal(launcher.contexts[0].closed, true);
+  await school.close();
+});
+
+test('summary drops the retained browser when the session has expired', async (t) => {
+  const dir = tempDir(t);
+  const page = fakePage();
+  const context = fakeContext({ page, request: mockRequest() });
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
+
+  await school.login();
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  context.request = mockRequest({ contextUrl: PASSPORT_URL, contextHtml: '<html>登录</html>' });
+
+  const summary = await school.summary();
+  assert.equal(summary.state, 'expired');
+  assert.equal(summary.count, null);
+  assert.equal(context.closed, true);
+  assert.equal((await school.status()).state, 'expired');
+  await school.close();
+});
+
+test('agenda is complete when every requested week is mapped', async (t) => {
+  const dir = tempDir(t);
+  const activities = {
+    studentTableVm: {
+      activities: DATED_ACTIVITIES.studentTableVm.activities.slice(0, 2)
+    }
+  };
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({ data: DATED_LESSONS, print: activities })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.agenda({ from: '2026-09-14', through: '2026-09-20' });
+  assert.equal(result.state, 'ok');
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.entries.map((entry) => entry.date), ['2026-09-16', '2026-09-18']);
+  await school.close();
+});
+
+test('logout clears only the dedicated profile and returns signed_out', async (t) => {
+  const dir = tempDir(t);
+  const page = fakePage();
+  const context = fakeContext({ page, request: mockRequest() });
+  let clears = 0;
+  context.clearCookies = async () => { clears += 1; };
+  context.cookies = () => assert.fail('logout must not export cookies');
+  context.storageState = () => assert.fail('logout must not export storage state');
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
+
+  await school.login();
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  const result = await school.logout();
+
+  assert.equal(result.state, 'signed_out');
+  assert.equal(result.connected, false);
+  assert.equal(result.authenticated, false);
+  assert.equal(result.cookiesCleared, true);
+  assert.equal(clears, 1);
+  assert.equal(context.closed, true);
+  assert.equal(launcher.launches.length, 1);
+  assert.ok(launcher.launches.every((entry) => entry.profileDir === join(dir, SCHOOL_PROFILE_DIR)));
+
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.state, 'signed_out');
+  assert.equal(stored.connectedAt, null);
+  assert.equal(stored.reason, 'logout');
+  assert.equal((await school.status()).state, 'signed_out');
+  await school.close();
+});
+
+test('logout clears a persisted dedicated profile without a live context', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  let clears = 0;
+  const context = fakeContext();
+  context.clearCookies = async () => { clears += 1; };
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.logout();
+  assert.equal(result.state, 'signed_out');
+  assert.equal(result.cookiesCleared, true);
+  assert.equal(clears, 1);
+  assert.equal(launcher.launches.length, 1);
+  assert.equal(launcher.launches[0].options.headless, true);
+  assert.equal(launcher.launches[0].profileDir, join(dir, SCHOOL_PROFILE_DIR));
+  assert.equal(context.closed, true);
+  await school.close();
+});
+
+test('logout without a dedicated profile opens no browser', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher();
+  const school = createSchool({ dir, launcher });
+
+  const result = await school.logout();
+  assert.equal(result.state, 'signed_out');
+  assert.equal(result.cookiesCleared, true);
+  assert.equal(launcher.launches.length, 0);
+  await school.close();
+});
+
+test('logout cancels a pending login and awaits its browser cleanup', async (t) => {
+  const dir = tempDir(t);
+  const loginPage = fakePage();
+  const loginContext = fakeContext({ page: loginPage, request: mockRequest() });
+  let loginCleared = 0;
+  loginContext.clearCookies = async () => { loginCleared += 1; };
+  const clearContext = fakeContext();
+  let profileClears = 0;
+  clearContext.clearCookies = async () => { profileClears += 1; };
+  const launcher = makeLauncher({
+    context: (index) => (index === 0 ? loginContext : clearContext)
+  });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 10000 });
+
+  assert.equal((await school.login()).state, 'pending');
+  const result = await school.logout();
+  assert.equal(result.state, 'signed_out');
+  assert.equal(result.cookiesCleared, true);
+  assert.equal(loginCleared, 0);
+  assert.equal(profileClears, 1);
+  assert.equal(loginContext.closed, true);
+  assert.equal(clearContext.closed, true);
+  assert.equal(launcher.launches.length, 2);
+  await school.close();
+});
+
+test('logout is unavailable after close and never reopens the profile', async (t) => {
+  const dir = tempDir(t);
+  const context = fakeContext();
+  let clears = 0;
+  context.clearCookies = async () => { clears += 1; };
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher });
+
+  await school.logout();
+  await school.close();
+  const result = await school.logout();
+  assert.equal(result.state, 'unavailable');
+  assert.equal(result.reason, 'closed');
+  assert.equal(clears, 0);
+  assert.equal(launcher.launches.length, 0);
+});
+
+test('login reuses a retained session instead of opening the profile twice', async (t) => {
+  const dir = tempDir(t);
+  const page = fakePage();
+  const context = fakeContext({ page, request: mockRequest() });
+  context.clearCookies = async () => {};
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
+
+  await school.login();
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  const repeated = await school.login();
+  assert.equal(repeated.state, 'connected');
+  assert.equal(repeated.count, 2);
+  assert.equal(launcher.launches.length, 1);
+  assert.equal(context.closed, false);
+  await school.close();
+});
+
+const CAS_SERVICE = `${SCHOOL_CAS_LOGIN_URL}?service=https%3A%2F%2Fjw.ustc.edu.cn%2Fhome`;
+const USER_INPUT = 'input[placeholder*="学工号"], input[placeholder*="GID"], input[name="username"], input#username';
+const PASS_INPUT = 'input[type="password"]';
+const SUBMIT_INPUT = 'button, input[type="submit"]';
+const PASSWORD_FORM = 'form:has(input[type="password"])';
+
+function fakeVault(initial = null, { removeError = null } = {}) {
+  const state = {
+    value: initial ? { ...initial } : null,
+    reads: 0,
+    saves: [],
+    removes: 0
+  };
+  return {
+    available: true,
+    state,
+    async read() {
+      state.reads += 1;
+      return state.value ? { ...state.value } : null;
+    },
+    async save(value) {
+      state.saves.push({ ...value });
+      state.value = { ...value };
+    },
+    async remove() {
+      state.removes += 1;
+      if (removeError) throw removeError;
+      state.value = null;
+    },
+    async exists() {
+      return Boolean(state.value);
+    }
+  };
+}
+
+function locatorList(items) {
+  return {
+    count: async () => items.length,
+    nth: (index) => items[index]
+  };
+}
+
+function fakeCasPage({
+  casUrl = CAS_SERVICE,
+  action = '',
+  method = 'post',
+  buttonText = '登录',
+  bodyText = '',
+  afterSubmit = null,
+  hiddenPasswordForm = false,
+  unifiedHref = null,
+  unifiedText = '统一身份认证登录',
+  jwLoginUrl = 'https://jw.ustc.edu.cn/login?refer=https%3A%2F%2Fjw.ustc.edu.cn%2Fhome'
+} = {}) {
+  let url = SCHOOL_LOGIN_URL;
+  let closed = false;
+  let body = bodyText;
+  const fills = [];
+  let clicks = 0;
+  let anchorClicks = 0;
+
+  const item = (text, onFill) => ({
+    isVisible: async () => true,
+    isEnabled: async () => true,
+    fill: async (value) => { if (onFill) onFill(value); },
+    click: async () => {
+      clicks += 1;
+      if (afterSubmit) await afterSubmit(page);
+    },
+    innerText: async () => text,
+    getAttribute: async (name) => (name === 'value' ? text : null)
+  });
+
+  const username = item('', (value) => fills.push({ field: 'username', value }));
+  const password = item('', (value) => fills.push({ field: 'password', value }));
+  const button = item(buttonText);
+  const form = {
+    count: async () => 1,
+    nth: () => form,
+    getAttribute: async (name) => {
+      if (name === 'action') return action;
+      if (name === 'method') return method;
+      return null;
+    },
+    locator: (selector) => {
+      if (selector === USER_INPUT) return locatorList([username]);
+      if (selector === PASS_INPUT) return locatorList([password]);
+      if (selector === SUBMIT_INPUT) return locatorList([button]);
+      throw new Error(`unexpected form selector ${selector}`);
+    }
+  };
+  const hiddenPassword = {
+    isVisible: async () => false,
+    isEnabled: async () => true,
+    fill: async () => {},
+    click: async () => {},
+    innerText: async () => '',
+    getAttribute: async () => null
+  };
+  const hiddenForm = {
+    count: async () => 1,
+    nth: () => hiddenForm,
+    getAttribute: async () => null,
+    locator: (selector) => (selector === PASS_INPUT ? locatorList([hiddenPassword]) : locatorList([]))
+  };
+  const anchor = {
+    isVisible: async () => true,
+    innerText: async () => unifiedText,
+    getAttribute: async (name) => (name === 'href' ? unifiedHref : null),
+    click: async () => {
+      anchorClicks += 1;
+      url = casUrl;
+    }
+  };
+  const bodyLocator = { count: async () => 1, innerText: async () => body };
+
+  const page = {
+    gotos: [],
+    fills,
+    get clicks() { return clicks; },
+    get anchorClicks() { return anchorClicks; },
+    async goto(target) {
+      this.gotos.push(target);
+      url = unifiedHref ? jwLoginUrl : casUrl;
+    },
+    url: () => url,
+    isClosed: () => closed,
+    advance(next) { url = next; },
+    setBody(next) { body = next; },
+    get bodyText() { return body; },
+    close() { closed = true; },
+    get closed() { return closed; },
+    locator(selector) {
+      if (selector === PASSWORD_FORM) {
+        return locatorList(hiddenPasswordForm ? [form, hiddenForm] : [form]);
+      }
+      if (selector === '#login-unified-wrapper') {
+        return locatorList(unifiedHref ? [anchor] : []);
+      }
+      if (selector === 'body') return bodyLocator;
+      throw new Error(`unexpected page selector ${selector}`);
+    }
+  };
+  return page;
+}
+
+function expiredContext() {
+  return fakeContext({
+    request: mockRequest({ contextUrl: PASSPORT_URL, contextHtml: '<html>统一身份认证</html>' })
+  });
+}
+
+test('credential status and save/forget expose booleans only and never the account', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault();
+  const school = createSchool({ dir, launcher: makeLauncher(), vault });
+
+  const saved = await school.saveCredentials({ username: 'PB123456', password: 's3cret-密码' });
+  assert.equal(saved.saved, true);
+  assert.equal(saved.available, true);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.requiresLogout, false);
+  assert.equal(vault.state.value.username, 'PB123456');
+
+  const status = await school.credentialStatus();
+  for (const value of Object.values(status)) assert.equal(typeof value, 'boolean');
+  const serialized = JSON.stringify(status);
+  assert.ok(!serialized.includes('PB123456'));
+  assert.ok(!serialized.includes('s3cret'));
+
+  const forgotten = await school.forgetCredentials();
+  for (const value of Object.values(forgotten)) assert.equal(typeof value, 'boolean');
+  assert.equal(forgotten.saved, false);
+  assert.equal(vault.state.value, null);
+  assert.equal(vault.state.removes, 1);
+
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.credentialPause, true);
+  await school.close();
+});
+
+test('manual login never fills or reads a password field', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000001', password: 'never-typed-by-us' });
+  const page = fakePage();
+  const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 5, loginTimeoutMs: 100 });
+
+  const pending = await school.login({ manual: true });
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.reason, 'auth');
+  assert.equal(page.gotos[0], SCHOOL_LOGIN_URL);
+  assert.equal(launcher.launches[0].options.headless, false);
+  assert.equal(vault.state.reads, 0, 'manual login must not use the stored credential');
+  assert.ok(!('fills' in page));
+  await school.close();
+});
+
+test('login(false) submits the saved credential once from a signed-out state', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000002', password: 'saved-password' });
+  const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
+  const launcher = makeLauncher({ context: () => fakeContext({ page: cas, request: mockRequest() }) });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  const pending = await school.login(false);
+  assert.equal(pending.state, 'pending');
+  assert.equal(launcher.launches[0].options.headless, false);
+  await waitFor(async () => (await school.status()).state === 'connected', 'stored login did not connect');
+  assert.equal(cas.clicks, 1);
+  assert.deepEqual(cas.fills, [
+    { field: 'username', value: 'PB000002' },
+    { field: 'password', value: 'saved-password' }
+  ]);
+  await school.close();
+});
+
+test('an expired session reconnects once in a headless background window', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000003', password: 'auto-password' });
+  const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
+  const loginContext = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: (index) => (index === 1 ? loginContext : expiredContext())
+  });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  const initial = await school.summary();
+  assert.equal(initial.state, 'expired');
+  await waitFor(async () => (await school.status()).state === 'connected', 'auto reconnect did not connect');
+  assert.equal(cas.clicks, 1);
+  assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000003', 'auto-password']);
+  assert.equal(vault.state.reads, 1);
+  assert.equal(launcher.launches[1].options.headless, true);
+  assert.equal(loginContext.closed, false, 'the reconnected context is retained');
+
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.autoFor, null);
+  await school.close();
+  assert.equal(loginContext.closed, true);
+});
+
+test('a failed background reconnect submits once and does not storm', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000004', password: 'wrong-password' });
+  const cas = fakeCasPage({ afterSubmit: async () => cas.setBody('用户名或密码不正确') });
+  const loginContext = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: (index) => (index === 1 ? loginContext : expiredContext())
+  });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  await school.summary();
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'expired' && status.reason === 'credentials';
+  }, 'failed reconnect did not settle');
+  assert.equal(cas.clicks, 1);
+  assert.equal(vault.state.reads, 1);
+  assert.equal(loginContext.closed, true);
+
+  assert.equal((await school.summary()).state, 'expired');
+  assert.equal(cas.clicks, 1, 'the same expiry must not be retried automatically');
+  assert.equal(vault.state.reads, 1);
+  await school.close();
+});
+
+test('a hostile login origin is rejected before any fill', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000005', password: 'hostile-password' });
+  const cas = fakeCasPage({ casUrl: 'https://id.ustc.edu.cn.evil.example/cas/login?service=x' });
+  const loginContext = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: (index) => (index === 1 ? loginContext : expiredContext())
+  });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  await school.summary();
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'unavailable' && status.reason === 'origin';
+  }, 'hostile origin did not settle');
+  assert.equal(cas.fills.length, 0);
+  assert.equal(cas.clicks, 0);
+  assert.equal(loginContext.closed, true);
+  const serialized = JSON.stringify(await school.status());
+  assert.ok(!serialized.includes('hostile-password'));
+  await school.close();
+});
+
+test('a changed form action is never submitted to', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000006', password: 'foreign-action-password' });
+  const cas = fakeCasPage({ action: 'https://evil.example/login' });
+  const loginContext = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: (index) => (index === 1 ? loginContext : expiredContext())
+  });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  await school.summary();
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'unavailable' && status.reason === 'incompatible';
+  }, 'foreign action did not settle');
+  assert.equal(cas.fills.length, 0);
+  assert.equal(cas.clicks, 0);
+  assert.equal(loginContext.closed, true);
+  await school.close();
+});
+
+test('MFA is never automated: background stops and a user login waits for the person', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000007', password: 'mfa-password' });
+  const autoCas = fakeCasPage({ afterSubmit: async () => autoCas.setBody('请输入验证码') });
+  const userCas = fakeCasPage({ afterSubmit: async () => userCas.setBody('请输入验证码') });
+  const autoContext = fakeContext({ page: autoCas, request: mockRequest() });
+  const userContext = fakeContext({ page: userCas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: (index) => {
+      if (index === 1) return autoContext;
+      if (index === 2) return userContext;
+      return expiredContext();
+    }
+  });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  await school.summary();
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'expired' && status.reason === 'mfa';
+  }, 'background MFA did not stop');
+  assert.equal(autoCas.clicks, 1);
+  assert.equal(autoContext.closed, true);
+
+  const pending = await school.login();
+  assert.equal(pending.state, 'pending');
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'pending' && status.reason === 'mfa';
+  }, 'manual MFA did not become pending');
+  assert.equal(userCas.clicks, 1, 'the credential is submitted only once');
+  assert.equal(userContext.closed, false, 'the window stays open for the user');
+  assert.equal(launcher.launches[2].options.headless, false);
+  await school.close();
+  assert.equal(userContext.closed, true);
+});
+
+test('saving a different account is refused while the old session is live', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault();
+  const page = fakePage();
+  const context = fakeContext({ page, request: mockRequest() });
+  context.clearCookies = async () => {};
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+
+  await school.login({ manual: true });
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'manual login did not connect');
+
+  const rejected = await school.saveCredentials({ username: 'PB000008', password: 'new-account' });
+  assert.equal(rejected.saved, false);
+  assert.equal(rejected.requiresLogout, true);
+  assert.equal(rejected.reason, 'logout_required');
+  assert.equal(vault.state.saves.length, 0, 'the old account keeps its session');
+  assert.equal((await school.status()).state, 'connected');
+
+  const out = await school.logout();
+  assert.equal(out.state, 'signed_out');
+  assert.equal(context.closed, true);
+  const saved = await school.saveCredentials({ username: 'PB000008', password: 'new-account' });
+  assert.equal(saved.saved, true);
+  assert.equal(vault.state.value.username, 'PB000008');
+  await school.close();
+});
+
+test('logout deletes saved credentials and persists a pause that survives restart', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000009', password: 'old-password' });
+  const school = createSchool({ dir, launcher: makeLauncher(), vault });
+
+  const out = await school.logout();
+  assert.equal(out.state, 'signed_out');
+  assert.equal(out.credentialsRemoved, true);
+  assert.equal(vault.state.value, null);
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.credentialPause, true);
+  await school.close();
+
+  // A restart with a credential still present (simulating a failed delete) must
+  // not auto-submit while the persisted pause is set.
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: null, scheduleAvailable: null,
+    checkedAt: Date.now(), connectedAt: Date.now() - 60000, reason: null,
+    credentialPause: true, autoFor: null
+  }));
+  const restoredVault = fakeVault({ username: 'PB000009', password: 'old-password' });
+  const launcher = makeLauncher({ context: () => expiredContext() });
+  const restored = createSchool({ dir, launcher, vault: restoredVault, pollIntervalMs: 1, loginTimeoutMs: 200 });
+  const summary = await restored.summary();
+  assert.equal(summary.state, 'expired');
+  assert.equal(restoredVault.state.reads, 0, 'a logged-out credential must not be replayed');
+  assert.equal(launcher.launches.length, 1, 'only the verification browser is opened');
+  await restored.close();
+});
+
+test('logout pauses replay even when the credential store cannot delete', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault(
+    { username: 'PB000010', password: 'undeletable' },
+    { removeError: new Error('locked') }
+  );
+  const school = createSchool({ dir, launcher: makeLauncher(), vault });
+
+  const out = await school.logout();
+  assert.equal(out.state, 'signed_out');
+  assert.equal(out.credentialsRemoved, false);
+  assert.equal(vault.state.value.username, 'PB000010');
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.credentialPause, true, 'the pause is the fallback against replay');
+  await school.close();
+});
+
+test('stored login follows the official unified-login anchor once and submits the normal form', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000011', password: 'entry-password' });
+  const cas = fakeCasPage({
+    unifiedHref: '/ucas-sso/login',
+    action: 'login',
+    method: 'POST',
+    hiddenPasswordForm: true,
+    afterSubmit: async () => cas.advance(INFO_URL)
+  });
+  const context = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
+
+  const pending = await school.login(false);
+  assert.equal(pending.state, 'pending');
+  await waitFor(async () => (await school.status()).state === 'connected', 'entry login did not connect');
+  assert.equal(cas.anchorClicks, 1, 'the official entry is followed once');
+  assert.equal(cas.clicks, 1, 'the live-shaped form is submitted once');
+  assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000011', 'entry-password']);
+  assert.equal(launcher.launches[0].options.headless, false);
+  await school.close();
+});
+
+test('an absent form method is rejected instead of defaulting to GET', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000012', password: 'get-default-password' });
+  const cas = fakeCasPage({ method: null });
+  const context = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
+
+  const pending = await school.login(false);
+  assert.equal(pending.state, 'pending');
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'unavailable' && status.reason === 'incompatible';
+  }, 'a form without a POST method was not rejected');
+  assert.equal(cas.fills.length, 0);
+  assert.equal(cas.clicks, 0);
+  assert.equal(context.closed, true);
+  await school.close();
+});
+
+test('a hostile unified-login anchor is never clicked', async (t) => {
+  const dir = tempDir(t);
+  const vault = fakeVault({ username: 'PB000013', password: 'anchor-password' });
+  const cas = fakeCasPage({ unifiedHref: 'https://evil.example/login' });
+  const context = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
+
+  await school.login(false);
+  await waitFor(async () => {
+    const status = await school.status();
+    return status.state === 'unavailable' && status.reason === 'origin';
+  }, 'a hostile unified anchor was not rejected');
+  assert.equal(cas.anchorClicks, 0);
+  assert.equal(cas.fills.length, 0);
+  assert.equal(cas.clicks, 0);
+  await school.close();
+});
+
+test('saving a different account clears old cookies without deleting the profile', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  writeFileSync(join(dir, SCHOOL_PROFILE_DIR, 'Old Session'), 'old cookies');
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: 2, scheduleAvailable: true,
+    checkedAt: Date.now(), connectedAt: Date.now() - 1000, reason: null,
+    credentialPause: false, autoFor: null
+  }));
+  const vault = fakeVault({ username: 'PB_OLD', password: 'old-password' });
+  let clears = 0;
+  const context = fakeContext();
+  context.clearCookies = async () => { clears += 1; };
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault });
+
+  const saved = await school.saveCredentials({ username: 'PB_NEW', password: 'new-password' });
+  assert.equal(saved.saved, true);
+  assert.equal(clears, 1, 'the old dedicated cookies are cleared');
+  assert.equal(launcher.launches.length, 1);
+  assert.equal(launcher.launches[0].options.headless, true);
+  assert.equal(context.closed, true);
+  assert.equal(existsSync(join(dir, SCHOOL_PROFILE_DIR)), true, 'the user profile is kept');
+  assert.equal(existsSync(join(dir, SCHOOL_PROFILE_DIR, 'Old Session')), true);
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.state, 'signed_out');
+  assert.equal(stored.connectedAt, null);
+  assert.equal(stored.count, null);
+  assert.equal(stored.credentialPause, false);
+  assert.equal(vault.state.value.username, 'PB_NEW');
   await school.close();
 });

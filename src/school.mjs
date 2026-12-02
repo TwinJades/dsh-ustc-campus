@@ -6,17 +6,29 @@ import { join } from 'node:path';
 /**
  * Isolated USTC academic-system session.
  *
- * The user authenticates manually in a persistent Chrome/Edge profile that is
- * created inside the campus data directory. This module never reads, imports
- * or copies cookies from the everyday browser, a browser profile database or
- * another selection tool; the isolated browser itself stores and scopes them.
- * Only the school's registrable domain (`ustc.edu.cn`, eTLD+1) is accepted for
- * top-level navigation, and `jw.ustc.edu.cn` is the only origin read. Lookalike
- * hosts such as `evilustc.edu.cn` or `jw.ustc.edu.cn.evil.example` are rejected.
+ * The everyday browser is never read: the user authenticates in a persistent
+ * Chrome/Edge profile created inside the campus data directory, or the Host
+ * supplies a vault and this module submits exactly that explicit credential to
+ * the school's normal CAS form.  Only the school's registrable domain
+ * (`ustc.edu.cn`, eTLD+1) is accepted for top-level navigation, and
+ * `jw.ustc.edu.cn` is the only origin read.  Lookalike hosts such as
+ * `evilustc.edu.cn` or `jw.ustc.edu.cn.evil.example` are rejected.
+ *
+ * Stored credentials are only used for an explicit login or one background
+ * reconnect after a genuine expiry.  Logout deletes the vault entry and
+ * persists a pause, so a restart cannot replay it.  MFA is never automated.
  *
  * Read requests are limited to the fixed course-table paths below. No caller
  * supplied URL is ever fetched, and the public summary returns only a derived
  * course count and availability, never timetable rows, internal IDs or logs.
+ *
+ * After a successful login the headed context is retained in memory and all
+ * reads are serialized through it, because the school may issue session
+ * cookies that disappear when the browser closes.  Persistence across a Host
+ * restart is therefore NOT promised: it depends on Chromium's persistent
+ * cookie policy for this dedicated profile, not on this module.  `logout()`
+ * clears cookies only in that dedicated profile and never touches a normal
+ * Chrome/Edge profile.
  */
 
 export const SCHOOL_ORIGIN = 'https://jw.ustc.edu.cn';
@@ -24,9 +36,12 @@ export const SCHOOL_LOGIN_URL = `${SCHOOL_ORIGIN}/home`;
 export const SCHOOL_SOURCE = `${SCHOOL_ORIGIN}/for-std/course-table`;
 export const SCHOOL_STATUS_FILE = 'school.json';
 export const SCHOOL_PROFILE_DIR = 'school-browser';
+export const SCHOOL_CAS_LOGIN_URL = 'https://id.ustc.edu.cn/cas/login';
 
 const OFFICIAL_DOMAIN = 'ustc.edu.cn';
 const JW_HOST = 'jw.ustc.edu.cn';
+const CAS_HOST = 'id.ustc.edu.cn';
+const CAS_LOGIN_PATH = '/cas/login';
 const READ_CONTEXT_PATH = '/for-std/course-table';
 const READ_DATA_PATH = '/for-std/course-table/get-data';
 const INFO_PATH = /^\/for-std\/course-table\/info\/(\d+)$/;
@@ -35,13 +50,30 @@ const MAX_HTML_CHARS = 2_000_000;
 const STATUS_VERSION = 1;
 const STATUS_STATES = new Set(['connected', 'signed_out', 'expired', 'unavailable', 'unknown']);
 const REASONS = new Set([
-  'auth', 'browser', 'closed', 'incomplete', 'incompatible', 'network',
-  'origin', 'profile_missing', 'timeout', 'window_closed'
+  'auth', 'auto', 'browser', 'closed', 'credentials', 'incomplete', 'incompatible', 'logout',
+  'mfa', 'network', 'origin', 'profile_missing', 'timeout', 'window_closed'
 ]);
 
+const CAS_USERNAME_SELECTOR = 'input[placeholder*="学工号"], input[placeholder*="GID"], input[name="username"], input#username';
+const CAS_PASSWORD_SELECTOR = 'input[type="password"]';
+const CAS_SUBMIT_SELECTOR = 'button, input[type="submit"]';
+const CAS_LOGIN_LABEL = /^(?:登录|登\s*录|立即登录|Sign\s*In|Log\s*In)$/i;
+const CAS_BAD_CREDENTIALS = /密码错误|用户名或密码不正确|账号或密码(?:不|错误)|Invalid\s+credentials|incorrect\s+(?:username|password)/i;
+const CAS_MFA = /二次(?:身份)?验证|动态口令|动态密码|邮箱验证码|手机验证码|请输入验证码|验证码已发送|图形验证码|拖动.{0,6}滑块|slide.{0,12}verify|Trusted\s+email|Email\s+verification|Verification\s+code|one[-\s]time\s+(?:password|code)/i;
+const MAX_USERNAME_CHARS = 512;
+const MAX_PASSWORD_CHARS = 1024;
+const CREDENTIAL_CONTROL = /[\u0000-\u001f\u007f]/;
+
 const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_AUTO_LOGIN_TIMEOUT_MS = 2 * 60 * 1000;
 const DEFAULT_POLL_INTERVAL_MS = 750;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+
+
+const MAX_AGENDA_DAYS = 31;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const CLOCK_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 class LaunchError extends Error {
   constructor(reason = 'browser') {
@@ -89,14 +121,63 @@ function iso(value) {
   return Number.isFinite(value) ? new Date(value).toISOString() : null;
 }
 
+function dayStart(raw) {
+  const match = DATE_PATTERN.exec(typeof raw === 'string' ? raw : '');
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const value = Date.UTC(year, month - 1, day);
+  const date = new Date(value);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null;
+  }
+  return value;
+}
+
+function clockTime(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return CLOCK_PATTERN.test(value) ? value : null;
+}
+
+function periodNumber(raw) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 && value <= 24 ? value : null;
+}
+
+function boundedText(raw, max = 200) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+}
+
+function contextUsable(context) {
+  if (!context || typeof context.pages !== 'function') return Boolean(context);
+  try {
+    const pages = context.pages();
+    if (!Array.isArray(pages) || pages.length === 0) return false;
+    return pages.some((page) => page && (typeof page.isClosed !== 'function' || !page.isClosed()));
+  } catch {
+    return false;
+  }
+}
+
 function messageFor(state, reason) {
   switch (state) {
     case 'connected':
       return '已连接教务系统，可读取课表摘要。';
     case 'pending':
+      if (reason === 'mfa') return '请在打开的独立浏览器窗口完成学校的二次验证。';
+      if (reason === 'auto') return '正在使用已保存的凭据重新连接教务系统。';
       return '请在打开的独立浏览器窗口完成统一身份认证。';
     case 'expired':
-      return '教务登录已过期，请重新登录。';
+      switch (reason) {
+        case 'mfa':
+          return '教务登录已过期；学校要求二次验证，请在登录窗口完成。';
+        case 'credentials':
+          return '学校未接受已保存的统一身份凭据，请重新登录。';
+        default:
+          return '教务登录已过期，请重新登录。';
+      }
     case 'signed_out':
       return '尚未登录教务系统。点击登录后，请在独立浏览器窗口完成统一身份认证。';
     case 'unavailable':
@@ -128,10 +209,55 @@ function normalizeStored(raw) {
   const checkedAt = Number.isFinite(raw.checkedAt) ? raw.checkedAt : null;
   const connectedAt = Number.isFinite(raw.connectedAt) ? raw.connectedAt : null;
   const scheduleAvailable = typeof raw.scheduleAvailable === 'boolean' ? raw.scheduleAvailable : null;
+  const credentialPause = raw.credentialPause === true;
+  const autoFor = Number.isFinite(raw.autoFor) ? raw.autoFor : null;
   if (state === 'connected' && count === null) {
-    return { state: 'unavailable', count: null, scheduleAvailable: null, checkedAt, connectedAt, reason: 'incomplete' };
+    return {
+      state: 'unavailable', count: null, scheduleAvailable: null, checkedAt, connectedAt,
+      reason: 'incomplete', credentialPause, autoFor
+    };
   }
-  return { state, count: state === 'connected' ? count : null, scheduleAvailable: state === 'connected' ? scheduleAvailable : null, checkedAt, connectedAt, reason };
+  return {
+    state,
+    count: state === 'connected' ? count : null,
+    scheduleAvailable: state === 'connected' ? scheduleAvailable : null,
+    checkedAt,
+    connectedAt,
+    reason,
+    credentialPause,
+    autoFor
+  };
+}
+
+function exactLoginUrl(raw) {
+  const url = raw instanceof URL ? raw : parseUrl(raw);
+  return Boolean(
+    url
+    && url.protocol === 'https:'
+    && url.hostname === CAS_HOST
+    && !url.port
+    && !url.username
+    && !url.password
+    && url.pathname === CAS_LOGIN_PATH
+  );
+}
+
+function normalizeCredentials(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { username, password } = raw;
+  if (typeof username !== 'string' || typeof password !== 'string') return null;
+  if (!username || !password) return null;
+  if (username.length > MAX_USERNAME_CHARS || password.length > MAX_PASSWORD_CHARS) return null;
+  if (CREDENTIAL_CONTROL.test(username) || CREDENTIAL_CONTROL.test(password)) return null;
+  return { username, password };
+}
+
+function usableVault(vault) {
+  if (!vault || typeof vault !== 'object') return null;
+  for (const method of ['read', 'save', 'remove', 'exists']) {
+    if (typeof vault[method] !== 'function') return null;
+  }
+  return vault;
 }
 
 async function defaultLauncher(profileDir, options) {
@@ -153,6 +279,204 @@ async function defaultLauncher(profileDir, options) {
   throw new LaunchError('browser');
 }
 
+async function locatorCount(locator) {
+  try {
+    if (!locator || typeof locator.count !== 'function') return 0;
+    const value = await locator.count();
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function visibleItems(root, selector) {
+  if (!root || typeof root.locator !== 'function') return [];
+  let locator;
+  try { locator = root.locator(selector); } catch { return []; }
+  const count = await locatorCount(locator);
+  if (!count) return [];
+  const items = [];
+  for (let index = 0; index < count; index += 1) {
+    let item;
+    try { item = locator.nth(index); } catch { continue; }
+    if (!item) continue;
+    let visible = true;
+    try {
+      if (typeof item.isVisible === 'function') visible = await item.isVisible();
+    } catch {
+      visible = false;
+    }
+    if (visible) items.push(item);
+  }
+  return items;
+}
+
+async function elementText(item) {
+  try {
+    if (item && typeof item.innerText === 'function') {
+      const text = await item.innerText();
+      if (typeof text === 'string' && text.trim()) return text.trim();
+    }
+  } catch {
+    /* fall through to the value attribute */
+  }
+  try {
+    if (item && typeof item.getAttribute === 'function') {
+      const value = await item.getAttribute('value');
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  } catch {
+    /* no text */
+  }
+  return '';
+}
+
+async function pageBodyText(page) {
+  if (!page) return '';
+  try {
+    if (typeof page.bodyText === 'string') return page.bodyText;
+    if (typeof page.locator === 'function') {
+      const body = page.locator('body');
+      if (body && typeof body.innerText === 'function' && (await locatorCount(body)) === 1) {
+        const text = await body.innerText();
+        if (typeof text === 'string') return text;
+      }
+    }
+    if (typeof page.textContent === 'function') {
+      const text = await page.textContent('body');
+      if (typeof text === 'string') return text;
+    }
+  } catch {
+    /* page content is unavailable */
+  }
+  return '';
+}
+
+/**
+ * Submit the school's normal CAS form exactly once.  The current top-level page
+ * must be https://id.ustc.edu.cn/cas/login, the form must POST back to that
+ * same exact URL (an empty action is the normal page), and there must be one
+ * visible username field, one visible password field and one login button.
+ * Anything else returns without filling or clicking, so a hostile or changed
+ * form can never receive the stored credential.
+ */
+async function submitOfficialLoginForm(page, credentials) {
+  const current = page && typeof page.url === 'function' ? parseUrl(page.url()) : null;
+  if (!current) return { kind: 'origin' };
+  if (current.hostname !== CAS_HOST) return { kind: 'origin' };
+  if (!exactLoginUrl(current)) return { kind: 'form' };
+  if (typeof page.locator !== 'function') return { kind: 'form' };
+
+
+  let forms;
+  try { forms = await visibleItems(page, 'form:has(input[type="password"])'); } catch { return { kind: 'form' }; }
+  const candidates = [];
+  for (const candidate of forms) {
+    const passwords = await visibleItems(candidate, CAS_PASSWORD_SELECTOR);
+    if (passwords.length === 1) candidates.push({ form: candidate, passwords });
+  }
+  if (candidates.length !== 1) return { kind: 'form' };
+  const { form, passwords } = candidates[0];
+
+  let method = '';
+  try { method = String((await form.getAttribute('method')) ?? '').trim().toLowerCase(); } catch { method = ''; }
+  if (method !== 'post') return { kind: 'form' };
+
+  let formTarget = '';
+  try { formTarget = String((await form.getAttribute('target')) ?? '').trim(); } catch { formTarget = ''; }
+  if (formTarget && formTarget !== '_self') return { kind: 'form' };
+
+  let action = '';
+  try { action = String((await form.getAttribute('action')) ?? '').trim(); } catch { action = ''; }
+  if (action && action !== '#') {
+    let resolved;
+    try { resolved = new URL(action, current); } catch { return { kind: 'form' }; }
+    if (!exactLoginUrl(resolved)) return { kind: 'form' };
+  }
+
+  const usernames = await visibleItems(form, CAS_USERNAME_SELECTOR);
+  if (usernames.length !== 1 || passwords.length !== 1) return { kind: 'form' };
+
+  const controls = await visibleItems(form, CAS_SUBMIT_SELECTOR);
+  const buttons = [];
+  for (const control of controls) {
+    if (!CAS_LOGIN_LABEL.test(await elementText(control))) continue;
+    let type = '';
+    try { type = String((await control.getAttribute('type')) ?? '').trim().toLowerCase(); } catch { type = ''; }
+    if (type && type !== 'submit') continue;
+    let formAction = '';
+    try { formAction = String((await control.getAttribute('formaction')) ?? '').trim(); } catch { formAction = ''; }
+    if (formAction) {
+      let resolved;
+      try { resolved = new URL(formAction, current); } catch { continue; }
+      if (!exactLoginUrl(resolved)) continue;
+    }
+    let formMethod = '';
+    try { formMethod = String((await control.getAttribute('formmethod')) ?? '').trim().toLowerCase(); } catch { formMethod = ''; }
+    if (formMethod && formMethod !== 'post') continue;
+    let buttonTarget = '';
+    try { buttonTarget = String((await control.getAttribute('formtarget')) ?? '').trim(); } catch { buttonTarget = ''; }
+    if (buttonTarget && buttonTarget !== '_self') continue;
+    buttons.push(control);
+  }
+  if (buttons.length !== 1) return { kind: 'form' };
+  let enabled = true;
+  try {
+    if (typeof buttons[0].isEnabled === 'function') enabled = await buttons[0].isEnabled();
+  } catch {
+    enabled = false;
+  }
+  if (!enabled) return { kind: 'form' };
+
+  try {
+    await usernames[0].fill(credentials.username);
+    await passwords[0].fill(credentials.password);
+  } catch {
+    return { kind: 'form' };
+  }
+  try {
+    await buttons[0].click();
+  } catch {
+    return { kind: 'unavailable' };
+  }
+  return { kind: 'submitted' };
+}
+
+/**
+ * The school's own `/login` page exposes exactly one unified-login anchor.
+ * Follow it at most once, and only when its resolved HTTPS destination is the
+ * fixed school entry, never an arbitrary link supplied by page content.
+ */
+async function followUnifiedLogin(page, current) {
+  if (!page || typeof page.locator !== 'function') return { kind: 'missing' };
+  const anchors = await visibleItems(page, '#login-unified-wrapper');
+  if (anchors.length !== 1) return { kind: 'missing' };
+  const anchor = anchors[0];
+  let href = '';
+  try { href = String((await anchor.getAttribute('href')) ?? '').trim(); } catch { return { kind: 'missing' }; }
+  if (!href) return { kind: 'missing' };
+  let resolved;
+  try { resolved = new URL(href, current); } catch { return { kind: 'origin' }; }
+  const allowed = resolved.protocol === 'https:'
+    && !resolved.port
+    && !resolved.username
+    && !resolved.password
+    && (
+      (resolved.hostname === JW_HOST && resolved.pathname === '/ucas-sso/login')
+      || exactLoginUrl(resolved)
+    );
+  if (!allowed) return { kind: 'origin' };
+  let target = '';
+  try { target = String((await anchor.getAttribute('target')) ?? '').trim(); } catch { target = ''; }
+  if (target && target !== '_self') return { kind: 'missing' };
+  if (!/统一身份认证登录/.test(await elementText(anchor))) return { kind: 'missing' };
+  try {
+    await anchor.click({ noWaitAfter: true });
+  } catch {
+    return { kind: 'failed' };
+  }
+  return { kind: 'clicked' };
+}
 /**
  * @param {object} options
  * @param {string} options.dir campus data directory (profile and status live here)
@@ -161,6 +485,8 @@ async function defaultLauncher(profileDir, options) {
  * @param {number} [options.loginTimeoutMs]
  * @param {number} [options.pollIntervalMs]
  * @param {number} [options.requestTimeoutMs]
+ * @param {{read:Function,save:Function,remove:Function,exists:Function}} [options.vault]
+ *   explicit credential store supplied by the Host; never a page or a browser profile
  */
 export function createSchool({
   dir,
@@ -168,16 +494,22 @@ export function createSchool({
   now = Date.now,
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
-  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  vault = null
 } = {}) {
   if (typeof dir !== 'string' || !dir) throw new TypeError('dir must be a non-empty string');
   if (typeof launcher !== 'function') throw new TypeError('launcher must be a function');
+  if (vault != null && !usableVault(vault)) {
+    throw new TypeError('vault must provide read, save, remove and exists');
+  }
 
   const profileDir = join(dir, SCHOOL_PROFILE_DIR);
   const statusPath = join(dir, SCHOOL_STATUS_FILE);
   const pollMs = Math.max(1, Math.trunc(pollIntervalMs));
   const requestMs = Math.max(1, Math.trunc(requestTimeoutMs));
   const loginMs = Math.max(1, Math.trunc(loginTimeoutMs));
+  const autoMs = Math.max(1, Math.min(loginMs, DEFAULT_AUTO_LOGIN_TIMEOUT_MS));
+  const credentialsVault = usableVault(vault);
 
   mkdirSync(dir, { recursive: true });
   let record = loadRecord();
@@ -187,19 +519,40 @@ export function createSchool({
   let loginStarting = null;
   let startingContext = null;
   let verifyContext = null;
+  let live = null;
+  let reading = Promise.resolve();
+  let loggingOut = null;
+  let autoStarting = false;
+  let autoTask = null;
+  let autoWanted = false;
+
+  function serialized(task) {
+    const run = reading.then(task, task);
+    reading = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async function dropLive() {
+    const current = live;
+    live = null;
+    if (current) await closeQuietly(current.context);
+  }
 
   function loadRecord() {
     let raw;
     try {
       raw = JSON.parse(readFileSync(statusPath, 'utf8'));
     } catch (error) {
-      return error && error.code === 'ENOENT' ? null : { state: 'unknown', count: null, scheduleAvailable: null, checkedAt: null, connectedAt: null, reason: null };
+      return error && error.code === 'ENOENT' ? null : {
+        state: 'unknown', count: null, scheduleAvailable: null, checkedAt: null,
+        connectedAt: null, reason: null, credentialPause: false, autoFor: null
+      };
     }
     return normalizeStored(raw);
   }
 
-  function persist() {
-    if (!record || closed) return;
+  function persist(force = false) {
+    if (!record || (closed && !force)) return;
     const temporary = `${statusPath}.${randomUUID()}.tmp`;
     try {
       writeFileSync(temporary, JSON.stringify({ version: STATUS_VERSION, ...record }), { mode: 0o600 });
@@ -248,7 +601,9 @@ export function createSchool({
       scheduleAvailable: state === 'connected' ? scheduleAvailable : null,
       checkedAt: timestamp,
       connectedAt: state === 'connected' ? timestamp : record?.connectedAt ?? null,
-      reason
+      reason,
+      credentialPause: record?.credentialPause === true,
+      autoFor: state === 'connected' ? null : record?.autoFor ?? null
     };
     persist();
     return viewRecord();
@@ -269,6 +624,198 @@ export function createSchool({
 
   function saveNotConnected(priorConnected, reason = null) {
     return save({ state: priorConnected ? 'expired' : 'signed_out', reason });
+  }
+
+  function saveLoggedOut() {
+    if (closed) return view('unavailable', { reason: 'closed' });
+    record = {
+      state: 'signed_out',
+      count: null,
+      scheduleAvailable: null,
+      checkedAt: now(),
+      connectedAt: null,
+      reason: 'logout',
+      credentialPause: true,
+      autoFor: null
+    };
+    persist();
+    return viewRecord();
+  }
+
+  function vaultAvailable() {
+    return Boolean(credentialsVault && credentialsVault.available !== false);
+  }
+
+  async function readStoredCredentials() {
+    if (!credentialsVault || !vaultAvailable()) return null;
+    try {
+      return normalizeCredentials(await credentialsVault.read());
+    } catch {
+      return null;
+    }
+  }
+
+  async function removeStoredCredentials() {
+    if (!credentialsVault || !vaultAvailable()) return false;
+    try {
+      await credentialsVault.remove();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function saveRequiresLogout() {
+    return Boolean(
+      closed
+      || loggingOut
+      || live
+      || activeLogin
+      || loginStarting
+      || verifying
+      || autoStarting
+      || startingContext
+      || verifyContext
+      || record?.state === 'connected'
+    );
+  }
+
+  function credentialView({ saved = false } = {}) {
+    const available = vaultAvailable();
+    return {
+      saved: saved === true && available,
+      available,
+      enabled: saved === true && available && record?.credentialPause !== true,
+      requiresLogout: saveRequiresLogout()
+    };
+  }
+
+  function emptySignedOutRecord() {
+    return {
+      state: 'signed_out', count: null, scheduleAvailable: null, checkedAt: now(),
+      connectedAt: null, reason: null, credentialPause: false, autoFor: null
+    };
+  }
+
+  /** Boolean-only summary: never expose the stored account or password. */
+  async function credentialStatus() {
+    if (!credentialsVault || !vaultAvailable()) {
+      return { saved: false, available: false, enabled: false, requiresLogout: false };
+    }
+    let saved = false;
+    try {
+      saved = (await credentialsVault.exists()) === true;
+    } catch {
+      return { saved: false, available: false, enabled: false, requiresLogout: saveRequiresLogout() };
+    }
+    return credentialView({ saved });
+  }
+
+  async function saveCredentials(data) {
+    if (!credentialsVault || !vaultAvailable()) {
+      return { saved: false, available: false, enabled: false, requiresLogout: false };
+    }
+    // A new saved account must never inherit the old account's live session.
+    if (saveRequiresLogout()) {
+      return {
+        saved: false, available: true, enabled: false,
+        requiresLogout: true, reason: 'logout_required'
+      };
+    }
+    const credentials = normalizeCredentials(data);
+    if (!credentials) {
+      return { saved: false, available: true, enabled: false, requiresLogout: false };
+    }
+
+    let previous = null;
+    try { previous = await readStoredCredentials(); } catch { previous = null; }
+    // A concurrent summary/auto may have started while the old value was read.
+    if (saveRequiresLogout()) {
+      return {
+        saved: false, available: true, enabled: false,
+        requiresLogout: true, reason: 'logout_required'
+      };
+    }
+    const sameAccount = Boolean(previous && previous.username === credentials.username);
+    if (!sameAccount) {
+      // Invalidate the old owned session without deleting the user's browser
+      // profile: clear cookies in the dedicated profile and require success.
+      autoWanted = false;
+      const cleared = await clearDedicatedCookies();
+      if (!cleared || saveRequiresLogout()) {
+        record = record
+          ? { ...record, credentialPause: true, autoFor: null }
+          : { ...emptySignedOutRecord(), credentialPause: true };
+        persist();
+        return {
+          saved: false, available: true, enabled: false,
+          requiresLogout: true, reason: 'logout_required'
+        };
+      }
+      record = { ...emptySignedOutRecord(), credentialPause: true };
+      persist();
+    }
+
+    try {
+      await credentialsVault.save(credentials);
+    } catch {
+      if (!sameAccount) persist();
+      return { saved: false, available: true, enabled: false, requiresLogout: saveRequiresLogout() };
+    }
+    record = record
+      ? { ...record, credentialPause: false, autoFor: null }
+      : emptySignedOutRecord();
+    persist();
+    return { saved: true, available: true, enabled: true, requiresLogout: false };
+  }
+
+  async function forgetCredentials() {
+    record = record
+      ? { ...record, credentialPause: true, autoFor: null }
+      : { ...emptySignedOutRecord(), credentialPause: true };
+    persist();
+    if (activeLogin || loginStarting || autoStarting || verifying) {
+      try { await stopLogin(); } catch { /* the login records its own state */ }
+    }
+    await removeStoredCredentials();
+    return credentialStatus();
+  }
+
+  function requestAutoReconnect() {
+    autoWanted = true;
+  }
+
+  function flushAutoReconnect() {
+    if (!autoWanted) return;
+    autoWanted = false;
+    maybeAutoReconnect();
+  }
+
+  /**
+   * One background reconnect for one genuine expiry.  The persisted
+   * `autoFor === connectedAt` latch makes a failed attempt stay failed across
+   * repeated summary/agenda calls and Host restarts; only a new explicit save
+   * or a successful login clears it.
+   */
+  function maybeAutoReconnect() {
+    if (closed || loggingOut || activeLogin || loginStarting || verifying || autoStarting) return null;
+    if (!credentialsVault || !vaultAvailable()) return null;
+    if (!record || record.state !== 'expired' || record.credentialPause === true) return null;
+    if (!Number.isFinite(record.connectedAt) || record.autoFor === record.connectedAt) return null;
+    const epoch = record.connectedAt;
+    record = { ...record, autoFor: epoch };
+    persist();
+    autoStarting = true;
+    autoTask = (async () => {
+      const credentials = await readStoredCredentials();
+      if (!credentials || closed || loggingOut) return;
+      if (!record || record.state !== 'expired' || record.autoFor !== epoch || record.credentialPause === true) return;
+      await startLogin({ credentials, background: true });
+    })().catch(() => undefined).finally(() => {
+      autoStarting = false;
+      autoTask = null;
+    });
+    return autoTask;
   }
 
   async function launch(headless) {
@@ -411,7 +958,12 @@ export function createSchool({
     }
   }
 
-  async function inspect(context, { priorConnected = Boolean(record?.connectedAt) } = {}) {
+  /**
+   * Read the fixed course-table context and current semester's selected
+   * lessons.  The result stays inside this module; only derived aggregates
+   * leave through `summary`, and only the local agenda API returns rows.
+   */
+  async function readCourseData(context, priorConnected) {
     const source = await requestRead(
       context,
       SCHOOL_SOURCE,
@@ -490,6 +1042,13 @@ export function createSchool({
       return { kind: 'unavailable', reason: 'incompatible' };
     }
     if (!data || !Array.isArray(data.lessons)) return { kind: 'unavailable', reason: 'incompatible' };
+    return { kind: 'connected', studentId, semesterId: currentSemesterId, data };
+  }
+
+  async function inspect(context, { priorConnected = Boolean(record?.connectedAt) } = {}) {
+    const course = await readCourseData(context, priorConnected);
+    if (course.kind !== 'connected') return course;
+    const { data, studentId, semesterId } = course;
     const selectedIds = new Set();
     for (const lesson of data.lessons) {
       if (!lesson || typeof lesson !== 'object') return { kind: 'unavailable', reason: 'incompatible' };
@@ -505,7 +1064,7 @@ export function createSchool({
     const count = selectedIds.size;
 
     let scheduleAvailable = false;
-    const printUrl = new URL(`${READ_CONTEXT_PATH}/semester/${currentSemesterId}/print-data/${studentId}`, SCHOOL_ORIGIN);
+    const printUrl = new URL(`${READ_CONTEXT_PATH}/semester/${semesterId}/print-data/${studentId}`, SCHOOL_ORIGIN);
     printUrl.searchParams.set('weekIndex', '');
     const printRead = await requestRead(context, printUrl.href, (path) => PRINT_PREFIX.test(path));
     if (printRead.kind === 'login') return notConnected(priorConnected);
@@ -513,7 +1072,7 @@ export function createSchool({
       if (printRead.status === 401 || printRead.status === 403) return notConnected(priorConnected);
       if (printRead.status === 200) {
         const printPath = PRINT_PREFIX.exec(printRead.url.pathname);
-        if (printPath && Number(printPath[1]) === currentSemesterId && Number(printPath[2]) === studentId) {
+        if (printPath && Number(printPath[1]) === semesterId && Number(printPath[2]) === studentId) {
           try {
             const printed = JSON.parse(await printRead.response.text());
             scheduleAvailable = Array.isArray(printed?.studentTableVm?.activities);
@@ -525,6 +1084,181 @@ export function createSchool({
     }
 
     return { kind: 'connected', count, scheduleAvailable };
+  }
+
+  /**
+   * Local-only agenda for a bounded date range.  Dates come solely from the
+   * platform's `oddWeekIndex2dayOfWeek2Date` week/weekday map (the contract
+   * used by the upstream public parser); calendar weeks are never inferred.
+   * Unmapped days are reported, not guessed.  Rows never leave the Host: the
+   * MCP bridge and status file continue to carry aggregates only.
+   */
+  async function readAgenda(context, { fromDay, throughDay, priorConnected }) {
+    const course = await readCourseData(context, priorConnected);
+    if (course.kind !== 'connected') return course;
+    const { data, studentId, semesterId } = course;
+
+    const printUrl = new URL(`${READ_CONTEXT_PATH}/semester/${semesterId}/print-data/${studentId}`, SCHOOL_ORIGIN);
+    printUrl.searchParams.set('weekIndex', '');
+    const printRead = await requestRead(context, printUrl.href, (path) => PRINT_PREFIX.test(path));
+    if (printRead.kind !== 'response') return readFailure(printRead, priorConnected);
+    if (printRead.status === 401 || printRead.status === 403) return notConnected(priorConnected);
+    if (printRead.status >= 500) return { kind: 'unavailable', reason: 'network' };
+    if (printRead.status !== 200) return { kind: 'unavailable', reason: 'incompatible' };
+    const printPath = PRINT_PREFIX.exec(printRead.url.pathname);
+    if (!printPath || Number(printPath[1]) !== semesterId || Number(printPath[2]) !== studentId) {
+      return { kind: 'unavailable', reason: 'incompatible' };
+    }
+
+    let printed;
+    try {
+      printed = JSON.parse(await printRead.response.text());
+    } catch {
+      return { kind: 'unavailable', reason: 'network' };
+    }
+    const activities = printed?.studentTableVm?.activities;
+    if (!Array.isArray(activities)) return { kind: 'unavailable', reason: 'incompatible' };
+
+    const mapping = data.oddWeekIndex2dayOfWeek2Date;
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) {
+      return { kind: 'unavailable', reason: 'date_mapping' };
+    }
+    const allowedWeeks = Array.isArray(data.weekIndices)
+      ? new Set(data.weekIndices.filter((week) => Number.isSafeInteger(week) && week > 0))
+      : null;
+
+    const allDates = new Map();
+    const dates = new Map();
+    const mappedWeeks = new Set();
+    const mappingWeeks = new Set();
+    for (const [weekKey, days] of Object.entries(mapping)) {
+      const week = Number(weekKey);
+      if (!Number.isSafeInteger(week) || week <= 0) continue;
+      if (allowedWeeks && allowedWeeks.size && !allowedWeeks.has(week)) continue;
+      if (!days || typeof days !== 'object' || Array.isArray(days)) continue;
+      for (let weekday = 1; weekday <= 7; weekday += 1) {
+        const raw = days[String(weekday)];
+        if (raw === undefined) continue;
+        const stamp = dayStart(raw);
+        if (stamp === null) continue;
+        allDates.set(`${week}:${weekday}`, raw);
+        mappingWeeks.add(week);
+        if (stamp < fromDay || stamp > throughDay) continue;
+        dates.set(`${week}:${weekday}`, raw);
+        mappedWeeks.add(week);
+      }
+    }
+    if (allDates.size === 0) {
+      return { kind: 'unavailable', reason: 'date_mapping' };
+    }
+    if (mappedWeeks.size === 0) {
+      return {
+        kind: 'ok',
+        complete: false,
+        events: [],
+        warnings: ['no_mapped_dates_in_range'],
+        checkedAt: now()
+      };
+    }
+    const weeks = [...mappingWeeks];
+    const firstWeek = Math.min(...weeks);
+    const lastWeek = Math.max(...weeks);
+
+    const events = [];
+    const seen = new Set();
+    let missing = 0;
+    let custom = 0;
+    let invalid = 0;
+    for (const activity of activities) {
+      if (!activity || typeof activity !== 'object') {
+        invalid += 1;
+        continue;
+      }
+      if (activity.selfDefineDate) {
+        custom += 1;
+        continue;
+      }
+      const weekday = Number(activity.weekday);
+      const weeksArray = Array.isArray(activity.weeksArray) ? activity.weeksArray : null;
+      if (!Number.isSafeInteger(weekday) || weekday < 1 || weekday > 7 || !weeksArray
+        || weeksArray.some((week) => !Number.isSafeInteger(week) || week <= 0)) {
+        invalid += 1;
+        continue;
+      }
+
+      for (const week of weeksArray) {
+        if (week < firstWeek || week > lastWeek) continue;
+        const fullDate = allDates.get(`${week}:${weekday}`);
+        if (fullDate === undefined) {
+          missing += 1;
+          continue;
+        }
+        const date = dates.get(`${week}:${weekday}`);
+        if (date === undefined) continue;
+        const title = boundedText(activity.courseName);
+        const room = boundedText(activity.room, 120);
+        const building = boundedText(activity.building, 120);
+        const campus = boundedText(activity.campus, 120);
+        const start = clockTime(activity.startDate);
+        const end = clockTime(activity.endDate);
+        const startUnit = periodNumber(activity.startUnit);
+        const endUnit = periodNumber(activity.endUnit);
+        const key = [date, start, end, startUnit, endUnit, title, campus, building, room].join('|');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        events.push({
+          date,
+          week,
+          start,
+          end,
+          startUnit,
+          endUnit,
+          title,
+          room,
+          building,
+          campus,
+          source: SCHOOL_SOURCE
+        });
+      }
+    }
+
+    events.sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      const left = a.start ?? '';
+      const right = b.start ?? '';
+      if (left !== right) return left < right ? -1 : 1;
+      return (a.startUnit ?? 0) - (b.startUnit ?? 0);
+    });
+
+    const unmappedWeeks = allowedWeeks && allowedWeeks.size
+      ? [...allowedWeeks].filter((week) => !mappingWeeks.has(week)).length
+      : 0;
+    const warnings = [];
+    if (missing) warnings.push(`date_mapping_missing:${missing}`);
+    if (unmappedWeeks) warnings.push(`week_date_mapping_missing:${unmappedWeeks}`);
+    if (custom) warnings.push(`custom_dates_not_expanded:${custom}`);
+    if (invalid) warnings.push(`activity_shape_unverified:${invalid}`);
+    return {
+      kind: 'ok',
+      complete: missing === 0 && unmappedWeeks === 0 && custom === 0 && invalid === 0,
+      events,
+      warnings,
+      checkedAt: now()
+    };
+  }
+
+  function retainSession(session) {
+    session.retained = true;
+    live = { context: session.context, page: session.page };
+    if (typeof session.context.on === 'function') {
+      try {
+        session.context.on('close', () => {
+          if (live?.context === session.context) live = null;
+        });
+      } catch {
+        /* a context without events still works until close() */
+      }
+    }
   }
 
   async function runLogin(session) {
@@ -548,9 +1282,10 @@ export function createSchool({
           return;
         }
         if (current.hostname === JW_HOST) {
-          const inspected = await inspect(session.context, { priorConnected: Boolean(record?.connectedAt) });
+          const inspected = await serialized(() => inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
           if (inspected.kind === 'connected') {
-            saveConnected(inspected);
+            const saved = saveConnected(inspected);
+            if (!closed && saved.state === 'connected') retainSession(session);
             return;
           }
           if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
@@ -582,14 +1317,162 @@ export function createSchool({
     } catch {
       if (!closed) saveUnavailable('network');
     } finally {
-      if (!session.stopped) await closeQuietly(session.context);
+      if (!session.retained) await closeQuietly(session.context);
       if (activeLogin === session) activeLogin = null;
     }
   }
 
-  async function startLogin() {
+  async function runStoredLogin(session, credentials, { background }) {
+    const deadline = now() + (background ? autoMs : loginMs);
+    let submitted = false;
+    let last = null;
+    let formMisses = 0;
+    let unifiedMisses = 0;
+    try {
+      while (!closed && !loggingOut && !session.stopped
+        && record?.credentialPause !== true && now() < deadline) {
+        if (session.page.isClosed()) {
+          last = 'window_closed';
+          break;
+        }
+        let current;
+        try { current = parseUrl(session.page.url()); } catch { current = null; }
+        if (!current) {
+          last = 'incompatible';
+          break;
+        }
+        if (!officialHost(current.hostname)) {
+          saveUnavailable('origin');
+          return;
+        }
+        if (current.hostname === JW_HOST) {
+          if (current.pathname === '/login' && !session.followedUnified) {
+            const followed = await followUnifiedLogin(session.page, current);
+            if (closed || loggingOut || record?.credentialPause === true) return;
+            if (followed.kind === 'clicked') {
+              session.followedUnified = true;
+              last = 'unified';
+              unifiedMisses = 0;
+              await sleep(pollMs);
+              continue;
+            }
+            if (followed.kind === 'origin') {
+              saveUnavailable('origin');
+              return;
+            }
+            if (followed.kind === 'failed') {
+              session.followedUnified = true;
+              last = 'form';
+              break;
+            }
+            unifiedMisses += 1;
+            if (unifiedMisses >= 5) {
+              last = 'form';
+              break;
+            }
+            await sleep(pollMs);
+            continue;
+          }
+          const inspected = await serialized(() => inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
+          if (closed || loggingOut || record?.credentialPause === true) return;
+          if (inspected.kind === 'connected') {
+            const saved = saveConnected(inspected);
+            if (!closed && saved.state === 'connected') retainSession(session);
+            return;
+          }
+          if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
+            last = inspected.kind;
+          } else if (inspected.kind === 'unavailable') {
+            last = inspected.reason ?? 'incompatible';
+          }
+          await sleep(pollMs);
+          continue;
+        }
+        if (current.hostname !== CAS_HOST) {
+          // An official intermediate host (for example passport.ustc.edu.cn)
+          // is only followed by the browser's redirect chain; never filled.
+          last = 'timeout';
+          await sleep(pollMs);
+          continue;
+        }
+        if (!exactLoginUrl(current)) {
+          const text = await pageBodyText(session.page);
+          if (submitted && CAS_MFA.test(text)) {
+            if (background) {
+              saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+              return;
+            }
+            session.reason = 'mfa';
+            await sleep(pollMs);
+            continue;
+          }
+          last = 'timeout';
+          await sleep(pollMs);
+          continue;
+        }
+        if (!submitted) {
+          const result = await submitOfficialLoginForm(session.page, credentials);
+          if (closed || loggingOut) return;
+          if (result.kind === 'submitted') {
+            submitted = true;
+            last = 'submitted';
+            formMisses = 0;
+          } else if (result.kind === 'origin') {
+            saveUnavailable('origin');
+            return;
+          } else if (result.kind === 'unavailable') {
+            last = 'network';
+            break;
+          } else {
+            formMisses += 1;
+            if (formMisses >= 5) {
+              last = 'form';
+              break;
+            }
+            await sleep(pollMs);
+            continue;
+          }
+        }
+        const text = await pageBodyText(session.page);
+        if (submitted && CAS_MFA.test(text)) {
+          if (background) {
+            saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+            return;
+          }
+          session.reason = 'mfa';
+        } else if (submitted && CAS_BAD_CREDENTIALS.test(text)) {
+          saveNotConnected(Boolean(record?.connectedAt), 'credentials');
+          return;
+        }
+        await sleep(pollMs);
+      }
+      if (closed || loggingOut || record?.credentialPause === true) return;
+      if (session.reason === 'mfa') {
+        saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+      } else if (last === 'window_closed') {
+        saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
+      } else if (last === 'mfa') {
+        saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+      } else if (last === 'form' || last === 'incompatible') {
+        saveUnavailable('incompatible');
+      } else if (last === 'network') {
+        saveUnavailable('network');
+      } else {
+        saveNotConnected(Boolean(record?.connectedAt), 'timeout');
+      }
+    } catch {
+      if (!closed && !loggingOut) saveUnavailable('network');
+    } finally {
+      if (!session.retained) await closeQuietly(session.context);
+      if (activeLogin === session) activeLogin = null;
+    }
+  }
+
+  async function startLogin({ credentials = null, background = false } = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (activeLogin) return view('pending', { reason: 'auth' });
+    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
+    if (live) return summary();
     if (verifying) {
       try { await verifying; } catch { /* verification reports its own state */ }
       if (closed) return view('unavailable', { reason: 'closed' });
@@ -598,16 +1481,16 @@ export function createSchool({
     let context;
     let page;
     try {
-      context = await launch(false);
+      context = await launch(background);
       startingContext = context;
-      if (closed) {
+      if (closed || loggingOut) {
         await closeQuietly(context);
-        return view('unavailable', { reason: 'closed' });
+        return closed ? view('unavailable', { reason: 'closed' }) : view('signed_out', { reason: 'logout' });
       }
       page = await pickPage(context);
-      if (closed) {
+      if (closed || loggingOut) {
         await closeQuietly(context);
-        return view('unavailable', { reason: 'closed' });
+        return closed ? view('unavailable', { reason: 'closed' }) : view('signed_out', { reason: 'logout' });
       }
       try {
         await page.goto(SCHOOL_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: requestMs });
@@ -620,16 +1503,25 @@ export function createSchool({
         await closeQuietly(context);
         return saveUnavailable('origin');
       }
-      if (closed) {
+      if (closed || loggingOut) {
         await closeQuietly(context);
-        return view('unavailable', { reason: 'closed' });
+        return closed ? view('unavailable', { reason: 'closed' }) : view('signed_out', { reason: 'logout' });
       }
-      const session = { context, page, stopped: false };
+      const session = {
+        context,
+        page,
+        stopped: false,
+        followedUnified: false,
+        reason: credentials ? 'auto' : 'auth'
+      };
       activeLogin = session;
-      session.task = runLogin(session).finally(() => {
+      const task = credentials
+        ? runStoredLogin(session, credentials, { background })
+        : runLogin(session);
+      session.task = task.finally(() => {
         if (activeLogin === session) activeLogin = null;
       });
-      return view('pending', { reason: 'auth' });
+      return view('pending', { reason: session.reason });
     } catch (error) {
       await closeQuietly(context);
       return saveUnavailable(error?.reason === 'network' ? 'network' : 'browser');
@@ -638,11 +1530,30 @@ export function createSchool({
     }
   }
 
-  async function login() {
+  function wantsManualLogin(options) {
+    if (options === true) return true;
+    if (options && typeof options === 'object') return options.manual === true;
+    return false;
+  }
+
+  async function login(options = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (activeLogin) return view('pending', { reason: 'auth' });
+    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
+    if (live) return summary();
     if (loginStarting) return loginStarting;
-    loginStarting = startLogin().finally(() => {
+    const manual = wantsManualLogin(options);
+    loginStarting = (async () => {
+      let credentials = null;
+      if (!manual
+        && credentialsVault
+        && vaultAvailable()
+        && record?.credentialPause !== true
+        && (!record || record.state === 'signed_out' || record.state === 'expired')) {
+        credentials = await readStoredCredentials();
+      }
+      return startLogin({ credentials, background: false });
+    })().finally(() => {
       loginStarting = null;
     });
     return loginStarting;
@@ -650,20 +1561,39 @@ export function createSchool({
 
   async function summary() {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (activeLogin) return view('pending', { reason: 'auth' });
+    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (verifying) return verifying;
 
     verifying = (async () => {
+      if (live && !contextUsable(live.context)) await dropLive();
+      if (live) {
+        const result = await serialized(() => inspect(live.context, { priorConnected: true }));
+        if (closed) return view('unavailable', { reason: 'closed' });
+        if (result.kind === 'connected') return saveConnected(result);
+        if (result.kind === 'expired' || result.kind === 'signed_out') {
+          await dropLive();
+          const saved = saveNotConnected(result.kind === 'expired');
+          if (result.kind === 'expired') requestAutoReconnect();
+          return saved;
+        }
+        return saveUnavailable(result.reason ?? 'incompatible');
+      }
+
       let context;
       try {
         context = await launch(true);
         verifyContext = context;
         if (closed) return view('unavailable', { reason: 'closed' });
-        const result = await inspect(context, { priorConnected: Boolean(record?.connectedAt) });
+        const result = await serialized(() => inspect(context, { priorConnected: Boolean(record?.connectedAt) }));
         if (closed) return view('unavailable', { reason: 'closed' });
         if (result.kind === 'connected') return saveConnected(result);
-        if (result.kind === 'expired' || result.kind === 'signed_out') return saveNotConnected(result.kind === 'expired');
+        if (result.kind === 'expired' || result.kind === 'signed_out') {
+          const saved = saveNotConnected(result.kind === 'expired');
+          if (result.kind === 'expired') requestAutoReconnect();
+          return saved;
+        }
         return saveUnavailable(result.reason ?? 'incompatible');
       } catch (error) {
         if (closed) return view('unavailable', { reason: 'closed' });
@@ -672,25 +1602,219 @@ export function createSchool({
         if (verifyContext === context) verifyContext = null;
         await closeQuietly(context);
       }
-    })().finally(() => { verifying = null; });
+    })().finally(() => {
+      verifying = null;
+      flushAutoReconnect();
+    });
 
     return verifying;
+  }
+
+  function agendaView(state, {
+    from = null,
+    through = null,
+    entries = [],
+    complete = false,
+    warnings = [],
+    checkedAt = null,
+    reason = null
+  } = {}) {
+    const ok = state === 'ok';
+    return {
+      state,
+      from,
+      through,
+      timezone: 'Asia/Shanghai',
+      source: SCHOOL_SOURCE,
+      complete: ok && complete === true,
+      entries: ok ? entries : [],
+      warnings: ok && Array.isArray(warnings) ? warnings : [],
+      checkedAt: iso(checkedAt ?? now()),
+      reason
+    };
+  }
+
+  /**
+   * Local-only agenda over a bounded range.  It returns dated rows only when
+   * the platform supplied an explicit week/weekday date; an unmapped day is
+   * reported as incomplete rather than converted from a calendar week.  The
+   * rows are for the Host page/native tools only and are never sent to MCP.
+   */
+  async function agenda(options = {}) {
+    const from = options?.from;
+    const through = options?.through;
+    if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
+    if (loggingOut) return agendaView('signed_out', { from, through, reason: 'logout' });
+    if (activeLogin) return agendaView('pending', { from, through, reason: activeLogin.reason ?? 'auth' });
+    if (loginStarting) return agendaView('pending', { from, through, reason: 'auth' });
+    if (verifying) {
+      try { await verifying; } catch { /* verification reports its own state */ }
+      if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
+    }
+
+    const fromDay = dayStart(from);
+    const throughDay = dayStart(through);
+    if (fromDay === null || throughDay === null
+      || throughDay < fromDay || throughDay - fromDay >= MAX_AGENDA_DAYS * DAY_MS) {
+      return agendaView('unavailable', { from, through, reason: 'invalid_range' });
+    }
+
+    return serialized(async () => {
+      let context = null;
+      let temporary = false;
+      try {
+        if (live && !contextUsable(live.context)) await dropLive();
+        if (live) {
+          context = live.context;
+        } else {
+          context = await launch(true);
+          verifyContext = context;
+          temporary = true;
+        }
+        if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
+
+        const result = await readAgenda(context, {
+          fromDay,
+          throughDay,
+          priorConnected: Boolean(record?.connectedAt)
+        });
+        if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
+        if (result.kind === 'ok') {
+          return agendaView('ok', {
+            from,
+            through,
+            entries: result.events,
+            complete: result.complete,
+            warnings: result.warnings,
+            checkedAt: result.checkedAt
+          });
+        }
+        if (result.kind === 'expired' || result.kind === 'signed_out') {
+          if (live?.context === context) await dropLive();
+          const saved = saveNotConnected(result.kind === 'expired');
+          if (result.kind === 'expired') maybeAutoReconnect();
+          return agendaView(result.kind, {
+            from,
+            through,
+            reason: saved.reason
+          });
+        }
+        return agendaView('unavailable', { from, through, reason: result.reason ?? 'incompatible' });
+      } catch (error) {
+        return agendaView('unavailable', {
+          from,
+          through,
+          reason: error?.reason === 'network' ? 'network' : 'browser'
+        });
+      } finally {
+        if (temporary) {
+          if (verifyContext === context) verifyContext = null;
+          await closeQuietly(context);
+        }
+      }
+    });
+  }
+
+  async function stopLogin() {
+    autoWanted = false;
+    if (loginStarting) {
+      try { await loginStarting; } catch { /* status reports the failure */ }
+    }
+    if (autoTask) {
+      try { await autoTask; } catch { /* the auto task reports its own state */ }
+    }
+    const session = activeLogin;
+    if (session) {
+      session.stopped = true;
+      await closeQuietly(session.context);
+      try { await session.task; } catch { /* runLogin records its own state */ }
+    }
+  }
+
+  /**
+   * Clear cookies only through this module's dedicated persistent profile.
+   * Playwright is given the isolated profile directory exclusively; no normal
+   * Chrome/Edge profile path is ever opened, read or modified.
+   */
+  async function clearDedicatedCookies() {
+    if (closed) return false;
+    let cleared = false;
+    if (live) {
+      const active = live.context;
+      try {
+        if (typeof active.clearCookies === 'function') {
+          await active.clearCookies();
+          cleared = true;
+        }
+      } catch {
+        /* retry with a fresh context on the same dedicated profile */
+      }
+      await dropLive();
+      if (cleared) return true;
+    }
+    if (!existsSync(profileDir)) return true;
+    let context;
+    try {
+      context = await launch(true);
+      verifyContext = context;
+      if (closed) return false;
+      if (typeof context.clearCookies !== 'function') return false;
+      await context.clearCookies();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (verifyContext === context) verifyContext = null;
+      if (context) await closeQuietly(context);
+    }
+  }
+
+  function logout() {
+    if (loggingOut) return loggingOut;
+    loggingOut = (async () => {
+      autoWanted = false;
+      await stopLogin();
+      const credentialsRemoved = await removeStoredCredentials();
+      record = record
+        ? { ...record, credentialPause: true, autoFor: null }
+        : { ...emptySignedOutRecord(), credentialPause: true };
+      if (closed) {
+        persist(true);
+        return { ...view('unavailable', { reason: 'closed' }), cookiesCleared: false, credentialsRemoved };
+      }
+      persist();
+      if (verifying) {
+        try { await verifying; } catch { /* verification records its own state */ }
+      }
+      return serialized(async () => {
+        if (closed) {
+          persist(true);
+          return { ...view('unavailable', { reason: 'closed' }), cookiesCleared: false, credentialsRemoved };
+        }
+        const cookiesCleared = await clearDedicatedCookies();
+        return { ...saveLoggedOut(), cookiesCleared, credentialsRemoved };
+      });
+    })().finally(() => { loggingOut = null; });
+    return loggingOut;
   }
 
   async function close() {
     if (closed) return;
     closed = true;
+    autoWanted = false;
     if (activeLogin) activeLogin.stopped = true;
-    const contexts = [startingContext, activeLogin?.context, verifyContext].filter(Boolean);
+    const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
     startingContext = null;
     activeLogin = null;
     verifyContext = null;
+    live = null;
     await Promise.allSettled(contexts.map((context) => closeQuietly(context)));
   }
 
   function status() {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (activeLogin) return view('pending', { reason: 'auth' });
+    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (record?.state === 'connected' && !existsSync(profileDir)) {
       return view('expired', {
@@ -701,5 +1825,15 @@ export function createSchool({
     return viewRecord();
   }
 
-  return { status, login, summary, close };
+  return {
+    status,
+    login,
+    logout,
+    summary,
+    agenda,
+    saveCredentials,
+    forgetCredentials,
+    credentialStatus,
+    close
+  };
 }

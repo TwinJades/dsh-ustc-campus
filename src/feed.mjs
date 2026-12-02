@@ -8,43 +8,156 @@ import {
   shanghaiEpoch
 } from './public-fetch.mjs';
 
-/** Fixed public sources.  No caller-supplied URL is ever fetched. */
+/**
+ * Fixed public sources.  No caller-supplied URL is ever fetched.
+ *
+ * `kind` separates event listings from notice/news listings so a published
+ * date is never mistaken for an activity time: only `event` sources carry a
+ * start/end and can be saved to the local agenda.
+ */
 export const FEED_SOURCES = Object.freeze({
   news: Object.freeze({
     id: 'news',
     label: '中国科大新闻网',
+    kind: 'news',
+    parser: 'news',
     url: 'https://news.ustc.edu.cn/xwbl.htm',
     origin: 'https://news.ustc.edu.cn/',
     hosts: Object.freeze(['news.ustc.edu.cn'])
   }),
+  teach: Object.freeze({
+    id: 'teach',
+    label: '教务处教学通知',
+    kind: 'notice',
+    parser: 'list',
+    url: 'https://www.teach.ustc.edu.cn/category/notice/notice-teaching',
+    origin: 'https://www.teach.ustc.edu.cn/',
+    hosts: Object.freeze(['www.teach.ustc.edu.cn', 'teach.ustc.edu.cn'])
+  }),
+  'teach-exam': Object.freeze({
+    id: 'teach-exam',
+    label: '教务处考试通知',
+    kind: 'notice',
+    parser: 'list',
+    url: 'https://www.teach.ustc.edu.cn/category/notice/notice-exam',
+    origin: 'https://www.teach.ustc.edu.cn/',
+    hosts: Object.freeze(['www.teach.ustc.edu.cn', 'teach.ustc.edu.cn'])
+  }),
+  ustc: Object.freeze({
+    id: 'ustc',
+    label: '科大通知公告',
+    kind: 'notice',
+    parser: 'ustc-notice',
+    url: 'https://www.ustc.edu.cn/tzgg.htm',
+    origin: 'https://www.ustc.edu.cn/',
+    hosts: Object.freeze(['www.ustc.edu.cn', 'ustc.edu.cn'])
+  }),
+  youth: Object.freeze({
+    id: 'youth',
+    label: '校团委通知公告',
+    kind: 'notice',
+    parser: 'list',
+    url: 'https://young.ustc.edu.cn/15063/list.htm',
+    origin: 'https://young.ustc.edu.cn/',
+    hosts: Object.freeze(['young.ustc.edu.cn'])
+  }),
+  stuhome: Object.freeze({
+    id: 'stuhome',
+    label: '学工动态',
+    kind: 'news',
+    parser: 'list',
+    url: 'https://stuhome.ustc.edu.cn/2315/list.htm',
+    origin: 'https://stuhome.ustc.edu.cn/',
+    hosts: Object.freeze(['stuhome.ustc.edu.cn'])
+  }),
+  library: Object.freeze({
+    id: 'library',
+    label: '图书馆服务公告',
+    kind: 'news',
+    parser: 'list',
+    url: 'https://lib.ustc.edu.cn/category/%E6%9C%8D%E5%8A%A1%E5%85%AC%E5%91%8A/',
+    origin: 'https://lib.ustc.edu.cn/',
+    hosts: Object.freeze(['lib.ustc.edu.cn'])
+  }),
+  'library-lecture': Object.freeze({
+    id: 'library-lecture',
+    label: '图书馆讲座培训',
+    kind: 'event',
+    parser: 'library-lecture',
+    url: 'https://lib.ustc.edu.cn/category/%E8%AE%B2%E5%BA%A7%E5%9F%B9%E8%AE%AD/',
+    origin: 'https://lib.ustc.edu.cn/',
+    hosts: Object.freeze(['lib.ustc.edu.cn'])
+  }),
   lug: Object.freeze({
     id: 'lug',
     label: 'USTC LUG 活动',
+    kind: 'event',
+    parser: 'lug',
     url: 'https://lug.ustc.edu.cn/wiki/lug/events/',
     origin: 'https://lug.ustc.edu.cn/',
     hosts: Object.freeze(['lug.ustc.edu.cn'])
   })
 });
 
-const SOURCE_IDS = Object.freeze(['news', 'lug']);
+/** Explicit DOM selectors for the shared list parser. */
+const SOURCE_SELECTORS = Object.freeze({
+  teach: Object.freeze({
+    rows: 'ul.article-list > li',
+    link: 'span.post a[href]',
+    title: 'span.post a',
+    date: 'span.date'
+  }),
+  'teach-exam': Object.freeze({
+    rows: 'ul.article-list > li',
+    link: 'span.post a[href]',
+    title: 'span.post a',
+    date: 'span.date'
+  }),
+  stuhome: Object.freeze({
+    rows: 'ul.news_list > li',
+    link: 'span.news_title a[href]',
+    title: 'span.news_title a',
+    date: 'span.news_meta'
+  }),
+  youth: Object.freeze({
+    rows: 'ul.text-ul > li',
+    link: 'a[href][title]',
+    title: 'a[href][title]',
+    date: 'i'
+  }),
+  library: Object.freeze({
+    rows: 'ul.lists > li',
+    link: 'a.item[href]',
+    title: 'p',
+    date: 'span.date'
+  }),
+  'library-lecture': Object.freeze({
+    rows: 'ul.lists > li',
+    link: 'a.item[href]',
+    title: 'p',
+    date: 'span.date'
+  })
+});
+
+const SOURCE_IDS = Object.freeze(Object.keys(FEED_SOURCES));
 const CACHE_KEY = 'feed';
 const CACHE_VERSION = 1;
 const STALE_MS = 6 * 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 10 * 60 * 1000;
 const MAX_ITEMS_PER_SOURCE = 400;
+const DETAIL_FETCH_LIMIT = 6;
+const DETAIL_TIMEOUT_MS = 10_000;
 
 const MAX_ID_LENGTH = 200;
 const EPOCH_MIN = Date.UTC(1970, 0, 1);
 const EPOCH_MAX = Date.UTC(2100, 11, 31, 23, 59, 59, 999);
 
 function createEmptyCache() {
-  return {
-    version: CACHE_VERSION,
-    sources: {
-      news: { items: [], fetchedAt: null, error: null },
-      lug: { items: [], fetchedAt: null, error: null }
-    }
-  };
+  const sources = {};
+  for (const id of SOURCE_IDS) {
+    sources[id] = { items: [], fetchedAt: null, error: null };
+  }
+  return { version: CACHE_VERSION, sources };
 }
 
 function parseStoredValue(raw) {
@@ -192,6 +305,35 @@ function dayEpoch(dateText) {
   return shanghaiEpoch(info.start.year, info.start.month, info.start.day);
 }
 
+/**
+ * Some official notice lists print only MM-DD.  Infer the year from the
+ * current Asia/Shanghai date and never place a posted notice in the future
+ * (a 12-30 row seen in January belongs to the previous year).
+ */
+function monthDayDate(raw, nowMs) {
+  const text = sanitizeText(String(raw ?? ''), 40);
+  if (!text) return null;
+  const match = text.match(/(?:^|\D)(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?:\s*日)?(?:\D|$)/);
+  if (!match) return null;
+
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const currentYear = new Date(nowMs + 8 * 60 * 60 * 1000).getUTCFullYear();
+  let year = currentYear;
+  let epoch = shanghaiEpoch(year, month, day);
+  if (epoch == null) return null;
+  if (epoch > nowMs + 36 * 60 * 60 * 1000) {
+    year -= 1;
+    epoch = shanghaiEpoch(year, month, day);
+    if (epoch == null) return null;
+  }
+
+  const start = { year, month, day };
+  return { start, end: null, date: formatDate(start) };
+}
+
 function normalizeCachedItem(raw, sourceId) {
   if (!raw || typeof raw !== 'object') return null;
   const title = sanitizeText(raw.title, 500);
@@ -222,6 +364,7 @@ function normalizeCachedItem(raw, sourceId) {
     location,
     start,
     end,
+    secondClassroom: raw.secondClassroom === true,
     reason: '',
     past: false
   };
@@ -299,6 +442,7 @@ function parseNewsHtml(html) {
       location: null,
       start: null,
       end: null,
+      secondClassroom: false,
       reason: '',
       past: false
     });
@@ -377,12 +521,233 @@ function parseLugHtml(html) {
       location,
       start,
       end,
+      secondClassroom: false,
       reason: '',
       past: false
     });
     if (items.length >= MAX_ITEMS_PER_SOURCE) break;
   }
   return items;
+}
+
+function parseNoticeList(html, source, nowMs) {
+  const selectors = SOURCE_SELECTORS[source.id];
+  if (!selectors) throw new Error(`来源 ${source.id} 缺少列表选择器`);
+
+  const $ = load(String(html ?? ''));
+  const rows = $(selectors.rows).toArray();
+  const items = [];
+  const seen = new Set();
+
+  for (const row of rows) {
+    const element = $(row);
+    const link = element.find(selectors.link).first();
+    if (link.length === 0) continue;
+
+    const titleNode = selectors.title ? element.find(selectors.title).first() : link;
+    const title = sanitizeText(
+      link.attr('title') || titleNode.text() || link.text(),
+      500
+    );
+    if (!title) continue;
+
+    const dateRaw = sanitizeText(element.find(selectors.date).first().text(), 80);
+    const dateInfo = datePartsFromText(dateRaw) ?? monthDayDate(dateRaw, nowMs);
+    if (!dateInfo) continue;
+
+    const href = String(link.attr('href') ?? '').trim();
+    const url = href && !href.startsWith('#') ? sourceItemUrl(href, source) : null;
+
+    const id = makeItemId(source.id, url, `${dateInfo.date}|${title}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    items.push({
+      id,
+      source: source.id,
+      title,
+      url,
+      date: dateInfo.date,
+      time: null,
+      location: null,
+      start: null,
+      end: null,
+      secondClassroom: false,
+      reason: '',
+      past: false
+    });
+    if (items.length >= MAX_ITEMS_PER_SOURCE) break;
+  }
+  return items;
+}
+
+/**
+ * The main 通知公告 page prints one table per notice category with MM-DD
+ * dates.  Rows without both a title link and a valid date are ignored, which
+ * also skips navigation and layout tables.
+ */
+function parseUstcNotices(html, source, nowMs) {
+  const $ = load(String(html ?? ''));
+  let rows = $('table[frag] tr').toArray();
+  if (rows.length === 0) rows = $('table tr').toArray();
+  const items = [];
+  const seen = new Set();
+
+  for (const row of rows) {
+    const element = $(row);
+    if (element.find('td').length > 8) continue;
+    const link = element.find('td a[href]').first();
+    if (link.length === 0) continue;
+
+    const title = sanitizeText(link.attr('title') || link.text(), 500);
+    if (!title) continue;
+
+    const dateRaw = sanitizeText(element.find('td').last().text(), 80);
+    const dateInfo = datePartsFromText(dateRaw) ?? monthDayDate(dateRaw, nowMs);
+    if (!dateInfo) continue;
+
+    const href = String(link.attr('href') ?? '').trim();
+    const url = href && !href.startsWith('#') ? sourceItemUrl(href, source) : null;
+
+    const id = makeItemId(source.id, url, `${dateInfo.date}|${title}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    items.push({
+      id,
+      source: source.id,
+      title,
+      url,
+      date: dateInfo.date,
+      time: null,
+      location: null,
+      start: null,
+      end: null,
+      secondClassroom: false,
+      reason: '',
+      past: false
+    });
+    if (items.length >= MAX_ITEMS_PER_SOURCE) break;
+  }
+  return items;
+}
+
+function extractClockText(raw) {
+  const text = sanitizeText(String(raw ?? ''), 120);
+  const match = text.match(
+    /\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?(?:\s*[-–—－~～至到]\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?)?/
+  );
+  return match ? sanitizeText(match[0], 40) : null;
+}
+
+/**
+ * A library lecture detail page labels the activity with 时间/地点.  The list
+ * date is only the publication date, so it is never used as the event date.
+ */
+function parseLectureDetail(html, nowMs) {
+  const $ = load(String(html ?? ''));
+  const body = $('.post-body').first();
+  if (body.length === 0) return null;
+
+  const lines = body
+    .find('p')
+    .toArray()
+    .map((node) => sanitizeText($(node).text(), 300))
+    .filter(Boolean);
+
+  const timeLine = lines.find((line) => /^(?:活动|讲座|培训|报告)?时间\s*[：:]/.test(line));
+  if (!timeLine) return null;
+  const timeValue = timeLine.replace(/^(?:活动|讲座|培训|报告)?时间\s*[：:]\s*/, '');
+  const dateInfo = datePartsFromText(timeValue) ?? monthDayDate(timeValue, nowMs);
+  const clockInfo = parseClockRange(timeValue);
+  if (!dateInfo || !clockInfo) return null;
+  const { start, end } = eventEpochs(dateInfo, clockInfo);
+  if (start == null) return null;
+
+  const locationLine = lines.find((line) => /^地点\s*[：:]/.test(line));
+  const location = locationLine
+    ? sanitizeText(locationLine.replace(/^地点\s*[：:]\s*/, ''), 300) || null
+    : null;
+
+  // Only an explicit statement or badge counts as 二课; otherwise leave false.
+  const secondClassroom = /(?:已纳入|纳入)\s*第二课堂|二课(?:报名|学时|二维码)/.test(
+    body.text()
+  );
+
+  return {
+    date: dateInfo.date,
+    time: extractClockText(timeValue),
+    location,
+    start,
+    end,
+    secondClassroom
+  };
+}
+
+async function parseLibraryLectures(html, source, nowMs, context) {
+  const seeds = parseNoticeList(html, source, nowMs);
+  const items = [];
+  const seen = new Set();
+  let attempts = 0;
+
+  for (const seed of seeds) {
+    if (attempts >= DETAIL_FETCH_LIMIT) break;
+    if (!seed.url) continue;
+    attempts += 1;
+
+    let detailHtml;
+    try {
+      detailHtml = await fetchText(seed.url, {
+        fetch: context.fetch,
+        allowHosts: source.hosts,
+        signal: context.signal,
+        timeoutMs: DETAIL_TIMEOUT_MS
+      });
+    } catch {
+      continue;
+    }
+
+    const detail = parseLectureDetail(detailHtml, nowMs);
+    if (!detail) continue;
+
+    const id = makeItemId(source.id, seed.url, `${detail.date}|${seed.title}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    items.push({
+      id,
+      source: source.id,
+      title: seed.title,
+      url: seed.url,
+      date: detail.date,
+      time: detail.time,
+      location: detail.location,
+      start: detail.start,
+      end: detail.end,
+      secondClassroom: detail.secondClassroom,
+      reason: '',
+      past: false
+    });
+    if (items.length >= MAX_ITEMS_PER_SOURCE) break;
+  }
+  return items;
+}
+
+async function parseSourceHtml(html, source, nowMs, context) {
+  switch (source.parser) {
+    case 'news':
+      return parseNewsHtml(html);
+    case 'lug':
+      return parseLugHtml(html);
+    case 'ustc-notice':
+      return parseUstcNotices(html, source, nowMs);
+    case 'list':
+      return parseNoticeList(html, source, nowMs);
+    case 'library-lecture':
+      return parseLibraryLectures(html, source, nowMs, context);
+    default:
+      throw new Error(`来源 ${source.id} 没有可用的解析器`);
+  }
 }
 
 function normalizeSourceFilter(source) {
@@ -490,8 +855,12 @@ function itemDateEpoch(item) {
   return item.start ?? dayEpoch(item.date);
 }
 
+function sourceKind(sourceId) {
+  return FEED_SOURCES[sourceId]?.kind ?? 'news';
+}
+
 function computePast(item, nowMs) {
-  if (item.source !== 'lug') return false;
+  if (sourceKind(item.source) !== 'event') return false;
   if (item.end != null) return item.end < nowMs;
   if (item.start != null) return item.start < nowMs;
   const day = dayEpoch(item.date);
@@ -500,11 +869,11 @@ function computePast(item, nowMs) {
 }
 
 function chronologicalRank(item) {
-  if (item.start != null) return item.past ? 3 : 0;
-  if (item.source === 'lug' && item.date && dayEpoch(item.date) != null) {
-    return item.past ? 3 : 1;
+  if (sourceKind(item.source) !== 'event') {
+    return item.date && dayEpoch(item.date) != null ? 2 : 4;
   }
-  if (item.source === 'news') return 2;
+  if (item.start != null) return item.past ? 3 : 0;
+  if (item.date && dayEpoch(item.date) != null) return item.past ? 3 : 1;
   return item.past ? 3 : 4;
 }
 
@@ -527,18 +896,22 @@ function compareChronological(a, b) {
   return a.title.localeCompare(b.title, 'zh-CN');
 }
 
-function buildReason(item, interests, agenda, coverage) {
+function buildReason(item, interests, agenda, coverage, nowMs) {
   const haystack = `${item.title} ${item.location ?? ''}`.toLowerCase();
   const hits = interests.filter((term) => haystack.includes(term.toLowerCase()));
   const reasons = [];
   if (hits.length > 0) reasons.push(`兴趣匹配：${hits.slice(0, 3).join('、')}`);
 
-  if (item.source === 'news') {
-    if (hits.length === 0) reasons.push('公开新闻');
+  const kind = sourceKind(item.source);
+  if (kind === 'notice') {
+    reasons.push('公开通知，非活动');
+  } else if (kind === 'news') {
+    reasons.push('公开新闻');
   } else if (item.past) {
     reasons.push('已结束');
   } else if (item.start != null) {
-    reasons.push('未来可参加');
+    reasons.push(item.start > nowMs ? '尚未开始' : '进行中');
+    if (item.secondClassroom) reasons.push('来源标注纳入二课，未核对报名');
     const interval = occupiedInterval(item.start, item.end);
     if (overlapsAgenda(item, agenda)) {
       reasons.push('与已导入日程时间冲突');
@@ -563,7 +936,7 @@ function scoreItem(item, interests, agenda, nowMs) {
     if (haystack.includes(term.toLowerCase())) score += 30;
   }
 
-  if (item.source === 'lug') {
+  if (sourceKind(item.source) === 'event') {
     if (item.past) {
       score -= 100;
     } else if (item.start != null) {
@@ -607,7 +980,8 @@ function publicItem(item, interests, agenda, nowMs, coverage) {
     location: item.location,
     start: item.start,
     end: item.end,
-    reason: buildReason({ ...item, past }, interests, agenda, coverage),
+    secondClassroom: item.secondClassroom === true,
+    reason: buildReason({ ...item, past }, interests, agenda, coverage, nowMs),
     past
   };
 }
@@ -677,7 +1051,8 @@ export function createFeed(options = {}) {
 
   async function runRefresh() {
     controller = new AbortController();
-    lastAttempt = now();
+    const refreshNow = now();
+    lastAttempt = refreshNow;
     const signal = controller.signal;
 
     const results = await Promise.allSettled(
@@ -688,7 +1063,10 @@ export function createFeed(options = {}) {
           allowHosts: source.hosts,
           signal
         });
-        const items = id === 'news' ? parseNewsHtml(html) : parseLugHtml(html);
+        const items = await parseSourceHtml(html, source, refreshNow, {
+          fetch: fetchImpl,
+          signal
+        });
         if (items.length === 0) {
           throw new Error('页面中没有解析到条目');
         }
