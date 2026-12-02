@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,255 +9,9 @@ import test from 'node:test';
 import { createBb, BbError } from '../src/bb.mjs';
 import { createBbActions } from '../src/bb-actions.mjs';
 
-const COURSE = '_1_1';
-const CONTENT = '_2_1';
-const OLD_ATTEMPT = '_3_1';
-const NEW_ATTEMPT = '_4_1';
-const DUE = '2099年1月1日 下午11:59';
-const VIEW = `/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${CONTENT}&mode=view&group_id=`;
-const NEW_ATTEMPT_URL = `/webapps/assignment/uploadAssignment?action=newAttempt&course_id=${COURSE}&content_id=${CONTENT}`;
-const POST_URL = '/webapps/assignment/uploadAssignment?action=submit';
-const absolute = (path) => new URL(path, 'https://www.bb.ustc.edu.cn').href;
-const DOWNLOAD = `/webapps/assignment/download?course_id=${COURSE}&attempt_id=${NEW_ATTEMPT}&file_id=_5_1`;
+import { CONTENT, COURSE, NEW_ATTEMPT, OLD_ATTEMPT, createFake, sha } from './fixtures/bb-browser.mjs';
 
-const sha = (value) => createHash('sha256').update(value).digest('hex');
-
-function coursePortal() {
-  return `<html><body><a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">合成课程</a></body></html>`;
-}
-
-function courseLauncher() {
-  return `<html><body><ul id="courseMenuPalette_contents">
-    <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
-  </ul></body></html>`;
-}
-
-function assignmentPage(due = DUE) {
-  return `<html><body><ul><li><h3>
-    <a href="${VIEW.replaceAll('&', '&amp;')}">合成作业</a></h3>
-    <div>提交一个合成文件。截止日期 ${due}。</div></li></ul></body></html>`;
-}
-
-function formPage(due = DUE) {
-  return `<html><body>
-    <h1 id="pageTitleHeader">上载作业：合成作业</h1>
-    <div id="contentPanel">截止日期 ${due} 满分 100
-      <form id="uploadAssignmentFormId" action="${POST_URL}" method="post" enctype="multipart/form-data">
-        <input name="course_id" value="${COURSE}" type="hidden">
-        <input name="content_id" value="${CONTENT}" type="hidden">
-        <input name="attempt_id" value="" type="hidden">
-        <input name="remove_file_id" value="" type="hidden">
-        <input name="dispatch" value="" type="hidden">
-        <textarea id="studentSubmission.text" name="studentSubmission.text"></textarea>
-        <textarea id="student_commentstext" name="student_commentstext"></textarea>
-        <input id="newFile_chooseLocalFile" type="file" multiple>
-        <input name="bottom_提交" value="提交" type="submit">
-      </form>
-    </div></body></html>`;
-}
-
-function historyPage(attempt, due = DUE) {
-  return `<html><body>
-    <h1 id="pageTitleHeader">复查提交历史记录: 合成作业</h1>
-    <div id="assignmentInfo"><h3>截止日期</h3><p>${due}</p></div>
-    <h3 id="currentAttempt_label"><span class="mainLabel">尝试</span><span class="dateStamp">26-12-2 上午10:00</span></h3>
-    <ul id="currentAttempt_submissionList"><li>
-      <a class="attachment">synthetic.pdf</a>
-      <a class="dwnldBtn" href="${DOWNLOAD.replaceAll('&', '&amp;')}"></a>
-    </li></ul>
-    <p id="bottom_submitButtonRow"><input value="开始新的" onclick="document.location='${NEW_ATTEMPT_URL.replaceAll('&', '&amp;')}';"></p>
-  </body></html>`;
-}
-
-function response({ html = '', body = Buffer.alloc(0), type = 'text/html; charset=utf-8', status = 200 } = {}) {
-  return {
-    status: () => status,
-    ok: () => status >= 200 && status < 300,
-    headers: () => ({ 'content-type': type }),
-    text: async () => html,
-    body: async () => body
-  };
-}
-
-function createFake() {
-  const sim = {
-    history: false,
-    attempt: null,
-    formDue: DUE,
-    posts: 0,
-    postBody: null,
-    files: null,
-    comment: '',
-    receiptWrong: false,
-    views: 0,
-    downloads: 0,
-    afterPost: false
-  };
-  const responsePromise = new Promise((resolve) => { sim.resolveResponse = resolve; });
-
-  const page = () => {
-    const listeners = new Map();
-    const pageObject = {
-      mainFrame: () => 'main-frame',
-      on(event, callback) {
-        listeners.set(event, callback);
-      },
-      off(event) {
-        listeners.delete(event);
-      },
-      async route(_pattern, handler) {
-        pageObject.handler = handler;
-      },
-      async goto(url) {
-        sim.goto = url;
-        const request = {
-          url: () => absolute(url),
-          method: () => 'GET',
-          isNavigationRequest: () => true,
-          frame: () => pageObject.mainFrame(),
-          headers: () => ({})
-        };
-        await pageObject.handler(makeRoute(request, sim, null));
-      },
-      async waitForFunction() {},
-      locator(selector) {
-        if (selector === '#newFile_chooseLocalFile') {
-          return {
-            async setInputFiles(files) {
-              sim.files = files;
-            }
-          };
-        }
-        if (selector.includes('bottom_提交')) {
-          return {
-            async click() {
-              const form=new FormData();
-              for(const [name,value] of Object.entries({
-                course_id:COURSE,content_id:CONTENT,dispatch:'submit',attempt_id:'',remove_file_id:'',
-                'studentSubmission.text':'',student_commentstext:sim.comment
-              })) form.append(name,value);
-              for(const [index,file] of sim.files.entries()) form.append(`newFile_LocalFile${index}`,new Blob([file.buffer],{type:'application/pdf'}),file.name);
-              const post=new Response(form);
-              const body=Buffer.from(await post.arrayBuffer());
-              const request = {
-                url: () => absolute(POST_URL),
-                method: () => 'POST',
-                isNavigationRequest: () => false,
-                frame: () => 'main-frame',
-                postDataBuffer: () => body,
-                headers: () => Object.fromEntries(post.headers)
-              };
-              await pageObject.handler(makeRoute(request, sim, responsePromise));
-            }
-          };
-        }
-        throw new Error(`unexpected selector ${selector}`);
-      },
-      async evaluate(callback, argument) {
-        const source = String(callback);
-        if (source.includes('tinyMCE')) {
-          sim.comment = argument;
-          return undefined;
-        }
-        if (source.includes('newFile_FilePickerObject')) {
-          return sim.files.map((file) => ({
-            filename: file.name,
-            sizeBytes: file.buffer.length,
-            sha256: sha(file.buffer)
-          }));
-        }
-        return undefined;
-      },
-      waitForResponse(predicate) {
-        return new Promise((resolve) => {
-          const original = sim.resolveResponse;
-          sim.resolveResponse = (value) => {
-            if (predicate(value)) {
-              original(value);
-              resolve(value);
-            }
-          };
-        });
-      },
-      async close() {},
-      _listeners: listeners
-    };
-    return pageObject;
-  };
-
-  const context = {
-    request: {
-      async get(url) {
-        const parsed = new URL(url, 'https://www.bb.ustc.edu.cn');
-        if (parsed.pathname === '/webapps/portal/execute/tabs/tabAction') {
-          return response({ html: coursePortal() });
-        }
-        if (parsed.pathname === '/webapps/blackboard/execute/launcher') {
-          return response({ html: courseLauncher() });
-        }
-        if (parsed.pathname === '/webapps/blackboard/content/listContent.jsp') {
-          return response({ html: assignmentPage() });
-        }
-        if (parsed.pathname === '/webapps/assignment/uploadAssignment') {
-          sim.views += 1;
-          if (parsed.searchParams.get('action') === 'newAttempt') {
-            return response({ html: formPage(sim.formDue) });
-          }
-          if (sim.history) return response({ html: historyPage(sim.attempt, sim.formDue) });
-          return response({ html: formPage(sim.formDue) });
-        }
-        if (parsed.pathname === '/webapps/assignment/download') {
-          sim.downloads += 1;
-          return response({
-            body: sim.receiptWrong ? Buffer.from('other') : Buffer.from('synthetic-submission'),
-            type: 'application/pdf'
-          });
-        }
-        return response({ status: 404, html: 'not found' });
-      }
-    },
-    async newPage() {
-      return page();
-    }
-  };
-
-  return { sim, context, responsePromise };
-}
-
-function makeRoute(request, sim, responsePromise) {
-  let handled = false;
-  return {
-    request: () => request,
-    async fulfill({ body }) {
-      handled = true;
-      sim.fulfilled = body;
-    },
-    async continue() {
-      handled = true;
-      if (request.method() !== 'POST') return;
-      sim.posts += 1;
-      sim.postBody = request.postDataBuffer();
-      sim.history = true;
-      sim.attempt = NEW_ATTEMPT;
-      const value = {
-        url: () => absolute(POST_URL),
-        status: () => 200,
-        request: () => ({ method: () => 'POST' })
-      };
-      sim.resolveResponse?.(value);
-    },
-    async fallback() {
-      return this.continue();
-    },
-    async abort() {
-      handled = true;
-      sim.aborted = true;
-    },
-    get handled() {
-      return handled;
-    }
-  };
-}
+const approve = async () => true;
 
 function makeBb(t, { dataDir = true } = {}) {
   const fake = createFake();
@@ -339,9 +94,8 @@ test('requires owner confirmation and exact digest before any write', async (t) 
   await assert.rejects(
     bb.submitAssignment({
       preparationId: prepared.preparationId,
-      expectedSha256: '0'.repeat(64),
-      confirmedByUser: true
-    }),
+      expectedSha256: '0'.repeat(64)
+    }, () => assert.fail('mismatched digest must not show the window')),
     (error) => error instanceof BbError
   );
   assert.equal(fake.sim.posts, 0);
@@ -360,9 +114,8 @@ test('submits once, verifies a new attempt and never posts again', async (t) => 
   });
   const result = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, approve);
   assert.equal(result.state, 'verified', JSON.stringify({result:result.result,prepared}));
   assert.equal(result.result.verified, true);
   assert.equal(result.result.newAttemptId, NEW_ATTEMPT);
@@ -371,9 +124,8 @@ test('submits once, verifies a new attempt and never posts again', async (t) => 
 
   const again = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, () => assert.fail('a verified preparation must not prompt again'));
   assert.equal(again.state, 'verified');
   assert.equal(fake.sim.posts, 1, 'repeated submit must not POST again');
 });
@@ -387,9 +139,8 @@ test('a preparation can only execute in the exact context that prepared it', asy
   await assert.rejects(
     bb.submitAssignment({
       preparationId: prepared.preparationId,
-      expectedSha256: prepared.contentSha256,
-      confirmedByUser: true
-    }),
+      expectedSha256: prepared.contentSha256
+    }, () => assert.fail('a different school session must not prompt')),
     (error) => error instanceof BbError && error.code === 'owner_mismatch'
   );
   assert.equal(other.sim.views, 0, 'owner mismatch must be rejected before any network read');
@@ -400,9 +151,8 @@ test('a preparation can only execute in the exact context that prepared it', asy
   holder.context = fake.context;
   const result = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, approve);
   assert.equal(result.state, 'verified');
   assert.equal(fake.sim.posts, 1);
 });
@@ -414,17 +164,15 @@ test('uncertain submission only recovers through read-only verification', async 
   const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file] });
   const result = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, approve);
   assert.equal(result.state, 'uncertain');
   assert.equal(fake.sim.posts, 1);
 
   const repeated = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, () => assert.fail('an uncertain preparation must not prompt again'));
   assert.equal(repeated.state, 'uncertain');
   assert.equal(fake.sim.posts, 1, 'an uncertain result must not be replayed');
 
@@ -458,9 +206,8 @@ test('unknown deadline or a past deadline stops before the write', async (t) => 
   assert.equal(prepared.canExecute, false);
   const result = await bb.submitAssignment({
     preparationId: prepared.preparationId,
-    expectedSha256: prepared.contentSha256,
-    confirmedByUser: true
-  });
+    expectedSha256: prepared.contentSha256
+  }, approve);
   assert.equal(result.state, 'stopped_before_write');
   assert.equal(fake.sim.posts, 0);
 });
@@ -496,9 +243,8 @@ test('a durable job cannot execute after the preparing process is gone', async (
   await assert.rejects(
     reader.submitAssignment({
       preparationId: prepared.preparationId,
-      expectedSha256: prepared.contentSha256,
-      confirmedByUser: true
-    }),
+      expectedSha256: prepared.contentSha256
+    }, () => assert.fail('a record from another process must not prompt')),
     (error) => error instanceof BbError && error.code === 'owner_mismatch'
   );
   assert.equal(second.sim.views, 0);
@@ -511,8 +257,8 @@ test('a durable job cannot execute after the preparing process is gone', async (
 test('BB confirmation depends only on the host dialog, not supplied approval fields', async t => {
   const {bb,fake}=makeBb(t);
   let decision='cancelled';
-  let shown;
-  const actions=createBbActions({bb,approve:async (op,details)=>{shown={op,details};return decision;}});
+  let onApproval, shown;
+  const actions=createBbActions({bb,approve:async (op,details)=>{shown={op,details};onApproval?.();return decision;}});
   const draft=await actions.request({courseId:COURSE,contentId:CONTENT});
   const ready=await actions.prepare({id:draft.id,files:[material()],comment:'核对附件'});
   const sha256=ready.preparation.contentSha256;
@@ -530,8 +276,105 @@ test('BB confirmation depends only on the host dialog, not supplied approval fie
   decision='approved';
   await assert.rejects(actions.confirm(args,aborted.signal), /已失效/);
   assert.equal(fake.sim.posts,0);
+  const during = new AbortController();
+  onApproval=()=>during.abort();
+  await assert.rejects(actions.confirm(args,during.signal), /已失效/);
+  assert.equal(fake.sim.posts,0);
+  onApproval=null;
   const result=await actions.confirm(args);
   assert.equal(result.preparation.state,'verified');
   await assert.rejects(actions.confirm(args), /不匹配/);
   assert.equal(fake.sim.posts,1);
+});
+
+function workerDirectory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-concurrent-'));
+  const cleanup = [];
+  t.after(async () => {
+    await Promise.all(cleanup.map(stop => stop()));
+    rmSync(dir, {recursive:true, force:true});
+  });
+  return {dir, cleanup};
+}
+
+async function startWorker({dir, cleanup}) {
+  const child = fork(new URL('./fixtures/bb-approval-worker.mjs', import.meta.url), [dir], {execArgv:[]});
+  const exited = once(child, 'exit');
+  cleanup.push(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  });
+  function next(type) {
+    return new Promise((resolve, reject) => {
+      const onExit = () => reject(new Error(`BB worker exited before ${type}`));
+      const onMessage = (message) => {
+        if (message.type !== type && message.type !== 'error') return;
+        child.off('message', onMessage);
+        child.off('exit', onExit);
+        if (message.type === 'error') reject(new Error(message.message));
+        else resolve(message);
+      };
+      child.on('message', onMessage);
+      child.once('exit', onExit);
+    });
+  }
+  await next('ready');
+  return {
+    next,
+    send: (type, value) => child.send({type, value}),
+    async stop() { child.disconnect(); await exited; }
+  };
+}
+
+test('two processes sharing a BB profile only open one approval and send one POST', { timeout: 8_000 }, async (t) => {
+  const shared = workerDirectory(t);
+  const a = await startWorker(shared);
+  const b = await startWorker(shared);
+
+  const aPrepared = a.next('prepared'), bPrepared = b.next('prepared');
+  a.send('prepare');
+  b.send('prepare');
+  const [first, second] = await Promise.all([aPrepared, bPrepared]);
+  assert.notEqual(first.preparationId, second.preparationId, 'each process prepared in its own school session');
+  assert.equal(first.sha256, second.sha256, 'the material and official baseline are identical');
+
+  const parentApproval = a.next('window'), parentOutcome = a.next('outcome'), childOutcome = b.next('outcome');
+  a.send('confirm');
+  await parentApproval;
+  b.send('confirm');
+  const blocked = await childOutcome;
+  assert.deepEqual(blocked, {type:'outcome', code:'approval_pending', approvals:0, posts:0});
+
+  a.send('decision', 'approved');
+  assert.deepEqual(await parentOutcome, {type:'outcome', state:'verified', approvals:1, posts:1});
+  const repeat = b.next('outcome');
+  b.send('confirm');
+  assert.deepEqual(await repeat, {type:'outcome', code:'already_verified', approvals:0, posts:0});
+  await Promise.all([a.stop(), b.stop()]);
+});
+
+test('cancelling a shared BB approval lets another process request a new one', { timeout: 8_000 }, async (t) => {
+  const shared = workerDirectory(t);
+  const a = await startWorker(shared);
+  const b = await startWorker(shared);
+
+  const aPrepared = a.next('prepared'), bPrepared = b.next('prepared');
+  a.send('prepare');
+  b.send('prepare');
+  await Promise.all([aPrepared, bPrepared]);
+  const aWindow = a.next('window'), aOutcome = a.next('outcome');
+  a.send('confirm');
+  await aWindow;
+  a.send('decision', 'cancelled');
+  const cancelled = await aOutcome;
+  assert.equal(cancelled.posts, 0);
+  assert.equal(cancelled.approvals, 1);
+  assert.match(cancelled.message, /已取消/);
+
+  const bWindow = b.next('window'), bOutcome = b.next('outcome');
+  b.send('confirm');
+  await bWindow;
+  b.send('decision', 'approved');
+  assert.deepEqual(await bOutcome, {type:'outcome', state:'verified', approvals:1, posts:1});
+  await Promise.all([a.stop(), b.stop()]);
 });

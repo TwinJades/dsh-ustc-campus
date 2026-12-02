@@ -16,13 +16,13 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
   writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { load } from 'cheerio';
 
 export const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
@@ -60,6 +60,7 @@ const MAX_COMMENT_CHARS = 10_000;
 const MAX_DESCRIPTION_CHARS = 3_000;
 const MAX_TITLE_CHARS = 300;
 const MAX_PREPARATION_MS = 24 * 60 * 60 * 1000;
+const APPROVAL_LEASE_MS = 120_000; // Longer than the native window's 90-second timeout.
 const REQUEST_TIMEOUT_MS = 30_000;
 const HISTORY_TIMEOUT_MS = 180_000;
 const MAX_REDIRECTS = 5;
@@ -942,24 +943,40 @@ function createStore(dataDir) {
   if (durable) mkdirSync(dataDir, { recursive: true });
   const indexPath = durable ? join(dataDir, 'bb-submissions.json') : null;
   const filesRoot = durable ? join(dataDir, 'bb-files') : null;
+  const lockPath = durable ? join(dataDir, 'bb-ledger-lock.sqlite') : null;
   let state = { version: 1, jobs: [] };
   const memoryFiles = new Map();
-  let mutex = Promise.resolve();
 
-  if (durable && existsSync(indexPath)) {
+  function reload() {
+    if (!durable) return;
     try {
       const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.jobs)) state = parsed;
-    } catch {
-      throw new BbError('本机提交记录损坏，已停止；请勿重复提交。', 'state_unavailable');
+      if (parsed?.version !== 1 || !Array.isArray(parsed.jobs)) throw new Error('Invalid BB journal');
+      state = parsed;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        state = { version: 1, jobs: [] };
+        return;
+      }
+      throw new BbError('本机提交记录不可读，已停止；请勿重复提交。', 'state_unavailable');
     }
   }
 
-  const lock = (callback) => {
-    const run = mutex.then(callback, callback);
-    mutex = run.catch(() => {});
-    return run;
-  };
+  function change(callback) {
+    if (!durable) return callback();
+    // Hold SQLite's process-shared write lock while reloading and atomically
+    // replacing the existing JSON journal. Closing releases the lock.
+    const lock = new DatabaseSync(lockPath);
+    try {
+      try { lock.exec('PRAGMA busy_timeout = 250; BEGIN IMMEDIATE'); }
+      catch (error) {
+        if (error.errcode === 5) throw new BbError('另一实例正在更新 BB 提交记录，请先查状态。', 'locked');
+        throw error;
+      }
+      reload();
+      return callback();
+    } finally { lock.close(); }
+  }
 
   const save = () => {
     if (!durable) return;
@@ -975,16 +992,15 @@ function createStore(dataDir) {
     durable,
     async get(id) {
       requireValue(typeof id === 'string' && /^[0-9a-f]{32}$/.test(id), '准备记录 ID 无效。');
-      return lock(() => {
-        const job = find(id);
-        requireValue(job, '准备记录不存在或不属于当前会话。', 'not_found');
-        return JSON.parse(JSON.stringify(job));
-      });
+      reload();
+      const job = find(id);
+      requireValue(job, '准备记录不存在或不属于当前会话。', 'not_found');
+      return durable ? job : structuredClone(job);
     },
-    async create(plan, buffers) {
-      return lock(() => {
+    async create(plan, buffers, ownedHere) {
+      return change(() => {
         const duplicate = state.jobs.find((job) => job.plan.sha256 === plan.sha256
-          && job.state !== 'stopped_before_write');
+          && job.state !== 'stopped_before_write' && ownedHere(job.id));
         if (duplicate) return duplicate.id;
         const id = randomBytes(16).toString('hex');
         if (durable) {
@@ -1009,23 +1025,51 @@ function createStore(dataDir) {
         return id;
       });
     },
-    async claim(id, expectedSha256) {
-      return lock(() => {
+    reserve(id, expectedSha256) {
+      return change(() => {
         const job = find(id);
         requireValue(job, '准备记录不存在或不属于当前会话。', 'not_found');
         requireValue(job.plan.sha256 === expectedSha256, '材料摘要不匹配，请使用准备结果中的摘要。');
-        if (job.state !== 'ready') return false;
-        const active = state.jobs.find((other) => other.id !== id && other.target === job.target
-          && (other.state === 'executing' || other.state === 'uncertain'));
-        requireValue(!active, '该作业已有执行中或结果待核实的提交；先查原记录，不创建另一份提交。', 'locked');
+        if (job.state !== 'ready') return null;
+        const now = Date.now();
+        for (const other of state.jobs) {
+          if (other.target !== job.target) continue;
+          requireValue(!(other.approval?.expiresAt > now),
+            '该作业已有 Windows 确认窗口待处理；本次未打开窗口，也未提交。', 'approval_pending');
+          requireValue(other.state !== 'executing', '该作业已有提交正在发送或核对；本次未提交。', 'locked');
+          requireValue(other.state !== 'uncertain', '该作业已有结果待核实的提交；请查原记录，本次未提交。', 'locked');
+          requireValue(!(other.state === 'verified' && other.finishedAt >= job.plan.preparedAt
+            && other.plan.baseline.kind === job.plan.baseline.kind
+            && other.plan.baseline.attemptId === job.plan.baseline.attemptId),
+          '草稿准备后已有同一作答起点的提交通过核验；本次未提交。', 'already_verified');
+        }
+        const token = randomBytes(16).toString('hex');
+        job.approval = { token, expiresAt: now + APPROVAL_LEASE_MS };
+        save();
+        return token;
+      });
+    },
+    claim(id, token) {
+      return change(() => {
+        const job = find(id);
+        requireValue(job?.state === 'ready' && job.approval?.token === token && job.approval.expiresAt > Date.now(),
+          '确认已失效，没有提交。', 'confirmation_expired');
+        delete job.approval;
         job.state = 'executing';
         job.phase = 'preflight';
         save();
-        return true;
+      });
+    },
+    release(id, token) {
+      change(() => {
+        const job = find(id);
+        if (job.approval?.token !== token) return;
+        delete job.approval;
+        save();
       });
     },
     async advance(id, phase) {
-      return lock(() => {
+      return change(() => {
         const job = find(id);
         requireValue(job && job.state === 'executing', '提交执行状态发生变化，已停止。', 'uncertain');
         requireValue(job.phase !== 'submit_requested', '最终提交已经请求，禁止重复发送。', 'uncertain');
@@ -1037,16 +1081,17 @@ function createStore(dataDir) {
       });
     },
     async finish(id, next, result, { expected = 'executing' } = {}) {
-      return lock(() => {
+      return change(() => {
         const job = find(id);
         if (!job || job.state !== expected) return;
         job.state = next;
         job.result = result;
+        job.finishedAt = new Date().toISOString();
         save();
       });
     },
-    async readFiles(id) {
-      const job = await this.get(id);
+    readFiles(job) {
+      const id = job.id;
       if (durable) {
         const directory = join(filesRoot, id);
         return job.plan.files.map((file, index) => ({
@@ -1191,35 +1236,42 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
         };
         plan.sha256 = digest(plan);
         plan.preparedAt = new Date().toISOString();
-        const id = await store.create(plan, materials);
+        const id = await store.create(plan, materials, (id) => owners.get(id) === context);
         owners.set(id, context);
         const job = await store.get(id);
         return statusFor(job, store.durable, true);
       });
     },
 
-    async submitAssignment({ preparationId, expectedSha256, confirmedByUser } = {}, signal) {
-      requireValue(confirmedByUser === true,
+    async submitAssignment({ preparationId, expectedSha256 } = {}, approve, signal) {
+      requireValue(typeof approve === 'function',
         '提交需要用户在宿主界面明确确认后才能执行。', 'confirmation_required');
       requireValue(typeof preparationId === 'string' && /^[0-9a-f]{32}$/.test(preparationId),
         '准备记录 ID 无效。');
       requireValue(typeof expectedSha256 === 'string' && /^[0-9a-f]{64}$/.test(expectedSha256),
         '材料摘要格式无效。');
-      let job = await store.get(preparationId);
+      const job = await store.get(preparationId);
       requireValue(job.plan.sha256 === expectedSha256,
         '材料摘要不匹配，请使用准备结果中的摘要。');
       if (job.state !== 'ready') return statusFor(job, store.durable, owners.has(preparationId));
+      const requireOwner = (context) => {
+        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
+        requireValue(owners.get(preparationId) === context,
+          '准备记录不属于当前已授权的 BB 会话；请在本会话重新准备，旧记录不能执行。', 'owner_mismatch');
+      };
+      const token = await run((context) => {
+        requireOwner(context);
+        return store.reserve(preparationId, expectedSha256);
+      });
+      if (token === null) return statusFor(await store.get(preparationId), store.durable, owners.has(preparationId));
       let claimed = false;
       try {
+        requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
+        requireValue(await approve() === true, '没有取得明确确认，没有提交。', 'confirmation_required');
         await run(async (context) => {
-          requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
-          requireValue(owners.get(preparationId) === context,
-            '准备记录不属于当前已授权的 BB 会话；请在本会话重新准备，旧记录不能执行。', 'owner_mismatch');
-          claimed = await store.claim(preparationId, expectedSha256);
-          if (!claimed) {
-            job = await store.get(preparationId);
-            return;
-          }
+          requireOwner(context);
+          store.claim(preparationId, token);
+          claimed = true;
           const preparedAt = Date.parse(job.plan.preparedAt);
           requireValue(Number.isFinite(preparedAt) && Date.now() - preparedAt < MAX_PREPARATION_MS,
             '准备记录已超过 24 小时，请重新准备。', 'expired');
@@ -1227,7 +1279,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
           delete canonical.sha256;
           delete canonical.preparedAt;
           requireValue(digest(canonical) === expectedSha256, '准备记录内容校验失败。', 'invalid_input');
-          const stored = await store.readFiles(preparationId);
+          const stored = store.readFiles(job);
           const storedByName = new Map(stored.map((file) => [file.filename, file]));
           for (const file of job.plan.files) {
             const data = storedByName.get(file.filename)?.data;
@@ -1269,9 +1321,10 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
           ? error.message
           : '浏览器或网络操作未完成；已停止，不自动重复写入。';
         await store.finish(preparationId, state, { verified: false, message }, { expected: 'executing' });
+      } finally {
+        if (!claimed) store.release(preparationId, token);
       }
-      job = await store.get(preparationId);
-      return statusFor(job, store.durable, owners.has(preparationId));
+      return statusFor(await store.get(preparationId), store.durable, owners.has(preparationId));
     },
 
     async submissionStatus({ preparationId, verify = false } = {}) {

@@ -310,7 +310,14 @@ function mount(root) {
         panel.append(el('p',prepared.deadlineKnown?'已过截止时间，当前未允许迟交。':'无法核实截止时间，不会提交。'));
       }
       if(prepared.state==='ready'&&prepared.canExecute) {
-        const confirm=button('打开 Windows 提交确认',()=>task(bbStatus,async()=>{confirm.disabled=true;try{await call('bb-request-approval',{id:item.id,sha256:prepared.contentSha256});await loadBbRequests();}finally{confirm.disabled=false;}}));panel.append(confirm);
+        const confirm=button('打开 Windows 提交确认',()=>task(bbStatus,async()=>{
+          confirm.disabled=true;
+          try {
+            const result=await call('bb-request-approval',{id:item.id,sha256:prepared.contentSha256});
+            await loadBbRequests();
+            bbStatus.textContent=states[result.preparation.state]??'状态未知';
+          } finally {confirm.disabled=false;}
+        }));panel.append(confirm);
       }
       if(prepared.state==='uncertain') panel.append(button('只读核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
     }

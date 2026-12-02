@@ -1,9 +1,9 @@
 {
   "name": "dsh-ustc-campus",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "非官方科大校园工作台：在 DeepSeek Harness 查看本地课表、资讯与课程资料",
   "type": "module",
-  "engines": { "node": ">=22", "dsh": ">=0.2.2-rc.2 <0.3.0" },
+  "engines": { "node": ">=22.13.0", "dsh": ">=0.2.2-rc.2 <0.3.0" },
   "exports": { ".": "./src/host.mjs", "./tools": "./src/tools.mjs", "./mcp-host": "./src/mcp-host.mjs", "./client": "./dist/client.js", "./package.json": "./package.json" },
   "files": ["cordis.patch.yml", "src/*.mjs", "dist/client.js", "demo/demo.ics", "third_party/"],
   "dsh": {

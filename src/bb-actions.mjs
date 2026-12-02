@@ -68,14 +68,16 @@ export function createBbActions({bb, approve}) {
     const epoch=generation;
     row.busy=true;
     try {
-      const decision=await approve('bb', [
-        `作业：${approvalText(row.assignment.title)}`, `课程编号：${approvalText(row.assignment.courseId)}　作业编号：${approvalText(row.assignment.contentId)}`,
-        `操作：${p.resubmit?'重交':'首次提交'}　${p.allowLate?'允许迟交':'不允许迟交'}`, `截止：${approvalText(p.dueText)}`,
-        '', ...p.files.map(f=>`附件：${approvalText(f.filename)}（${f.sizeBytes} 字节）`), '', `附言：${approvalText(p.comment||'无')}`
-      ].join('\n'), signal);
-      if(decision!=='approved') throw new BbError(approvalFailure(decision));
-      if(signal?.aborted || epoch!==generation || drafts.get(id)!==row || Date.now()-row.created>TTL) throw new BbError('确认已失效，没有提交');
-      row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:sha256,confirmedByUser:true},signal);
+      row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:sha256},async()=>{
+        const decision=await approve('bb', [
+          `作业：${approvalText(row.assignment.title)}`, `课程编号：${approvalText(row.assignment.courseId)}　作业编号：${approvalText(row.assignment.contentId)}`,
+          `操作：${p.resubmit?'重交':'首次提交'}　${p.allowLate?'允许迟交':'不允许迟交'}`, `截止：${approvalText(p.dueText)}`,
+          '', ...p.files.map(f=>`附件：${approvalText(f.filename)}（${f.sizeBytes} 字节）`), '', `附言：${approvalText(p.comment||'无')}`
+        ].join('\n'), signal);
+        if(decision!=='approved') throw new BbError(approvalFailure(decision));
+        if(signal?.aborted || epoch!==generation || drafts.get(id)!==row || Date.now()-row.created>TTL) throw new BbError('确认已失效，没有提交');
+        return true;
+      },signal);
       return view(row);
     } finally { row.busy=false; }
   }
