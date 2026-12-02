@@ -1,69 +1,202 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
+import { createYouth } from './youth.mjs';
+import { BbError, createBb } from './bb.mjs';
+import { createBbActions, openBbSession } from './bb-actions.mjs';
+import { createGrades, GradesError } from './grades.mjs';
+import { createLibrarySpaces } from './library-spaces.mjs';
+import { createLibraryBooking } from './library-booking.mjs';
+import { createExams, ExamsError } from './exams.mjs';
+import { createCampusTransit } from './campus-transit.mjs';
+
+const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
+
+async function readBoundedBody(request, limit) {
+  const reader = request.body?.getReader();
+  if (!reader) throw new CampusInputError('请求为空');
+  const parts = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) throw new CampusInputError('请求太大');
+      parts.push(value);
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  return parts;
+}
+
+async function readBbMaterials(request, type) {
+  const parts=await readBoundedBody(request,BB_UPLOAD_LIMIT);
+  let form;
+  try { form=await new Response(new Blob(parts),{headers:{'content-type':type}}).formData(); }
+  catch { throw new CampusInputError('无法解析附件表单'); }
+  const files=form.getAll('files');
+  if (!files.length || files.length>10 || files.some(file=>typeof file==='string'||file.size===0)
+    || files.reduce((sum,file)=>sum+file.size,0)>50*1024*1024) throw new CampusInputError('请选择 1–10 个非空附件，总计最多 50 MiB');
+  return {
+    id:form.get('id'), comment:form.get('comment')??'', resubmit:form.get('resubmit')==='on', allowLate:form.get('allowLate')==='on',
+    files:await Promise.all(files.map(async file=>({filename:file.name,data:Buffer.from(await file.arrayBuffer())})))
+  };
+}
 
 export const inject = ['profileContext'];
 export function apply(ctx) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir) });
+  const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
+  const bbActions=createBbActions({bb});
+  const youth = createYouth({withSchoolContext:school.withSchoolContext});
+  const grades = createGrades({withSchoolContext:school.withSchoolContext});
+  const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
+  const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
+  const exams = createExams({withSchoolContext:school.withSchoolContext});
+  const transit = createCampusTransit();
+  const libraryApprovals = new Map();
+  let youthCache;
+  let accountEpoch = 0;
+  function invalidateAccountData() {
+    accountEpoch++;
+    schoolWeeks.clear();
+    examWeeks.clear();
+    youthCache = undefined;
+    bbActions.clear();
+    libraryApprovals.clear();
+  }
+  function youthAgenda(refresh=false) {
+    if (!refresh && youthCache && Date.now() - youthCache.at < 5 * 60_000) return youthCache.request;
+    const entry = { at: Date.now(), request: youth.read().then(result => {
+      if (youthCache === entry && !result.complete) youthCache = undefined;
+      return result;
+    }) };
+    youthCache = entry;
+    return entry.request;
+  }
   const schoolWeeks = new Map();
+  const examWeeks = new Map();
+  function examWeek(from, through, refresh) {
+    const key=`${from}/${through}`;
+    const cached=examWeeks.get(key);
+    if(!refresh && cached && Date.now()-cached.at<5*60_000) return cached.request;
+    if(examWeeks.size>=8) examWeeks.delete(examWeeks.keys().next().value);
+    const request=exams.read({from,through}).catch(error=>{
+      if(examWeeks.get(key)?.request===request) examWeeks.delete(key);
+      return {state:error?.code==='not_connected'||error?.code==='authentication_required'?'not_connected':'unavailable',complete:false,entries:[]};
+    });
+    examWeeks.set(key,{at:Date.now(),request});
+    return request;
+  }
   async function schoolWeek(from, through, refresh = false) {
-    if (school.status().state !== 'connected' && !(await school.credentialStatus()).enabled) return null;
+    const status = school.status();
+    if (status.state === 'pending') return {schoolEntries:[],state:'pending',complete:false};
+    if (status.state !== 'connected' && !(await school.credentialStatus()).enabled) return {schoolEntries:[],state:status.state,complete:false};
     const key = `${from}/${through}`;
     const cached = schoolWeeks.get(key);
-    if (!refresh && cached && Date.now() - cached.at < 5 * 60_000) return cached.request;
+    if(status.state==='connected' && !refresh && cached && Date.now() - cached.at < 5 * 60_000) return cached.request;
     if (schoolWeeks.size >= 8) schoolWeeks.delete(schoolWeeks.keys().next().value);
     const request = school.agenda({from,through}).then(out => {
-      const schoolEntries = out.entries;
-      if(out.state!=='ok') schoolWeeks.delete(key);
-      return {schoolEntries,state:out.state,complete:out.complete};
+      if(out.state!=='ok' && schoolWeeks.get(key)?.request === request) schoolWeeks.delete(key);
+      const state = school.status().state === 'pending' ? 'pending' : out.state;
+      return {schoolEntries:out.entries,state,complete:out.complete};
     });
     schoolWeeks.set(key,{at:Date.now(),request}); return request;
   }
   async function dispatchOwner(op,data) {
     if(op==='agenda') {
-      const local=campus.agenda(data,{includePublicActivities:true});
+      const epoch = accountEpoch;
+      const local=campus.agenda(data);
       const schoolData=await schoolWeek(data.from,data.through,data.refreshSchool===true);
-      if(!schoolData) return local;
-      const merged=campus.agenda(data,{...schoolData,includePublicActivities:true});
-      return {...merged,school:{state:schoolData.state,complete:schoolData.complete}};
+      const secondary = {state:schoolData.state==='ok'?'pending':'not_connected',complete:false,entries:[]};
+      const [enrollment, examData] = data.includeYouth === true && schoolData.state==='ok'
+        ? await Promise.all([youthAgenda(data.refreshYouth===true),examWeek(data.from,data.through,data.refreshYouth===true)])
+        : [secondary,secondary];
+      if (epoch !== accountEpoch) {
+        const unavailable={state:'not_connected',complete:false};
+        return { ...local,school:{state:school.status().state,complete:false},exams:unavailable,youth:unavailable };
+      }
+      const schoolEntries=[...schoolData.schoolEntries,...examData.entries,...(enrollment.state==='ok' ? enrollment.entries : [])];
+      const merged=schoolEntries.length ? campus.agenda(data,{schoolEntries}) : local;
+      return {...merged, school:{state:schoolData.state,complete:schoolData.complete}, exams:{state:examData.state,complete:examData.complete}, youth:{state:enrollment.state,complete:enrollment.complete}};
     }
-    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && data.id.startsWith('school_')) {
+    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth)_/.test(data.id)) {
+      const epoch = accountEpoch;
       localMidnight(data.date);
       const rows=await schoolWeek(data.date,data.date);
-      return campus.mutateItem(data,{...rows,includeSchool:true});
+      const enrollment=data.id.startsWith('youth_') ? await youthAgenda() : {entries:[]};
+      const examData=rows.state==='ok' && data.id.startsWith('school_') && !rows.schoolEntries.some(row=>row.id===data.id) ? await examWeek(data.date,data.date,false) : {entries:[]};
+      if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新打开日程');
+      return campus.mutateItem(data,{schoolEntries:[...rows.schoolEntries,...examData.entries,...enrollment.entries],includeSchool:true});
     }
     if(op==='item-find') return campus.findItems(data,{includeSchool:true});
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
-    if(op==='school-logout') { schoolWeeks.clear(); return school.logout(); }
+    if(op==='school-logout') { invalidateAccountData(); return school.logout(); }
+    if(op==='school-login') {
+      if(data.manual===true) invalidateAccountData();
+      return school.login({manual:data.manual===true});
+    }
+    if(op==='school-credentials-save') {
+      const result = await school.saveCredentials(data);
+      if (result.saved) invalidateAccountData();
+      return result;
+    }
+    if(op==='bb-requests') return bbActions.list();
+    if(op==='bb-confirm') return bbActions.confirm(data);
+    if(op==='bb-status') return bbActions.status(data.id);
+    if(op==='grade-terms') return grades.terms();
+    if(op==='grade-read') return grades.read(data);
+    if(op==='school-exams') return exams.read(data);
+    if(op==='campus-shuttle') return transit.read(data);
+    if(op==='library-space-categories') return librarySpaces.categories();
+    if(op==='library-space-availability') return librarySpaces.availability(data);
+    if(op==='library-booking-prepare') {
+      const epoch=accountEpoch;
+      const result=await libraryBooking.prepare(data);
+      if (epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新准备预约');
+      if (result.state!=='ready') return result;
+      const confirmation=randomUUID();
+      for (const [id,item] of libraryApprovals) if(item.expiry<=Date.now()) libraryApprovals.delete(id);
+      libraryApprovals.set(result.planId,{confirmation,digest:result.digest,expiry:Date.parse(result.plan.expiresAt)});
+      return {...result,confirmation};
+    }
+    if(op==='library-booking-confirm') {
+      const approval=libraryApprovals.get(data.planId);
+      if(!approval || approval.expiry<=Date.now() || approval.confirmation!==data.confirmation || approval.digest!==data.digest) throw new CampusInputError('预约确认已失效，请重新核对时段和材料');
+      libraryApprovals.delete(data.planId);
+      return libraryBooking.confirm({planId:data.planId,digest:data.digest,authorized:true});
+    }
+    if(op==='library-booking-status') return libraryBooking.status({planId:data.planId});
+    if(op==='library-booking-unresolved') return libraryBooking.unresolved();
     return dispatch(campus,school,op,data);
   }
   ctx.provide('ustcCampus', campus);
   ctx.provide('ustcSchool', school);
+  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,request:bbActions.request,status:bbActions.status});
+  ctx.provide('ustcGrades', grades);
+  ctx.provide('ustcLibrarySpaces', librarySpaces);
+  ctx.provide('ustcExams', exams);
+  ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => { campus.close(); await school.close(); });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
       const headers = { 'cache-control': 'no-store' };
-      if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
-        return Response.json({ error: '需要 JSON 请求' }, { status: 415, headers });
-      }
+      const type = request.headers.get('content-type') ?? '';
       try {
-        const reader = request.body?.getReader();
-        if (!reader) throw new CampusInputError('请求为空');
-        const parts = []; let bytes = 0;
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            bytes += value.byteLength;
-            if (bytes > MAX_ICS * 6 + 4096) throw new CampusInputError('请求太大');
-            parts.push(value);
-          }
-        } finally { await reader.cancel(); }
+        if(type.split(';',1)[0].trim().toLowerCase()==='multipart/form-data') {
+          const data=await readBbMaterials(request,type);
+          return Response.json({value:await bbActions.prepare(data)}, {headers});
+        }
+        if(type.split(';',1)[0].trim().toLowerCase()!=='application/json') {
+          return Response.json({ error: '支持 JSON 请求或 BB 附件表单' }, {status:415,headers});
+        }
+        const parts=await readBoundedBody(request,MAX_ICS * 6 + 4096);
         let body;
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); }
         catch { throw new CampusInputError('无法解析 JSON 请求'); }
@@ -71,7 +204,8 @@ export function apply(ctx) {
         const value = await dispatchOwner(body.op, body.data ?? {});
         return Response.json({ value }, { headers });
       } catch (error) {
-        if (error instanceof CampusInputError) return Response.json({ error: error.message }, { status: 400, headers });
+        if (error instanceof CampusInputError || error instanceof BbError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });
+        if (error?.code === 'SCHOOL_NOT_CONNECTED') return Response.json({ error: '请先连接学校账号' }, { status: 409, headers });
         return Response.json({ error: '校园操作失败；请检查本地存储或稍后重试' }, { status: 500, headers });
       }
     },
@@ -87,10 +221,8 @@ function dispatch(campus, school, op, data) {
     case 'materials': return campus.lookup(data.query);
     case 'save': return campus.saveEvent(data);
     case 'school-status': return school.status();
-    case 'school-login': return school.login({manual:data.manual===true});
     case 'school-summary': return school.summary();
     case 'school-credential-status': return school.credentialStatus();
-    case 'school-credentials-save': return school.saveCredentials(data);
     case 'school-credentials-forget': return school.forgetCredentials();
     default: throw new CampusInputError('未知的校园操作');
   }

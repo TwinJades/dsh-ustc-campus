@@ -1,11 +1,22 @@
 /**
- * Host-side bridge between the Desktop host and the read-only stdio MCP
- * server.
+ * Host-side bridge between the Desktop host and the stdio MCP server.
  *
- * It registers one MCP child with the host's MCP manager and exposes exactly
- * one private capability to that child: a random local named pipe that answers
- * a single `school-status` request with a fixed-shape summary.  No TCP port is
- * opened and no personal timetable is sent to the child (or to the model).
+ * It registers one MCP child with the host's MCP manager and exposes a random
+ * local named pipe to that child.  The pipe is an explicit operation registry:
+ * every request names one known operation and carries a random capability
+ * token.  There is no generic proxy.  The current operations are:
+ *
+ *   school-status    fixed-shape login/availability summary (no timetable)
+ *   school-timetable bounded official timetable rows for exact dates
+ *   calendar-list    bounded local agenda / local items
+ *   calendar-edit    create, update, remove or restore a local item
+ *
+ * Future authorized operations (Blackboard assignments, venue booking, ...)
+ * must be added to `createHostHandlers` one by one, with their own validation
+ * and their own output whitelist.  Never forward arbitrary operations.
+ *
+ * No TCP port is opened.  No student id, session token, credential or raw
+ * upstream error text is ever sent over the pipe or to the model.
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -15,11 +26,43 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { DAY, localMidnight, shDate } from './calendar.mjs';
+import { sanitizeText } from './public-fetch.mjs';
+import { CampusInputError } from './state.mjs';
+import { BbError } from './bb.mjs';
+import { GradesError } from './grades.mjs';
+import { ExamsError } from './exams.mjs';
+
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
-const IPC_MAX_REQUEST_BYTES = 8 * 1024;
-const IPC_TIMEOUT_MS = 16_000;
-const SUMMARY_TIMEOUT_MS = 15_000;
+const IPC_MAX_REQUEST_BYTES = 16 * 1024;
+const IPC_TIMEOUT_MS = 20_000;
+const SUMMARY_TIMEOUT_MS = 18_000;
 const MAX_COUNT = 1_000_000;
+const RANGE_LIMIT_DAYS = 31;
+const MAX_TIMETABLE_ENTRIES = 1_000;
+const MAX_LIST_ENTRIES = 400;
+const MAX_UNSCHEDULED = 200;
+const MAX_HIDDEN = 100;
+const MAX_LIST_NOTES = 500;
+const MAX_WARNINGS = 12;
+const TIMETABLE_WARNING_RE = /^(?:date_mapping_missing|week_date_mapping_missing|custom_dates_not_expanded|activity_shape_unverified|no_mapped_dates_in_range)(?::\d+)?$/;
+const MAX_EPOCH = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const ITEM_KINDS = new Set(['course', 'exam', 'event', 'task', 'note']);
+const EDIT_ACTIONS = new Set(['create', 'update', 'remove', 'restore']);
+const EDIT_KEYS = [
+  'action',
+  'id',
+  'kind',
+  'title',
+  'date',
+  'startTime',
+  'endTime',
+  'location',
+  'notes',
+  'done'
+];
 
 const STATUS_MESSAGES = Object.freeze({
   ok: '教务课表状态可用；本工具只报告状态，不返回课表内容。',
@@ -62,8 +105,31 @@ const STATUS_ALIASES = new Map([
   ['invalid', 'error']
 ]);
 
+const TIMETABLE_STATES = new Map([
+  ['ok', 'ok'],
+  ['connected', 'ok'],
+  ['pending', 'pending'],
+  ['signed-out', 'signed-out'],
+  ['signed_out', 'signed-out'],
+  ['expired', 'signed-out'],
+  ['not-configured', 'not-configured'],
+  ['not_configured', 'not-configured'],
+  ['unavailable', 'unavailable'],
+  ['unknown', 'unavailable'],
+  ['closed', 'unavailable'],
+  ['error', 'error'],
+  ['failed', 'error']
+]);
+
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
 const SERVER_SCRIPT = join(PLUGIN_ROOT, 'mcp.mjs');
+
+/** A validation failure whose short Chinese message is safe to relay. */
+function publicError(message) {
+  const error = new Error(message);
+  error.publicMessage = message;
+  return error;
+}
 
 /**
  * Reduce any school summary to the four safe keys the model may see.  Course
@@ -114,13 +180,465 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+function exactDate(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!DATE_RE.test(text)) return null;
+  try {
+    localMidnight(text);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+function boundedRange(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw publicError('日期区间格式无效');
+  }
+  const from = exactDate(raw.from);
+  const through = exactDate(raw.through);
+  if (!from || !through) throw publicError('日期须为有效的 YYYY-MM-DD');
+  const start = localMidnight(from);
+  const end = localMidnight(through);
+  if (end < start) throw publicError('结束日期不能早于开始日期');
+  if (end - start >= RANGE_LIMIT_DAYS * DAY) throw publicError('请选择不超过 31 天的日期区间');
+  return { from, through };
+}
+
+function clockText(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  return TIME_RE.test(text) ? text : null;
+}
+
+function epochValue(raw) {
+  return Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_EPOCH ? raw : null;
+}
+
+function minutesOf(clock) {
+  const [hour, minute] = clock.split(':').map(Number);
+  return hour * 60 + minute;
+}
+
+function warningList(raw, accept = null) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const warnings = [];
+  for (const value of raw) {
+    const text = sanitizeText(value, 160);
+    if (!text || seen.has(text) || (accept && !accept(text))) continue;
+    seen.add(text);
+    warnings.push(text);
+    if (warnings.length >= MAX_WARNINGS) break;
+  }
+  return warnings;
+}
+
+function knownKind(raw) {
+  return typeof raw === 'string' && ITEM_KINDS.has(raw) ? raw : 'event';
+}
+
+function sourceText(raw, fallback = '本地') {
+  const text = sanitizeText(raw, 160);
+  if (text && !/^https?:\/\//i.test(text)) return text;
+  return fallback;
+}
+
+/** Whitelist one official timetable row. Internal ids and units are dropped. */
+function timetableEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const title = sanitizeText(raw.title, 200);
+  const date = exactDate(raw.date);
+  if (!title || !date) return null;
+
+  const startTime = clockText(raw.startTime ?? (typeof raw.start === 'string' ? raw.start : null));
+  const endTime = clockText(raw.endTime ?? (typeof raw.end === 'string' ? raw.end : null));
+  let start = Number.isFinite(raw.start) ? epochValue(raw.start) : null;
+  let end = Number.isFinite(raw.end) ? epochValue(raw.end) : null;
+  const midnight = localMidnight(date);
+  if (start == null && startTime) start = midnight + minutesOf(startTime) * 60_000;
+  if (end == null && endTime) end = midnight + minutesOf(endTime) * 60_000;
+  if (start != null && end != null && end < start) end = start;
+
+  const composite = [raw.campus, raw.building, raw.room]
+    .map((value) => sanitizeText(value, 120))
+    .filter(Boolean)
+    .join(' ');
+  const location = sanitizeText(raw.location, 200) || sanitizeText(composite, 200);
+  const allDay = raw.allDay === true || startTime == null;
+  const time = startTime ? (endTime ? `${startTime}–${endTime}` : startTime) : null;
+
+  return {
+    title,
+    date,
+    startTime,
+    endTime,
+    time,
+    start,
+    end,
+    allDay,
+    location,
+    kind: raw.kind === 'exam' ? 'exam' : 'course',
+    source: '学校教务'
+  };
+}
+
+/** Normalize the official agenda view before it crosses the pipe. */
+export function normalizeSchoolTimetable(raw, from, through) {
+  const range = { from, through };
+  const state = TIMETABLE_STATES.get(
+    raw && typeof raw === 'object' ? String(raw.state ?? '').trim().toLowerCase() : ''
+  ) ?? 'unavailable';
+  const base = {
+    state,
+    ...range,
+    timezone: 'Asia/Shanghai',
+    source: SOURCE_URL,
+    complete: false,
+    entries: [],
+    truncated: false,
+    warnings: []
+  };
+  if (state !== 'ok' || !raw || typeof raw !== 'object') return base;
+
+  const source = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries = [];
+  for (const item of source.slice(0, MAX_TIMETABLE_ENTRIES)) {
+    const entry = timetableEntry(item);
+    if (entry) entries.push(entry);
+  }
+  entries.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    return (a.start ?? 0) - (b.start ?? 0);
+  });
+  return {
+    ...base,
+    complete: raw.complete === true,
+    entries,
+    truncated: raw.truncated === true || source.length > entries.length,
+    warnings: warningList(raw.warnings, (text) => TIMETABLE_WARNING_RE.test(text))
+  };
+}
+
+function emptyTimetable(from, through, state) {
+  return normalizeSchoolTimetable({ state }, from, through);
+}
+
+function calendarEntry(raw, from, through) {
+  if (!raw || typeof raw !== 'object' || raw.school === true) return null;
+  const id = sanitizeText(raw.id, 200);
+  if (!id) return null;
+  const start = epochValue(raw.start);
+  const end = epochValue(raw.end) ?? start;
+  const date = exactDate(raw.date) ?? (start != null ? shDate(start) : null);
+  if (!date || date < from || date > through) return null;
+  const time = sanitizeText(raw.time, 24) || null;
+  const entry = {
+    id,
+    kind: knownKind(raw.kind),
+    title: sanitizeText(raw.title, 200),
+    date,
+    start,
+    end,
+    time,
+    allDay: raw.allDay === true,
+    location: sanitizeText(raw.location, 200),
+    notes: sanitizeText(raw.notes, MAX_LIST_NOTES),
+    source: sourceText(raw.source, '本地日程')
+  };
+  if (typeof raw.done === 'boolean') entry.done = raw.done;
+  if (raw.personal === true) entry.personal = true;
+  if (raw.saved === true) entry.saved = true;
+  return entry;
+}
+
+function itemSummary(raw, notesLimit = 2_000) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sanitizeText(raw.id, 200);
+  const title = sanitizeText(raw.title, 200);
+  if (!id || !title) return null;
+  const item = {
+    id,
+    kind: knownKind(raw.kind),
+    title,
+    date: exactDate(raw.date),
+    startTime: clockText(raw.startTime),
+    endTime: clockText(raw.endTime),
+    location: sanitizeText(raw.location, 200),
+    notes: sanitizeText(raw.notes, notesLimit),
+    done: raw.done === true,
+    source: sourceText(raw.source, '本地日程')
+  };
+  return item;
+}
+
+function hiddenSummary(raw) {
+  if (!raw || typeof raw !== 'object' || raw.school === true) return null;
+  const id = sanitizeText(raw.id, 200);
+  if (!id) return null;
+  const start = epochValue(raw.start);
+  return {
+    id,
+    kind: knownKind(raw.kind),
+    title: sanitizeText(raw.title, 200),
+    date: exactDate(raw.date),
+    start,
+    end: epochValue(raw.end) ?? start,
+    allDay: raw.allDay === true,
+    hiddenAt: epochValue(raw.hiddenAt),
+    restorable: true
+  };
+}
+
+function importedSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sanitizeText(raw.id, 200);
+  if (!id) return null;
+  return {
+    id,
+    label: sanitizeText(raw.label, 160),
+    kind: raw.kind === 'exam' ? 'exam' : 'course',
+    demo: raw.demo === true,
+    truncated: raw.truncated === true,
+    warnings: warningList(raw.warnings)
+  };
+}
+
+function unavailableCalendar(raw) {
+  const range = {
+    from: exactDate(raw?.from) ?? null,
+    through: exactDate(raw?.through) ?? null
+  };
+  return {
+    state: 'unavailable',
+    ...range,
+    timezone: 'Asia/Shanghai',
+    entries: [],
+    unscheduled: [],
+    hidden: [],
+    imported: [],
+    truncated: false,
+    warnings: []
+  };
+}
+
+function calendarList(campus, raw) {
+  const { from, through } = boundedRange(raw);
+  const keyword = typeof raw.keyword === 'string' ? raw.keyword.trim().slice(0, 120) : '';
+  const agenda = campus.agenda({ from, through });
+  const found = campus.findItems({ keyword });
+  const needle = keyword.toLowerCase();
+  const matches = (item) => {
+    if (!needle) return true;
+    return `${item.title ?? ''} ${item.location ?? ''} ${item.notes ?? ''} ${item.date ?? ''} ${item.source ?? ''}`
+      .toLowerCase()
+      .includes(needle);
+  };
+
+  const sourceEntries = Array.isArray(agenda.entries) ? agenda.entries : [];
+  const entries = [];
+  for (const item of sourceEntries) {
+    if (item?.school === true || !matches(item)) continue;
+    const entry = calendarEntry(item, from, through);
+    if (entry) entries.push(entry);
+    if (entries.length >= MAX_LIST_ENTRIES) break;
+  }
+
+  const unscheduled = [];
+  for (const item of Array.isArray(found.items) ? found.items : []) {
+    if (item?.date || item?.kind === 'event') continue;
+    const summary = itemSummary(item, MAX_LIST_NOTES);
+    if (summary) unscheduled.push(summary);
+    if (unscheduled.length >= MAX_UNSCHEDULED) break;
+  }
+
+  const hidden = [];
+  for (const item of Array.isArray(found.hidden) ? found.hidden : []) {
+    if (item?.school === true) continue;
+    const summary = hiddenSummary(item);
+    if (summary) hidden.push(summary);
+    if (hidden.length >= MAX_HIDDEN) break;
+  }
+
+  const imported = (Array.isArray(agenda.imported) ? agenda.imported : [])
+    .slice(0, 20)
+    .map(importedSummary)
+    .filter(Boolean);
+
+  const warnings = warningList([...(agenda.warnings ?? []), ...(found.warnings ?? [])]);
+  return {
+    state: 'ok',
+    from,
+    through,
+    timezone: 'Asia/Shanghai',
+    entries,
+    unscheduled,
+    hidden,
+    imported,
+    truncated:
+      agenda.truncated === true ||
+      sourceEntries.filter((item) => item?.school !== true && matches(item)).length > entries.length,
+    warnings
+  };
+}
+
+function calendarEdit(campus, raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw publicError('日程操作格式无效');
+  }
+  if (!EDIT_ACTIONS.has(raw.action)) {
+    throw publicError('操作须为 create、update、remove 或 restore');
+  }
+  // Copy only the known local item fields. School rows are never passed in:
+  // `mutateItem` is called without a trusted school-row source, so this tool
+  // cannot hide or restore owner-only school timetable rows.
+  const data = {};
+  for (const key of EDIT_KEYS) {
+    if (raw[key] !== undefined) data[key] = raw[key];
+  }
+
+  let result;
+  try {
+    result = campus.mutateItem(data);
+  } catch (error) {
+    if (error instanceof CampusInputError || error?.name === 'CampusInputError') {
+      throw publicError(error.message);
+    }
+    throw publicError('本地日程操作失败，未做任何修改');
+  }
+  if (!result || typeof result !== 'object') throw publicError('本地日程操作未返回结果');
+
+  const output = { status: sanitizeText(result.status, 40) || 'ok' };
+  if (result.id !== undefined) output.id = sanitizeText(result.id, 200);
+  const item = itemSummary(result.item);
+  if (item) output.item = item;
+  const hidden = hiddenSummary(result.hidden);
+  if (hidden) output.hidden = hidden;
+  if (result.restorable === true) output.restorable = true;
+  if (result.imported === true) output.imported = true;
+  const note = sanitizeText(result.note, 200);
+  if (note) output.note = note;
+  return output;
+}
+
+async function schoolTimetable(ctx, raw) {
+  const { from, through } = boundedRange(raw);
+  const school = ctx?.ustcSchool;
+  if (!school || typeof school.agenda !== 'function') {
+    return emptyTimetable(from, through, 'not-configured');
+  }
+
+  let state = null;
+  try {
+    state = typeof school.status === 'function' ? school.status()?.state : null;
+  } catch {
+    state = null;
+  }
+  if (state === 'pending') return emptyTimetable(from, through, 'pending');
+  if (state && state !== 'connected') {
+    let enabled = false;
+    try {
+      enabled = (await school.credentialStatus?.())?.enabled === true;
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) {
+      const mapped = ['expired', 'signed_out', 'signed-out'].includes(state) ? 'signed-out' : 'unavailable';
+      return emptyTimetable(from, through, mapped);
+    }
+  }
+
+  try {
+    return normalizeSchoolTimetable(await school.agenda({ from, through }), from, through);
+  } catch {
+    return emptyTimetable(from, through, 'error');
+  }
+}
+
+function unavailableEdit() {
+  throw publicError('本地日历暂时不可用');
+}
+
 /**
- * Start the private status pipe.  Windows uses a random named pipe; other
+ * The explicit operation registry exposed to the MCP child.  Add future
+ * authorized operations here only, each with bounded input and a known-field
+ * output. There is deliberately no catch-all operation.
+ */
+export function createHostHandlers(ctx) {
+  const handlers = {
+    'school-status': () => (
+      typeof ctx?.ustcSchool?.summary === 'function' ? ctx.ustcSchool.summary() : null
+    ),
+    'school-timetable': (args) => schoolTimetable(ctx, args)
+  };
+  handlers['calendar-list'] = (args) => (
+    ctx?.ustcCampus ? calendarList(ctx.ustcCampus, args) : unavailableCalendar(args)
+  );
+  handlers['calendar-edit'] = (args) => (
+    ctx?.ustcCampus ? calendarEdit(ctx.ustcCampus, args) : unavailableEdit()
+  );
+  if (ctx?.ustcBb) {
+    const bb=ctx.ustcBb;
+    handlers['bb-courses']=({keyword='',term=''})=>bb.listCourses({keyword,term});
+    handlers['bb-assignments']=({courseId})=>bb.listAssignments({courseId});
+    handlers['bb-request']=async ({courseId,contentId})=>{
+      const row = await bb.request({courseId,contentId});
+      return {id:row.id,assignment:row.assignment,preparation:null};
+    };
+    handlers['bb-status']=async ({id})=>{
+      const row = await bb.status(id);
+      const p = row.preparation;
+      return {id:row.id,assignment:row.assignment,preparation:p ? {
+        state:p.state,
+        receipt:p.state === 'verified' ? {
+          attemptId:p.result.newAttemptId,
+          submittedAt:p.result.submittedAtText,
+          attachmentCount:p.result.attachmentCount
+        } : null
+      } : null};
+    };
+  }
+  if (ctx?.ustcGrades) {
+    handlers['grade-terms'] = () => ctx.ustcGrades.terms();
+    handlers['grade-read'] = async ({semesterId,trainTypeId,keyword,includeDetails}) => {
+      const result = await ctx.ustcGrades.read({semesterId,trainTypeId,keyword,includeDetails});
+      if (result.grades.length <= 100) return result;
+      return { ...result, grades:result.grades.slice(0,100), complete:false };
+    };
+  }
+  if (ctx?.ustcLibrarySpaces) {
+    handlers['library-space-categories'] = () => ctx.ustcLibrarySpaces.categories();
+    handlers['library-space-availability'] = ({date,kindId,page,limit}) => ctx.ustcLibrarySpaces.availability({date,kindId,page,limit});
+  }
+  if (ctx?.ustcExams) {
+    handlers['school-exams'] = async args => {
+      const {from,through} = boundedRange(args);
+      const result = await ctx.ustcExams.read({from,through});
+      const entries=result.entries.slice(0,100).map(({title,date,startTime,endTime,location,examType})=>({title,date,startTime,endTime,location,examType}));
+      return {...result,entries,complete:result.complete&&entries.length===result.entries.length};
+    };
+  }
+  if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
+  return handlers;
+}
+
+/**
+ * Start the private operation pipe.  Windows uses a random named pipe; other
  * platforms use a socket in a freshly created 0700 temporary directory.
  * The address itself is the capability; a random token adds a second check.
+ * Each connection carries exactly one request and one reply.
  */
-export async function createSchoolStatusPipe({ summary } = {}) {
-  if (typeof summary !== 'function') throw new TypeError('summary must be a function');
+export async function createCampusPipe({ handlers } = {}) {
+  if (!handlers || typeof handlers !== 'object' || Array.isArray(handlers)) {
+    throw new TypeError('handlers must be an object');
+  }
+  const table = new Map();
+  for (const [op, handler] of Object.entries(handlers)) {
+    if (typeof handler !== 'function') throw new TypeError(`handler for ${op} must be a function`);
+    table.set(op, handler);
+  }
+  if (table.size === 0) throw new TypeError('at least one handler is required');
 
   const token = randomBytes(32).toString('hex');
   let socketDir = null;
@@ -154,8 +672,14 @@ export async function createSchoolStatusPipe({ summary } = {}) {
       if (handled || socket.destroyed) return;
       handled = true;
       clearTimeout(timer);
+      let frame;
       try {
-        socket.end(`${JSON.stringify(payload)}\n`);
+        frame = `${JSON.stringify(payload)}\n`;
+      } catch {
+        frame = `${JSON.stringify({ v: 1, ok: false, error: 'failed' })}\n`;
+      }
+      try {
+        socket.end(frame);
       } catch {
         drop();
       }
@@ -182,7 +706,7 @@ export async function createSchoolStatusPipe({ summary } = {}) {
       } catch {
         request = null;
       }
-      if (!request || request.v !== 1 || request.op !== 'school-status') {
+      if (!request || request.v !== 1 || typeof request.op !== 'string' || !table.has(request.op)) {
         reply({ v: 1, ok: false, error: 'bad-request' });
         return;
       }
@@ -190,19 +714,38 @@ export async function createSchoolStatusPipe({ summary } = {}) {
         reply({ v: 1, ok: false, error: 'forbidden' });
         return;
       }
+      const args = request.args ?? {};
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        reply({ v: 1, ok: false, error: 'bad-request' });
+        return;
+      }
       processing = true;
 
-      let status;
+      let value;
       try {
-        const value = await withTimeout(Promise.resolve().then(summary), SUMMARY_TIMEOUT_MS);
-        status = value === undefined
-          ? normalizeSchoolStatus({ status: 'unavailable' })
-          : normalizeSchoolStatus(value);
-      } catch {
-        status = normalizeSchoolStatus({ status: 'error' });
+        value = await withTimeout(
+          Promise.resolve().then(() => table.get(request.op)({ ...args })),
+          SUMMARY_TIMEOUT_MS
+        );
+      } catch (error) {
+        if (request.op === 'school-status') {
+          reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: 'error' }) });
+          return;
+        }
+        const message = error instanceof BbError || error instanceof GradesError || error instanceof ExamsError ? error.message
+          : error?.code === 'SCHOOL_NOT_CONNECTED' ? '请先登录学校账号。' : error?.publicMessage;
+        if (typeof message === 'string' && message.trim() && message.length <= 300) {
+          reply({ v: 1, ok: false, error: 'invalid', message: sanitizeText(message, 300) });
+        } else {
+          reply({ v: 1, ok: false, error: 'failed' });
+        }
+        return;
       }
       if (closed) return;
-      reply({ v: 1, ok: true, result: status });
+      const result = request.op === 'school-status'
+        ? normalizeSchoolStatus(value === undefined ? { status: 'unavailable' } : value)
+        : value ?? null;
+      reply({ v: 1, ok: true, result });
     });
   });
 
@@ -258,6 +801,15 @@ export async function createSchoolStatusPipe({ summary } = {}) {
 }
 
 /**
+ * Backward-compatible single-operation pipe used by the first status RPC.
+ * New callers should use `createCampusPipe` with explicit handlers.
+ */
+export async function createSchoolStatusPipe({ summary } = {}) {
+  if (typeof summary !== 'function') throw new TypeError('summary must be a function');
+  return createCampusPipe({ handlers: { 'school-status': summary } });
+}
+
+/**
  * Pick a plain Node executable for the child.  Desktop may run the Host in
  * Electron: if its bundled Node is present, use that and avoid depending on
  * the ELECTRON_RUN_AS_NODE fuse; otherwise fall back to Electron-as-Node.
@@ -302,19 +854,24 @@ export function buildMcpRegistration(pipe, dataDir) {
 }
 
 export const name = 'dsh-ustc-campus-mcp';
-export const inject = ['mcpManager', 'ustcSchool', 'profileContext'];
+export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcExams', 'ustcTransit', 'profileContext'];
 
 export async function apply(ctx) {
   const dataDir = join(ctx.profileContext.dir, 'ustc-campus-mcp');
   mkdirSync(dataDir, { recursive: true });
 
-  const pipe = await createSchoolStatusPipe({
-    summary: () => ctx.ustcSchool.summary()
-  });
+  const handlers=createHostHandlers(ctx);
+  const pipe = await createCampusPipe({ handlers });
   ctx.effect(() => () => pipe.close());
 
   try {
-    ctx.mcpManager.register('ustc_campus', buildMcpRegistration(pipe, dataDir));
+    const registration=buildMcpRegistration(pipe,dataDir);
+    if(handlers['bb-courses']) registration.env.CAMPUS_MCP_BB='1';
+    if(handlers['grade-read']) registration.env.CAMPUS_MCP_GRADES='1';
+    if(handlers['library-space-availability']) registration.env.CAMPUS_MCP_LIBRARY='1';
+    if(handlers['school-exams']) registration.env.CAMPUS_MCP_EXAMS='1';
+    if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
+    ctx.mcpManager.register('ustc_campus', registration);
   } catch (error) {
     await pipe.close();
     throw error;

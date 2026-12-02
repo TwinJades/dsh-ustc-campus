@@ -66,8 +66,6 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         if (found) return { ...found, date };
       } catch { /* a broken source cannot prove the id is visible */ }
     }
-    const activity = feed.query().items.find(item => item.id === id && item.secondClassroom && !item.past && item.date === date && Number.isFinite(item.start));
-    if (activity) return { ...activity, kind:'event', source:'公开二课' };
     // School rows are never accepted from the client RPC body. Only a trusted
     // host argument can prove that the id was actually shown for this date.
     const trusted = schoolEntryList(trustedEntries, { from: date, through: date, hidden: new Set(), warnings: [] });
@@ -116,7 +114,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (!source || /^https?:\/\//i.test(source)) source = '学校教务';
       entries.push({
         id,
-        kind: item.kind === 'exam' ? 'exam' : 'course',
+        kind: item.kind === 'exam' ? 'exam' : item.kind === 'event' ? 'event' : 'course',
         title,
         date,
         start,
@@ -151,12 +149,6 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
     for (const item of Object.values(saved)) {
       if (item.start != null ? item.start < end && Math.max(item.end ?? item.start, item.start + 1) > start : item.date >= from && item.date <= through) entries.push({ ...item, saved: true });
-    }
-    if (trusted.includePublicActivities === true) {
-      for (const item of feed.query().items) {
-        if (!item.secondClassroom || item.past || item.start == null || item.start < start || item.start >= end || hidden.has(item.id) || Object.hasOwn(saved,item.id)) continue;
-        entries.push({ ...item, kind:'event', source:'公开二课 · 未核对报名', automatic:true });
-      }
     }
     const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
     entries.push(...schoolEntryList(trustedEntries, { from, through, hidden, warnings }));

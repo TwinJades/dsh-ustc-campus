@@ -170,16 +170,13 @@ function messageFor(state, reason) {
       if (reason === 'auto') return '正在使用已保存的凭据重新连接教务系统。';
       return '请在打开的独立浏览器窗口完成统一身份认证。';
     case 'expired':
-      switch (reason) {
-        case 'mfa':
-          return '教务登录已过期；学校要求二次验证，请在登录窗口完成。';
-        case 'credentials':
-          return '学校未接受已保存的统一身份凭据，请重新登录。';
-        default:
-          return '教务登录已过期，请重新登录。';
-      }
+      if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
+      if (reason === 'mfa') return '学校要求二次验证。请主动选择「在学校网页手动登录」。';
+      return '教务登录已过期，请重新登录。';
     case 'signed_out':
-      return '尚未登录教务系统。点击登录后，请在独立浏览器窗口完成统一身份认证。';
+      if (reason === 'credentials') return '学校未接受已保存的凭据，请核对账号或密码。';
+      if (reason === 'mfa') return '学校要求二次验证。请主动选择「在学校网页手动登录」。';
+      return '尚未登录教务系统。保存账号密码可静默登录，也可主动选择网页登录。';
     case 'unavailable':
       switch (reason) {
         case 'browser':
@@ -810,7 +807,7 @@ export function createSchool({
       const credentials = await readStoredCredentials();
       if (!credentials || closed || loggingOut) return;
       if (!record || record.state !== 'expired' || record.autoFor !== epoch || record.credentialPause === true) return;
-      await startLogin({ credentials, background: true });
+      await startLogin(credentials);
     })().catch(() => undefined).finally(() => {
       autoStarting = false;
       autoTask = null;
@@ -1247,18 +1244,22 @@ export function createSchool({
     };
   }
 
-  function retainSession(session) {
-    session.retained = true;
-    live = { context: session.context, page: session.page };
-    if (typeof session.context.on === 'function') {
+  function retainContext(context) {
+    live = { context };
+    if (typeof context.on === 'function') {
       try {
-        session.context.on('close', () => {
-          if (live?.context === session.context) live = null;
+        context.on('close', () => {
+          if (live?.context === context) live = null;
         });
       } catch {
         /* a context without events still works until close() */
       }
     }
+  }
+
+  function retainSession(session) {
+    session.retained = true;
+    retainContext(session.context);
   }
 
   async function runLogin(session) {
@@ -1322,8 +1323,8 @@ export function createSchool({
     }
   }
 
-  async function runStoredLogin(session, credentials, { background }) {
-    const deadline = now() + (background ? autoMs : loginMs);
+  async function runStoredLogin(session, credentials) {
+    const deadline = now() + autoMs;
     let submitted = false;
     let last = null;
     let formMisses = 0;
@@ -1398,13 +1399,8 @@ export function createSchool({
         if (!exactLoginUrl(current)) {
           const text = await pageBodyText(session.page);
           if (submitted && CAS_MFA.test(text)) {
-            if (background) {
-              saveNotConnected(Boolean(record?.connectedAt), 'mfa');
-              return;
-            }
-            session.reason = 'mfa';
-            await sleep(pollMs);
-            continue;
+            saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+            return;
           }
           last = 'timeout';
           await sleep(pollMs);
@@ -1435,11 +1431,8 @@ export function createSchool({
         }
         const text = await pageBodyText(session.page);
         if (submitted && CAS_MFA.test(text)) {
-          if (background) {
-            saveNotConnected(Boolean(record?.connectedAt), 'mfa');
-            return;
-          }
-          session.reason = 'mfa';
+          saveNotConnected(Boolean(record?.connectedAt), 'mfa');
+          return;
         } else if (submitted && CAS_BAD_CREDENTIALS.test(text)) {
           saveNotConnected(Boolean(record?.connectedAt), 'credentials');
           return;
@@ -1447,12 +1440,8 @@ export function createSchool({
         await sleep(pollMs);
       }
       if (closed || loggingOut || record?.credentialPause === true) return;
-      if (session.reason === 'mfa') {
-        saveNotConnected(Boolean(record?.connectedAt), 'mfa');
-      } else if (last === 'window_closed') {
+      if (last === 'window_closed') {
         saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
-      } else if (last === 'mfa') {
-        saveNotConnected(Boolean(record?.connectedAt), 'mfa');
       } else if (last === 'form' || last === 'incompatible') {
         saveUnavailable('incompatible');
       } else if (last === 'network') {
@@ -1468,7 +1457,7 @@ export function createSchool({
     }
   }
 
-  async function startLogin({ credentials = null, background = false } = {}) {
+  async function startLogin(credentials = null) {
     if (closed) return view('unavailable', { reason: 'closed' });
     if (loggingOut) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
@@ -1476,12 +1465,14 @@ export function createSchool({
     if (verifying) {
       try { await verifying; } catch { /* verification reports its own state */ }
       if (closed) return view('unavailable', { reason: 'closed' });
+      if (loggingOut) return view('signed_out', { reason: 'logout' });
+      if (live) return viewRecord();
     }
 
     let context;
     let page;
     try {
-      context = await launch(background);
+      context = await launch(credentials !== null);
       startingContext = context;
       if (closed || loggingOut) {
         await closeQuietly(context);
@@ -1516,7 +1507,7 @@ export function createSchool({
       };
       activeLogin = session;
       const task = credentials
-        ? runStoredLogin(session, credentials, { background })
+        ? runStoredLogin(session, credentials)
         : runLogin(session);
       session.task = task.finally(() => {
         if (activeLogin === session) activeLogin = null;
@@ -1530,29 +1521,25 @@ export function createSchool({
     }
   }
 
-  function wantsManualLogin(options) {
-    if (options === true) return true;
-    if (options && typeof options === 'object') return options.manual === true;
-    return false;
-  }
-
-  async function login(options = {}) {
+  async function login({manual = false} = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
     if (loggingOut) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
+    if (autoTask) return view('pending', { reason: 'auto' });
     if (live) return summary();
     if (loginStarting) return loginStarting;
-    const manual = wantsManualLogin(options);
+    if (manual) {
+      loginStarting = startLogin().finally(() => { loginStarting = null; });
+      return loginStarting;
+    }
     loginStarting = (async () => {
-      let credentials = null;
-      if (!manual
-        && credentialsVault
-        && vaultAvailable()
-        && record?.credentialPause !== true
-        && (!record || record.state === 'signed_out' || record.state === 'expired')) {
-        credentials = await readStoredCredentials();
+      const credentials = record?.credentialPause !== true && vaultAvailable() ? await readStoredCredentials() : null;
+      if (!credentials) return viewRecord();
+      if (record?.state === 'expired' && Number.isFinite(record.connectedAt)) {
+        record = { ...record, autoFor: record.connectedAt };
+        persist();
       }
-      return startLogin({ credentials, background: false });
+      return startLogin(credentials);
     })().finally(() => {
       loginStarting = null;
     });
@@ -1588,7 +1575,13 @@ export function createSchool({
         if (closed) return view('unavailable', { reason: 'closed' });
         const result = await serialized(() => inspect(context, { priorConnected: Boolean(record?.connectedAt) }));
         if (closed) return view('unavailable', { reason: 'closed' });
-        if (result.kind === 'connected') return saveConnected(result);
+        if (loggingOut) return view('signed_out', { reason: 'logout' });
+        if (result.kind === 'connected') {
+          retainContext(context);
+          verifyContext = null;
+          context = null;
+          return saveConnected(result);
+        }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           const saved = saveNotConnected(result.kind === 'expired');
           if (result.kind === 'expired') requestAutoReconnect();
@@ -1638,7 +1631,7 @@ export function createSchool({
    * Local-only agenda over a bounded range.  It returns dated rows only when
    * the platform supplied an explicit week/weekday date; an unmapped day is
    * reported as incomplete rather than converted from a calendar week.  The
-   * rows are for the Host page/native tools only and are never sent to MCP.
+   * The owner page uses the dated rows; the chat adapter projects only requested fields.
    */
   async function agenda(options = {}) {
     const from = options?.from;
@@ -1647,6 +1640,7 @@ export function createSchool({
     if (loggingOut) return agendaView('signed_out', { from, through, reason: 'logout' });
     if (activeLogin) return agendaView('pending', { from, through, reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return agendaView('pending', { from, through, reason: 'auth' });
+    if (autoStarting) return agendaView('pending', { from, through, reason: 'auto' });
     if (verifying) {
       try { await verifying; } catch { /* verification reports its own state */ }
       if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
@@ -1659,7 +1653,8 @@ export function createSchool({
       return agendaView('unavailable', { from, through, reason: 'invalid_range' });
     }
 
-    return serialized(async () => {
+    let reconnect = false;
+    const agendaResult = await serialized(async () => {
       let context = null;
       let temporary = false;
       try {
@@ -1679,7 +1674,13 @@ export function createSchool({
           priorConnected: Boolean(record?.connectedAt)
         });
         if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
+        if (loggingOut) return agendaView('signed_out', { from, through, reason: 'logout' });
         if (result.kind === 'ok') {
+          if (temporary) {
+            retainContext(context);
+            verifyContext = null;
+            temporary = false;
+          }
           return agendaView('ok', {
             from,
             through,
@@ -1692,7 +1693,7 @@ export function createSchool({
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           if (live?.context === context) await dropLive();
           const saved = saveNotConnected(result.kind === 'expired');
-          if (result.kind === 'expired') maybeAutoReconnect();
+          reconnect = result.kind === 'expired';
           return agendaView(result.kind, {
             from,
             through,
@@ -1713,6 +1714,8 @@ export function createSchool({
         }
       }
     });
+    if (reconnect && maybeAutoReconnect()) return agendaView('pending', {from,through,reason:'auto'});
+    return agendaResult;
   }
 
   async function stopLogin() {
@@ -1816,6 +1819,7 @@ export function createSchool({
     if (loggingOut) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
+    if (autoStarting) return view('pending', { reason: 'auto' });
     if (record?.state === 'connected' && !existsSync(profileDir)) {
       return view('expired', {
         checkedAt: record.checkedAt,
@@ -1825,12 +1829,23 @@ export function createSchool({
     return viewRecord();
   }
 
+  async function withSchoolContext(operation) {
+    if (!live && !closed && !loggingOut && record?.state === 'connected') await summary();
+    return serialized(async () => {
+      if (closed || loggingOut || !live || !contextUsable(live.context)) {
+        const error = new Error('请先登录学校账号'); error.code = 'SCHOOL_NOT_CONNECTED'; throw error;
+      }
+      return operation(live.context);
+    });
+  }
+
   return {
     status,
     login,
     logout,
     summary,
     agenda,
+    withSchoolContext,
     saveCredentials,
     forgetCredentials,
     credentialStatus,

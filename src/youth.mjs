@@ -1,0 +1,661 @@
+/**
+ * Owner-only reader for the second-classroom activities the signed-in student
+ * has actually enrolled in.
+ *
+ * It talks to the official Youth platform through a dedicated Playwright
+ * browser context supplied by the caller (normally the school module's own
+ * authenticated context).  No ordinary browser profile is opened, no cookie
+ * or credential is copied, and no password, verification code or MFA step is
+ * ever handled here.  The existing CAS session is used only to obtain a
+ * short-lived ticket and access token; neither ever leaves this module.
+ *
+ * The wire contract is public:
+ *   - `https://young.ustc.edu.cn/login/sc-wisdom-group-learning/` is the
+ *     registered CAS service used by the platform's own login page;
+ *   - `cas/client/checkSsoLogin` exchanges a CAS ticket over GET;
+ *   - `item/scParticipateItem/list` is the enrolled list, filtered by the
+ *     token on the server side.
+ * The names and envelope were cross-checked against pyustc v1.2.1 and the
+ * platform's own browser bundle; no upstream source is copied here.
+ *
+ * The request envelope (AES-128-CBC, zero padding, base64) mirrors the
+ * platform's own browser application.  Only row IDs, titles, Shanghai
+ * wall-clock times, locations and a fixed source label are returned.
+ *
+ * The returned object has exactly three fields: `{ state, entries, complete }`.
+ * `state` is one of `ok`, `empty`, `not_connected` or `failure`.  A row is
+ * returned only when its upstream ID, title and both times are present and
+ * unambiguous; anything else is dropped and marks `complete` false.
+ */
+
+import { createCipheriv } from 'node:crypto';
+import { shanghaiEpoch } from './public-fetch.mjs';
+
+export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
+export const YOUTH_LOGIN_URL = `${YOUTH_ORIGIN}/login`;
+export const YOUTH_SERVICE = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/`;
+
+const API_BASE = `${YOUTH_ORIGIN}/login/wisdom-group-learning-bg/`;
+const CAS_ENTRY_URL = 'https://passport.ustc.edu.cn/login';
+const CAS_HOSTS = new Set(['passport.ustc.edu.cn', 'id.ustc.edu.cn']);
+const YOUTH_HOST = 'young.ustc.edu.cn';
+const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
+const MAX_REDIRECT_HOPS = 8;
+const MAX_BODY_CHARS = 2_000_000;
+const MAX_RESPONSE_ROWS = 5_000;
+const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_MAX_PAGES = 4;
+const DEFAULT_MAX_TOTAL = 2_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
+const MAX_TICKET_CHARS = 512;
+const MAX_TOKEN_CHARS = 4_096;
+const MAX_ID_CHARS = 128;
+const TICKET_PATTERN = /^ST-[A-Za-z0-9._-]{6,500}$/;
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const LOCAL_TIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/;
+const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+function result(state, entries = [], complete = false) {
+  const ok = state === 'ok';
+  return {
+    state,
+    entries: ok ? entries : [],
+    complete: ok ? complete === true : state === 'empty'
+  };
+}
+
+function isReadResult(value) {
+  return Boolean(value)
+    && typeof value === 'object'
+    && (value.state === 'ok'
+      || value.state === 'empty'
+      || value.state === 'not_connected'
+      || value.state === 'failure')
+    && Array.isArray(value.entries)
+    && typeof value.complete === 'boolean';
+}
+
+function clockValue(now) {
+  try {
+    const value = Number(now());
+    if (Number.isSafeInteger(value) && value > 0) return value;
+  } catch {
+    /* fall through to the wall clock */
+  }
+  return Date.now();
+}
+
+function boundedInteger(value, fallback, min, max) {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number)) return fallback;
+  return Math.min(max, Math.max(min, number));
+}
+
+function cleanText(value, max) {
+  if (typeof value !== 'string') return '';
+  const text = value
+    .replace(CONTROL_PATTERN, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+  return cut.trim();
+}
+
+function cleanId(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  const id = String(value).trim();
+  if (!ID_PATTERN.test(id) || id.length > MAX_ID_CHARS) return '';
+  return id;
+}
+
+function responseStatus(response) {
+  try {
+    return Number(typeof response.status === 'function' ? response.status() : response.status);
+  } catch {
+    return 0;
+  }
+}
+
+function responseUrl(response, fallback) {
+  try {
+    const raw = typeof response.url === 'function' ? response.url() : response.url;
+    return raw ? new URL(raw, fallback) : new URL(fallback);
+  } catch {
+    return null;
+  }
+}
+
+function responseHeaders(response) {
+  try {
+    const headers = typeof response.headers === 'function' ? response.headers() : response.headers;
+    return headers && typeof headers === 'object' ? headers : {};
+  } catch {
+    return {};
+  }
+}
+
+function redirectLocation(response) {
+  const headers = responseHeaders(response);
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'location' && typeof value === 'string' && value) return value;
+  }
+  return null;
+}
+
+async function disposeResponse(response) {
+  if (typeof response?.dispose !== 'function') return;
+  try {
+    await response.dispose();
+  } catch {
+    /* already disposed */
+  }
+}
+
+async function responseText(response) {
+  try {
+    const value = await response.text();
+    if (typeof value !== 'string' || value.length > MAX_BODY_CHARS) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+function looksLikeLoginPage(text) {
+  return typeof text === 'string'
+    && /^\s*</.test(text)
+    && /统一身份认证|登录|login|CAS/i.test(text);
+}
+
+function officialHttpsUrl(raw, base) {
+  let url;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'https:'
+    || url.port
+    || url.username
+    || url.password
+    || (url.hostname !== YOUTH_HOST && !CAS_HOSTS.has(url.hostname))
+  ) {
+    return null;
+  }
+  return url;
+}
+
+/**
+ * AES-128-CBC + zero padding, matching the platform's browser bundle.
+ * The key is the last-but-one 16 characters of the access token and the IV
+ * is the 16 characters before it.  The public default token protects the
+ * ticket exchange, which happens before an access token exists.
+ */
+function encryptEnvelope(payload, token) {
+  const material = typeof token === 'string' && token.length >= 32
+    ? token.slice(-32)
+    : DEFAULT_TOKEN;
+  const key = Buffer.from(material.slice(16, 32), 'utf8');
+  const iv = Buffer.from(material.slice(0, 16), 'utf8');
+  const plain = Buffer.from(JSON.stringify(payload), 'utf8');
+  const length = Math.ceil(plain.length / 16) * 16;
+  const padded = Buffer.alloc(length);
+  plain.copy(padded);
+  const cipher = createCipheriv('aes-128-cbc', key, iv);
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(padded), cipher.final()]).toString('base64');
+}
+
+function tokenValue(value) {
+  if (typeof value !== 'string' || value.length < 32 || value.length > MAX_TOKEN_CHARS) return '';
+  return /^[\x21-\x7e]+$/.test(value) ? value : '';
+}
+
+async function casTicket(context, options) {
+  let current = new URL(CAS_ENTRY_URL);
+  current.searchParams.set('service', YOUTH_SERVICE);
+
+  for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
+    let response;
+    try {
+      response = await context.request.get(current.href, {
+        timeout: options.timeout,
+        maxRedirects: 0,
+        failOnStatusCode: false
+      });
+    } catch {
+      return { kind: 'failure' };
+    }
+
+    const status = responseStatus(response);
+    if (status === 401 || status === 403) {
+      await disposeResponse(response);
+      return { kind: 'not_connected' };
+    }
+
+    if (status >= 300 && status < 400) {
+      const location = redirectLocation(response);
+      await disposeResponse(response);
+      if (!location) return { kind: 'failure' };
+      const next = officialHttpsUrl(location, current);
+      if (!next) return { kind: 'failure' };
+
+      if (next.hostname === YOUTH_HOST) {
+        const ticket = next.searchParams.get('ticket');
+        if (ticket && TICKET_PATTERN.test(ticket) && ticket.length <= MAX_TICKET_CHARS) {
+          return { kind: 'ticket', ticket };
+        }
+        return { kind: 'not_connected' };
+      }
+      if (!CAS_HOSTS.has(next.hostname)) return { kind: 'failure' };
+      current = next;
+      continue;
+    }
+
+    const finalUrl = responseUrl(response, current.href);
+    await disposeResponse(response);
+    if (!finalUrl) return { kind: 'failure' };
+    if (finalUrl.hostname === YOUTH_HOST) {
+      const ticket = finalUrl.searchParams.get('ticket');
+      if (ticket && TICKET_PATTERN.test(ticket) && ticket.length <= MAX_TICKET_CHARS) {
+        return { kind: 'ticket', ticket };
+      }
+      return { kind: 'not_connected' };
+    }
+    if (CAS_HOSTS.has(finalUrl.hostname)) {
+      // A login form, an MFA challenge or an error page: stop rather than
+      // trying to satisfy any additional authentication factor.
+      return { kind: 'not_connected' };
+    }
+    return { kind: 'failure' };
+  }
+
+  return { kind: 'failure' };
+}
+
+async function exchangeTicket(context, ticket, options) {
+  const timestamp = clockValue(options.now);
+  const params = new URLSearchParams();
+  params.set('_t', String(timestamp));
+  params.set('requestParams', encryptEnvelope({
+    ticket,
+    service: YOUTH_SERVICE,
+    _t: timestamp
+  }));
+
+  let response;
+  try {
+    response = await context.request.get(`${API_BASE}cas/client/checkSsoLogin?${params}`, {
+      timeout: options.timeout,
+      maxRedirects: 0,
+      failOnStatusCode: false,
+      headers: { accept: 'application/json' }
+    });
+  } catch {
+    return { kind: 'failure' };
+  }
+
+  const status = responseStatus(response);
+  if (status === 401 || status === 403) {
+    await disposeResponse(response);
+    return { kind: 'not_connected' };
+  }
+  if (status >= 300 && status < 400) {
+    await disposeResponse(response);
+    return { kind: 'not_connected' };
+  }
+  if (status !== 200) {
+    await disposeResponse(response);
+    return { kind: 'failure' };
+  }
+
+  const text = await responseText(response);
+  await disposeResponse(response);
+  if (text === null) return { kind: 'failure' };
+
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return looksLikeLoginPage(text)
+      ? { kind: 'not_connected' }
+      : { kind: 'failure' };
+  }
+  if (!body || typeof body !== 'object' || body.success !== true) {
+    const message = typeof body?.message === 'string' ? body.message : '';
+    return /ticket|sso|login|登录|票据/i.test(message)
+      ? { kind: 'not_connected' }
+      : { kind: 'failure' };
+  }
+
+  const token = tokenValue(body?.result?.token);
+  if (!token) return { kind: 'failure' };
+  return { kind: 'token', token };
+}
+
+async function obtainToken(context, options) {
+  let ticket;
+  try {
+    ticket = await casTicket(context, options);
+  } catch {
+    return { kind: 'failure' };
+  }
+  if (ticket.kind !== 'ticket') return ticket;
+
+  try {
+    return await exchangeTicket(context, ticket.ticket, options);
+  } catch {
+    return { kind: 'failure' };
+  }
+}
+
+async function listPage(context, token, pageNo, pageSize, options) {
+  const timestamp = clockValue(options.now);
+  const params = new URLSearchParams();
+  params.set('_t', String(timestamp));
+  params.set('requestParams', encryptEnvelope({
+    queryCatelog: 0,
+    pageNo,
+    pageSize,
+    _t: timestamp
+  }, token));
+
+  let response;
+  try {
+    response = await context.request.get(`${API_BASE}item/scParticipateItem/list?${params}`, {
+      timeout: options.timeout,
+      maxRedirects: 0,
+      failOnStatusCode: false,
+      headers: {
+        accept: 'application/json',
+        'X-Access-Token': token
+      }
+    });
+  } catch {
+    return { kind: 'failure' };
+  }
+
+  const status = responseStatus(response);
+  if (status === 401 || status === 403) {
+    await disposeResponse(response);
+    return { kind: 'not_connected' };
+  }
+  if (status >= 300 && status < 400) {
+    await disposeResponse(response);
+    return { kind: 'not_connected' };
+  }
+  if (status !== 200) {
+    await disposeResponse(response);
+    return { kind: 'failure' };
+  }
+
+  const text = await responseText(response);
+  await disposeResponse(response);
+  if (text === null) return { kind: 'failure' };
+
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return looksLikeLoginPage(text)
+      ? { kind: 'not_connected' }
+      : { kind: 'failure' };
+  }
+  if (!body || typeof body !== 'object' || body.success !== true) {
+    const message = typeof body?.message === 'string' ? body.message : '';
+    return /token|login|登录/i.test(message)
+      ? { kind: 'not_connected' }
+      : { kind: 'failure' };
+  }
+
+  const resultValue = body.result;
+  if (!resultValue || typeof resultValue !== 'object' || Array.isArray(resultValue)) {
+    return { kind: 'failure' };
+  }
+  const records = resultValue.records;
+  const total = Number(resultValue.total);
+  if (!Array.isArray(records) || records.length > MAX_RESPONSE_ROWS) {
+    return { kind: 'failure' };
+  }
+  if (!Number.isSafeInteger(total) || total < 0) return { kind: 'failure' };
+  return { kind: 'page', records, total };
+}
+
+function localTime(value) {
+  if (typeof value !== 'string') return null;
+  const match = LOCAL_TIME_PATTERN.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] == null ? 0 : Number(match[6]);
+  const epoch = shanghaiEpoch(year, month, day, hour, minute, second);
+  if (epoch === null) return null;
+  return { date: `${match[1]}-${match[2]}-${match[3]}`, epoch };
+}
+
+function locationOf(record) {
+  const direct = cleanText(record.placeInfo, 300);
+  if (direct) return direct;
+
+  const place = record.itemPlaceDTO;
+  if (!place || typeof place !== 'object' || Array.isArray(place)) return '';
+  const places = Array.isArray(place.places)
+    ? place.places
+      .map(item => cleanText(item?.placeInfo, 300))
+      .filter(Boolean)
+      .join(' / ')
+    : '';
+  if (places) return places;
+  return cleanText(place.name, 300) || cleanText(place.address, 300);
+}
+
+function enrolledRow(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+
+  const id = cleanId(record.id ?? record.itemId);
+  const title = cleanText(record.itemName ?? record.title, 200);
+  if (!id || !title) return null;
+
+  // The official client displays “已报名” only for this per-viewer flag.
+  // The endpoint name and row presence are not evidence of registration.
+  if (record.booleanRegistration !== 1 && record.booleanRegistration !== '1') return null;
+
+  const start = localTime(record.st ?? record.startTime);
+  const end = localTime(record.et ?? record.endTime);
+  if (!start || !end || end.epoch < start.epoch) return null;
+
+  return {
+    id: `youth_${id}`,
+    title,
+    date: start.date,
+    start: start.epoch,
+    end: end.epoch,
+    location: locationOf(record),
+    source: '青春科大 · 第二课堂',
+    kind: 'event'
+  };
+}
+
+function sortRows(rows) {
+  return rows.sort((left, right) => (
+    left.start - right.start
+    || left.title.localeCompare(right.title)
+    || left.id.localeCompare(right.id)
+  ));
+}
+
+/**
+ * Read the signed-in owner's enrolled second-classroom activities.
+ *
+ * `context` must be a Playwright BrowserContext (or a compatible test seam)
+ * that is already authenticated to the school CAS through the caller's own
+ * dedicated browser profile.  This function never closes the context and
+ * never accepts a token, cookie or username from its caller.
+ *
+ * @param {object} options
+ * @param {object} options.context dedicated authenticated browser context
+ * @param {Function} [options.now] clock seam returning epoch milliseconds
+ * @param {number} [options.requestTimeoutMs]
+ * @param {number} [options.pageSize] 1..100, default 50
+ * @param {number} [options.maxPages] 1..10, default 4
+ * @param {number} [options.maxTotal] safety cap for upstream `total`
+ * @returns {Promise<{state:'ok'|'empty'|'not_connected'|'failure',entries:object[],complete:boolean}>}
+ */
+export async function readEnrolled({
+  context,
+  now = Date.now,
+  requestTimeoutMs = DEFAULT_TIMEOUT_MS,
+  pageSize = DEFAULT_PAGE_SIZE,
+  maxPages = DEFAULT_MAX_PAGES,
+  maxTotal = DEFAULT_MAX_TOTAL
+} = {}) {
+  const options = {
+    now: typeof now === 'function' ? now : Date.now,
+    timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000),
+    pageSize: boundedInteger(pageSize, DEFAULT_PAGE_SIZE, 1, 100),
+    maxPages: boundedInteger(maxPages, DEFAULT_MAX_PAGES, 1, 10),
+    maxTotal: boundedInteger(maxTotal, DEFAULT_MAX_TOTAL, 1, 10_000)
+  };
+
+  if (!context || !context.request || typeof context.request.get !== 'function') {
+    return result('not_connected');
+  }
+
+  let token = '';
+  try {
+    const auth = await obtainToken(context, options);
+    if (auth.kind !== 'token') {
+      return result(auth.kind === 'not_connected' ? 'not_connected' : 'failure');
+    }
+    token = auth.token;
+  } catch {
+    return result('failure');
+  }
+
+  const entries = [];
+  const seen = new Set();
+  let total = null;
+  let complete = true;
+  let page = 1;
+
+  while (page <= options.maxPages) {
+    let pageResult;
+    try {
+      pageResult = await listPage(context, token, page, options.pageSize, options);
+    } catch {
+      pageResult = { kind: 'failure' };
+    }
+
+    if (pageResult.kind !== 'page') {
+      if (page === 1) {
+        return result(pageResult.kind === 'not_connected' ? 'not_connected' : 'failure');
+      }
+      return result('ok', sortRows(entries), false);
+    }
+
+    if (total === null) {
+      total = pageResult.total;
+      if (total > options.maxTotal) return result('failure');
+    } else if (pageResult.total !== total) {
+      complete = false;
+    }
+
+    for (const record of pageResult.records) {
+      const row = enrolledRow(record);
+      if (!row) {
+        complete = false;
+        continue;
+      }
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      entries.push(row);
+      if (entries.length > options.maxTotal) return result('failure');
+    }
+
+    if (pageResult.records.length === 0 || page * options.pageSize >= total) break;
+    if (page >= options.maxPages) {
+      complete = false;
+      break;
+    }
+    page += 1;
+  }
+
+  if (total === 0) {
+    return entries.length === 0 ? result('empty') : result('failure');
+  }
+  if (entries.length === 0) return result('failure');
+  if (total !== null && entries.length !== total) complete = false;
+  return result('ok', sortRows(entries), complete);
+}
+
+function notConnectedError(error) {
+  const code = typeof error?.code === 'string' ? error.code.toLowerCase() : '';
+  const reason = typeof error?.reason === 'string' ? error.reason.toLowerCase() : '';
+  return error?.notConnected === true
+    || code === 'school_not_connected'
+    || code === 'school-not-connected'
+    || code === 'not_connected'
+    || code === 'not-connected'
+    || reason === 'not_connected'
+    || reason === 'not-connected';
+}
+
+/**
+ * Bind the reader to the school module's authenticated browser context.
+ *
+ * Prefer `withSchoolContext`: the school module runs the callback only after
+ * a verified live school sign-in and owns the context's lifetime, so the read
+ * happens inside that scope.  This reader opens no pages, and a future reader
+ * that does must close them before the callback resolves.  An accessor that
+ * reports `SCHOOL_NOT_CONNECTED` (or another not-connected code) maps to
+ * `not_connected`; any other accessor error maps to `failure`.
+ *
+ * `acquireContext` remains available for callers that already have a stable,
+ * authenticated context they keep open themselves.
+ */
+export function createYouth({ withSchoolContext, acquireContext, ...options } = {}) {
+  if (typeof withSchoolContext === 'function') {
+    return Object.freeze({
+      async read() {
+        let captured = null;
+        try {
+          const returned = await withSchoolContext(async context => {
+            captured = context
+              ? await readEnrolled({ context, ...options })
+              : result('not_connected');
+            return captured;
+          });
+          if (isReadResult(returned)) return returned;
+          if (isReadResult(captured)) return captured;
+          return result('failure');
+        } catch (error) {
+          return result(notConnectedError(error) ? 'not_connected' : 'failure');
+        }
+      }
+    });
+  }
+
+  if (typeof acquireContext !== 'function') {
+    throw new TypeError('withSchoolContext or acquireContext must be a function');
+  }
+
+  return Object.freeze({
+    async read() {
+      let context;
+      try {
+        context = await acquireContext();
+      } catch (error) {
+        return result(notConnectedError(error) ? 'not_connected' : 'failure');
+      }
+      if (!context) return result('not_connected');
+      return readEnrolled({ context, ...options });
+    }
+  });
+}

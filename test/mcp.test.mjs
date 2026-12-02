@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,9 +11,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   apply,
   buildMcpRegistration,
+  createCampusPipe,
   createSchoolStatusPipe,
   normalizeSchoolStatus
 } from '../src/mcp-host.mjs';
+import { parseCalendar } from '../src/calendar.mjs';
+import { openCampus } from '../src/state.mjs';
 
 const SERVER_SOURCE = 'https://jw.ustc.edu.cn/for-std/course-table';
 
@@ -94,7 +97,7 @@ function seedPublicData(dir) {
   );
 }
 
-function fakeContext(dir, summary) {
+function fakeContext(dir, summary, extra = {}) {
   const cleanups = [];
   const registrations = [];
   return {
@@ -102,7 +105,13 @@ function fakeContext(dir, summary) {
     registrations,
     ctx: {
       profileContext: { dir },
-      ustcSchool: { summary },
+      ustcSchool: extra.school ?? { summary },
+      ustcCampus: extra.campus,
+      ustcBb: extra.bb,
+      ustcGrades: extra.grades,
+      ustcLibrarySpaces: extra.library,
+      ustcExams: extra.exams,
+      ustcTransit: extra.transit,
       effect(fn) {
         const dispose = fn();
         cleanups.push(dispose);
@@ -154,9 +163,9 @@ function parseText(result) {
   return JSON.parse(result.content[0].text);
 }
 
-async function registrationFor(t, summary) {
+async function registrationFor(t, summary, extra = {}) {
   const profile = tempDir(t);
-  const { ctx, registrations, cleanups } = fakeContext(profile, summary);
+  const { ctx, registrations, cleanups } = fakeContext(profile, summary, extra);
   await apply(ctx);
   t.after(async () => {
     for (const cleanup of cleanups.reverse()) {
@@ -188,7 +197,10 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   const client = await connect(t, entry);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'calendar_edit',
+    'calendar_list',
     'campus_public_search',
+    'school_timetable',
     'school_timetable_status'
   ]);
   const statusTool = tools.find((tool) => tool.name === 'school_timetable_status');
@@ -205,6 +217,62 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   const serialized = JSON.stringify(result);
   assert.equal(serialized.includes('SECRET'), false);
   assert.equal(serialized.includes('evil.example'), false);
+});
+
+test('BB MCP can request an owner review but cannot submit or select local files', async t => {
+  const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
+  const calls=[];
+  const entry=await registrationFor(t,async()=>null,{bb:{
+    listCourses:async()=>({courses:[{id:'_1_1',title:'合成课程'}]}),
+    listAssignments:async()=>({assignments:[]}),
+    request:async args=>{calls.push(args);return {id,assignment:{title:'合成作业'},preparation:null};},
+    status:async()=>({id,assignment:{title:'合成作业'},preparation:{state:'verified',comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
+  }});
+  const client=await connect(t,entry);
+  const names=(await client.listTools()).tools.map(x=>x.name);
+  assert(names.includes('bb_request_submission'));
+  assert(!names.includes('bb_submit_assignment'));
+  const reply=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
+  assert.equal(reply.id,id);assert.equal(reply.preparation,null);
+  assert.deepEqual(calls,[{courseId:'_1_1',contentId:'_2_1'}]);
+  const receipt=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
+  assert.deepEqual(receipt.preparation,{state:'verified',receipt:{attemptId:'_3_1',submittedAt:'10:00',attachmentCount:1}});
+  assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE-COMMENT|private-name/);
+});
+
+test('school grades default to summary and library occupancy does not imply bookability over stdio', async t => {
+  const entry=await registrationFor(t,async()=>null,{
+    grades:{terms:async()=>({semesters:[{id:10,name:'合成学期'}]}),read:async({semesterId,includeDetails=false})=>({state:'ok',semesterId,overview:{passedCredits:4},grades:includeDetails?[{courseName:'合成课程'}]:[],detailsOmitted:!includeDetails})},
+    library:{categories:async()=>({state:'ok',items:[{kindId:100_000_007,kindName:'合成研讨室'}]}),availability:async({date,kindId})=>({state:'ok',date,kindId,items:[{devName:'合成空间',occupied:[],occupancyKnown:false}]})}
+  });
+  const client=await connect(t,entry);
+  const terms=parseText(await client.callTool({name:'school_grade_terms',arguments:{}}));
+  const summary=parseText(await client.callTool({name:'school_grades',arguments:{semesterId:terms.semesters[0].id}}));
+  assert.deepEqual(summary,{state:'ok',semesterId:10,overview:{passedCredits:4},grades:[],detailsOmitted:true});
+  const details=parseText(await client.callTool({name:'school_grades',arguments:{semesterId:10,includeDetails:true}}));
+  assert.equal(details.grades[0].courseName,'合成课程');
+  const categories=parseText(await client.callTool({name:'library_space_categories',arguments:{}}));
+  const resources=parseText(await client.callTool({name:'library_space_availability',arguments:{date:'2026-12-03',kindId:categories.items[0].kindId}}));
+  assert.deepEqual(resources.items,[{devName:'合成空间',occupied:[],occupancyKnown:false}]);
+  assert.equal((await client.callTool({name:'library_space_availability',arguments:{date:'2026-12-03',kindId:0}})).isError,true);
+});
+
+test('exam and shuttle tools preserve source scope without private fields or a guessed service day', async t => {
+  const entry=await registrationFor(t,async()=>null,{
+    exams:{read:async ({from,through})=>({state:'ok',from,through,complete:true,entries:[{title:'合成考试',date:from,startTime:'09:00',endTime:'11:00',location:'合成考场',examType:'期末',lessonCode:'private-class',note:'PRIVATE-NOTE'}]})},
+    transit:{read:async ({scheduleType})=>scheduleType ? {state:'ok',dayType:scheduleType,departures:[{time:'09:00'}]}:{state:'needs_schedule_type',departures:[],schedules:{workday:{departures:[{time:'09:00'}]},holiday:{departures:[{time:'11:00'}]}}}}
+  });
+  const client=await connect(t,entry);
+  const date='2026-12-03';
+  const exams=parseText(await client.callTool({name:'school_exams',arguments:{from:date,through:date}}));
+  assert.deepEqual(exams.entries,[{title:'合成考试',date,startTime:'09:00',endTime:'11:00',location:'合成考场',examType:'期末'}]);
+  assert.equal((await client.callTool({name:'school_exams',arguments:{from:date,through:'2027-03-01'}})).isError,true);
+  const trip={fromCampus:'东区',toCampus:'西区',date};
+  const ordinary=parseText(await client.callTool({name:'campus_shuttle',arguments:trip}));
+  assert.deepEqual(ordinary.departures,[]);
+  assert.equal(ordinary.schedules.holiday.departures[0].time,'11:00');
+  const explicit=parseText(await client.callTool({name:'campus_shuttle',arguments:{...trip,scheduleType:'workday'}}));
+  assert.equal(explicit.departures[0].time,'09:00');
 });
 
 test('school status degrades to a fixed unavailable/error status without leaking details', async (t) => {
@@ -342,6 +410,425 @@ test('status pipe rejects a request without its random capability token', async 
   const parsed = JSON.parse(reply.trim());
   assert.equal(parsed.ok, false);
   assert.equal(JSON.stringify(parsed).includes('99'), false);
+});
+
+function schoolAgendaFixture() {
+  return {
+    state: 'ok',
+    complete: true,
+    warnings: ['custom_dates_not_expanded:1'],
+    checkedAt: Date.now(),
+    studentId: 'SECRET-STUDENT',
+    semesterId: 42,
+    entries: [
+      {
+        date: '2026-12-04',
+        week: 12,
+        start: '14:00',
+        end: '15:30',
+        startUnit: 5,
+        endUnit: 6,
+        title: '数据结构A',
+        room: '101',
+        building: '一教',
+        campus: '东区',
+        source: SERVER_SOURCE,
+        internalId: 'SECRET-INTERNAL'
+      },
+      {
+        date: '2026-12-04',
+        week: 12,
+        start: '16:00',
+        end: '17:30',
+        startUnit: 7,
+        endUnit: 8,
+        title: '数据结构A 期中考试',
+        room: '201',
+        building: '二教',
+        campus: '西区',
+        source: SERVER_SOURCE
+      }
+    ]
+  };
+}
+
+function pipeRequest(pipe, body) {
+  return new Promise((resolve) => {
+    const socket = netConnect(pipe.address);
+    let data = '';
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify({ v: 1, token: pipe.token, ...body })}\n`);
+    });
+    socket.on('data', (chunk) => {
+      data += chunk;
+      if (!data.includes('\n')) return;
+      socket.destroy();
+      try {
+        resolve(JSON.parse(data.slice(0, data.indexOf('\n'))));
+      } catch {
+        resolve({ ok: false, error: 'invalid-frame' });
+      }
+    });
+    socket.on('error', () => resolve({ ok: false, error: 'transport' }));
+  });
+}
+
+test('school_timetable returns bounded, normalized official rows only', async (t) => {
+  let calls = 0;
+  const entry = await registrationFor(t, null, {
+    school: {
+      summary: async () => ({ state: 'connected', count: 2 }),
+      status: () => ({ state: 'connected', count: 2 }),
+      credentialStatus: async () => ({ enabled: true }),
+      agenda: async ({ from, through }) => {
+        calls += 1;
+        assert.equal(from, '2026-11-30');
+        assert.equal(through, '2026-12-06');
+        return schoolAgendaFixture();
+      }
+    }
+  });
+  const client = await connect(t, entry);
+  const { tools } = await client.listTools();
+  const tool = tools.find((item) => item.name === 'school_timetable');
+  assert.ok(tool);
+  assert.equal(tool.annotations?.readOnlyHint, true);
+  assert.ok(tool.inputSchema.properties.from);
+  assert.ok(tool.inputSchema.properties.through);
+
+  const payload = parseText(await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-11-30', through: '2026-12-06' }
+  }));
+  assert.equal(payload.state, 'ok');
+  assert.equal(payload.complete, true);
+  assert.equal(payload.source, SERVER_SOURCE);
+  assert.equal(payload.timezone, 'Asia/Shanghai');
+  assert.equal(payload.entries.length, 2);
+  assert.equal(payload.total, 2);
+  assert.equal(payload.warnings[0], 'custom_dates_not_expanded:1');
+
+  const first = payload.entries[0];
+  assert.deepEqual(Object.keys(first).sort(), [
+    'allDay',
+    'date',
+    'end',
+    'endTime',
+    'kind',
+    'location',
+    'source',
+    'start',
+    'startTime',
+    'time',
+    'title'
+  ]);
+  assert.equal(first.title, '数据结构A');
+  assert.equal(first.date, '2026-12-04');
+  assert.equal(first.startTime, '14:00');
+  assert.equal(first.endTime, '15:30');
+  assert.equal(first.time, '14:00–15:30');
+  assert.equal(first.location, '东区 一教 101');
+  assert.equal(first.kind, 'course');
+  assert.equal(first.allDay, false);
+  assert.equal(Number.isSafeInteger(first.start), true);
+  assert.equal(payload.entries[1].title, '数据结构A 期中考试');
+  assert.equal(payload.entries[1].location, '西区 二教 201');
+
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes('SECRET'), false);
+  assert.equal(serialized.includes('studentId'), false);
+  assert.equal(serialized.includes('semesterId'), false);
+  assert.equal(serialized.includes('startUnit'), false);
+  assert.equal(serialized.includes('internalId'), false);
+  assert.equal(serialized.includes('"id"'), false);
+
+  const tooLong = await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-11-01', through: '2026-12-03' }
+  });
+  assert.equal(tooLong.isError, true);
+  const reversed = await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-12-06', through: '2026-11-30' }
+  });
+  assert.equal(reversed.isError, true);
+  const impossible = await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-02-30', through: '2026-03-02' }
+  });
+  assert.equal(impossible.isError, true);
+  const unsupported = await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-11-30', through: '2026-12-06', includeSchool: true }
+  });
+  assert.equal(unsupported.isError, true);
+  assert.equal(calls, 1);
+});
+
+test('school_timetable reports an auth state without touching the upstream', async (t) => {
+  let agendaCalls = 0;
+  const entry = await registrationFor(t, null, {
+    school: {
+      summary: async () => ({ state: 'signed_out' }),
+      status: () => ({ state: 'signed_out' }),
+      credentialStatus: async () => ({ enabled: false }),
+      agenda: async () => {
+        agendaCalls += 1;
+        return { state: 'ok', complete: true, entries: [], warnings: [] };
+      }
+    }
+  });
+  const client = await connect(t, entry);
+  const payload = parseText(await client.callTool({
+    name: 'school_timetable',
+    arguments: { from: '2026-11-30', through: '2026-12-06' }
+  }));
+  assert.equal(payload.state, 'signed-out');
+  assert.equal(payload.entries.length, 0);
+  assert.match(payload.message, /尚未登录/);
+  assert.equal(agendaCalls, 0);
+});
+
+test('calendar_list and calendar_edit perform real bounded writes over stdio', async (t) => {
+  const profile = tempDir(t);
+  const campusDir = join(profile, 'ustc-campus');
+  mkdirSync(campusDir, { recursive: true });
+  writeFileSync(
+    join(campusDir, 'items.json'),
+    JSON.stringify({
+      version: 1,
+      items: {},
+      hidden: {
+        school_hidden_1: {
+          id: 'school_hidden_1',
+          imported: true,
+          school: true,
+          kind: 'course',
+          title: '已隐藏的教务课次',
+          date: '2026-12-04',
+          hiddenAt: Date.now()
+        }
+      }
+    }),
+    'utf8'
+  );
+  writeFileSync(
+    join(campusDir, 'schedule.json'),
+    JSON.stringify({
+      'personal:course:测试导入': {
+        label: '测试导入',
+        kind: 'course',
+        demo: false,
+        importedAt: Date.now(),
+        calendar: parseCalendar([
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'PRODID:-//dsh-ustc-campus-test//EN',
+          'BEGIN:VEVENT',
+          'UID:test-course-1',
+          'DTSTAMP:20261201T000000Z',
+          'DTSTART:20261204T060000Z',
+          'DTEND:20261204T073000Z',
+          'SUMMARY:导入课程',
+          'LOCATION:三教301',
+          'END:VEVENT',
+          'END:VCALENDAR',
+          ''
+        ].join('\r\n'))
+      }
+    }),
+    'utf8'
+  );
+  const campus = openCampus(campusDir);
+  t.after(() => campus.close());
+  const school = {
+    summary: async () => ({ state: 'connected', count: 0 }),
+    status: () => ({ state: 'connected', count: 0 }),
+    agenda: async () => ({ state: 'ok', complete: true, entries: [], warnings: [] })
+  };
+  const fake = fakeContext(profile, null, { campus, school });
+  await apply(fake.ctx);
+  t.after(async () => {
+    for (const cleanup of fake.cleanups.reverse()) {
+      try {
+        await cleanup();
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+  const entry = fake.registrations[0].entry;
+  const client = await connect(t, entry);
+
+  const initial = parseText(await client.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07' }
+  }));
+  assert.equal(initial.state, 'ok');
+  assert.equal(initial.entries.length, 1);
+  assert.equal(initial.entries[0].title, '导入课程');
+  assert.equal(initial.entries[0].kind, 'course');
+  assert.equal(initial.entries[0].date, '2026-12-04');
+  assert.equal(initial.entries[0].location, '三教301');
+  assert.equal(initial.entries[0].source, '测试导入');
+  assert.equal(initial.hidden.length, 0);
+  assert.equal(JSON.stringify(initial).includes('school_hidden_1'), false);
+  assert.equal(JSON.stringify(initial).includes('已隐藏的教务课次'), false);
+
+  const created = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: {
+      action: 'create',
+      kind: 'event',
+      title: '小组会议',
+      date: '2026-12-04',
+      startTime: '14:00',
+      endTime: '15:00',
+      location: '图书馆研讨室',
+      notes: '带电脑'
+    }
+  }));
+  assert.equal(created.status, 'created');
+  assert.match(created.item.id, /^per_/);
+  const id = created.item.id;
+
+  const listed = parseText(await client.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07', keyword: '图书馆' }
+  }));
+  assert.equal(listed.entries.length, 1);
+  assert.equal(listed.entries[0].id, id);
+  assert.equal(listed.entries[0].title, '小组会议');
+  assert.equal(listed.entries[0].date, '2026-12-04');
+  assert.equal(listed.entries[0].time, '14:00–15:00');
+  assert.equal(listed.entries[0].location, '图书馆研讨室');
+  assert.equal(listed.entries[0].notes, '带电脑');
+
+  const updated = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'update', id, title: '小组会议（改）', location: '二教' }
+  }));
+  assert.equal(updated.status, 'updated');
+  assert.equal(updated.item.title, '小组会议（改）');
+
+  const removed = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'remove', id }
+  }));
+  assert.equal(removed.status, 'removed');
+  assert.equal(removed.restorable, true);
+  assert.equal(removed.item.id, id);
+
+  const afterRemove = parseText(await client.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07' }
+  }));
+  assert.equal(afterRemove.entries.length, 1);
+  assert.equal(afterRemove.entries[0].title, '导入课程');
+  assert.equal(afterRemove.hidden.length, 1);
+  assert.equal(afterRemove.hidden[0].id, id);
+  assert.equal(JSON.stringify(afterRemove).includes('school_hidden_1'), false);
+
+  const restored = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'restore', id }
+  }));
+  assert.equal(restored.status, 'restored');
+  assert.equal(restored.item.title, '小组会议（改）');
+
+  const importedId = afterRemove.entries[0].id;
+  const hiddenImported = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'remove', id: importedId, date: '2026-12-04' }
+  }));
+  assert.equal(hiddenImported.status, 'hidden_imported');
+  assert.equal(hiddenImported.hidden.title, '导入课程');
+  assert.match(hiddenImported.note, /只隐藏本地显示/);
+  const afterHide = parseText(await client.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07' }
+  }));
+  assert.equal(afterHide.entries.length, 1);
+  assert.equal(afterHide.entries[0].title, '小组会议（改）');
+  assert.equal(afterHide.hidden.length, 1);
+  assert.equal(afterHide.hidden[0].id, importedId);
+  const restoredImported = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'restore', id: importedId }
+  }));
+  assert.equal(restoredImported.status, 'restored');
+  assert.equal(restoredImported.imported, true);
+  const afterRestoreImported = parseText(await client.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07' }
+  }));
+  assert.equal(afterRestoreImported.entries.length, 2);
+
+  // A fresh MCP child reads the same persisted local calendar.
+  await client.close();
+  const restarted = await connect(t, entry);
+  const persisted = parseText(await restarted.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07', keyword: '小组会议' }
+  }));
+  assert.equal(persisted.entries.length, 1);
+  assert.equal(persisted.entries[0].id, id);
+
+  // Owner-only school rows cannot be touched through the model tool.
+  const restoreSchool = await restarted.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'restore', id: 'school_hidden_1' }
+  });
+  assert.equal(restoreSchool.isError, true);
+  const removeSchool = await restarted.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'remove', id: 'school_hidden_1', date: '2026-12-04' }
+  });
+  assert.equal(removeSchool.isError, true);
+  const schoolLeak = parseText(await restarted.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-12-01', through: '2026-12-07' }
+  }));
+  assert.equal(JSON.stringify(schoolLeak).includes('school_hidden_1'), false);
+
+  const unknownField = await restarted.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'create', kind: 'event', title: 'x', date: '2026-12-04', includeSchool: true }
+  });
+  assert.equal(unknownField.isError, true);
+  const impossible = await restarted.callTool({
+    name: 'calendar_list',
+    arguments: { from: '2026-02-30', through: '2026-03-02' }
+  });
+  assert.equal(impossible.isError, true);
+  const overlong = await restarted.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'create', kind: 'note', title: 'x'.repeat(201) }
+  });
+  assert.equal(overlong.isError, true);
+});
+
+test('the pipe only mounts explicitly registered operations', async (t) => {
+  const pipe = await createCampusPipe({
+    handlers: {
+      'school-status': async () => ({ state: 'connected', count: 1 }),
+      'future-op': async (args) => ({ echo: args.value })
+    }
+  });
+  t.after(() => pipe.close());
+
+  const future = await pipeRequest(pipe, { op: 'future-op', args: { value: 'mounted' } });
+  assert.equal(future.ok, true);
+  assert.equal(future.result.echo, 'mounted');
+
+  const unknown = await pipeRequest(pipe, { op: 'calendar-edit', args: {} });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error, 'bad-request');
+
+  const status = await pipeRequest(pipe, { op: 'school-status' });
+  assert.equal(status.ok, true);
+  assert.equal(status.result.status, 'ok');
 });
 
 test('normalizeSchoolStatus drops unknown text and maps ordinary summaries', () => {

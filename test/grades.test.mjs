@@ -1,0 +1,546 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createGrades, GradesError } from '../src/grades.mjs';
+
+const SEMESTERS_PATH = '/for-std/grade/sheet/getSemesters';
+const TYPES_PATH = '/for-std/grade/sheet/getGradeSheetTypes';
+const LIST_PATH = '/for-std/grade/sheet/getGradeList';
+
+const SEMESTERS = [
+  { id: 202601, nameZh: '2026 春' },
+  { id: 202502, nameZh: '2025 秋' }
+];
+const TYPES = [
+  { id: 2, nameZh: '辅修' },
+  { id: 1, nameZh: '主修' }
+];
+const LIST = {
+  overview: {
+    passedCredits: 42.5,
+    gpa: 3.71,
+    weightedScore: 88.2,
+    notPassedCredits: 1,
+    arithmeticScore: 87.1,
+    overviewSecret: 'overview-secret'
+  },
+  semesters: [
+    {
+      id: 202601,
+      nameZh: '2026 春',
+      scores: [
+        {
+          courseNameCh: '数值分析',
+          courseCode: '001046',
+          lessonCode: '001046.01',
+          credits: 3,
+          total: 48,
+          canSee: true,
+          scoreCh: '92',
+          gp: 4,
+          passed: true,
+          gradeIsShow: false,
+          show: false,
+          rowSecret: 'visible-secret'
+        },
+        {
+          courseNameCh: '被隐藏的课程',
+          courseCode: 'HIDDEN1',
+          credits: '2',
+          total: '32',
+          canSee: false,
+          scoreCh: 'HIDDEN-SCORE-XYZ',
+          gp: 'HIDDEN-GP-XYZ',
+          passed: true
+        }
+      ]
+    },
+    {
+      id: 202502,
+      nameZh: '2025 秋',
+      scores: [
+        {
+          courseNameCh: '',
+          courseNameEn: 'Linear Algebra',
+          courseCode: 'MATH1001',
+          credits: 4,
+          total: 64,
+          canSee: true,
+          scoreCh: 85,
+          gp: 3.7,
+          passed: true
+        }
+      ]
+    }
+  ]
+};
+
+function response(url, { status = 200, body = '', headers = {} } = {}) {
+  return {
+    status: () => status,
+    url: () => url,
+    headers: () => headers,
+    text: async () => body,
+    dispose: async () => {}
+  };
+}
+
+function jsonResponse(url, value, { status = 200, headers = {} } = {}) {
+  return response(url, {
+    status,
+    body: JSON.stringify(value),
+    headers: { 'content-type': 'application/json; charset=utf-8', ...headers }
+  });
+}
+
+function fixture({
+  semesters = SEMESTERS,
+  types = TYPES,
+  list = LIST,
+  listResponse = null
+} = {}) {
+  return (url) => {
+    if (url.pathname === SEMESTERS_PATH) return jsonResponse(url.href, semesters);
+    if (url.pathname === TYPES_PATH) return jsonResponse(url.href, types);
+    if (url.pathname === LIST_PATH) {
+      return listResponse ? listResponse(url) : jsonResponse(url.href, list);
+    }
+    return jsonResponse(url.href, {}, { status: 404 });
+  };
+}
+
+function makeGrades(handler = fixture(), { withSchoolContext } = {}) {
+  const calls = [];
+  const context = {
+    request: {
+      async get(url, options) {
+        calls.push({ url: new URL(url), options });
+        return handler(new URL(url), options);
+      }
+    }
+  };
+  const grades = createGrades({
+    withSchoolContext: withSchoolContext ?? (async (callback) => callback(context))
+  });
+  return { grades, calls, context };
+}
+
+async function expectCode(promise, code) {
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof GradesError, `expected GradesError, got ${error?.name}`);
+    assert.equal(error.code, code, `expected code ${code}, got ${error.code}`);
+    return true;
+  });
+}
+
+test('createGrades requires an owner callback', () => {
+  assert.throws(() => createGrades(), TypeError);
+  assert.throws(() => createGrades({}), TypeError);
+});
+
+test('terms discovers only server-provided ids and sanitized names', async () => {
+  const semesters = [
+    { id: 7, nameZh: '  2026\u0000 春 \n', ignored: 'term-secret' },
+    { id: 7, nameZh: 'duplicate' },
+    { id: 8, nameZh: '2025 秋', ignored: 'term-secret-2' },
+    { id: 'bad', nameZh: 'not-an-id' },
+    { id: -1, nameZh: 'negative' }
+  ];
+  const types = [
+    { id: 2, nameZh: '辅修' },
+    { id: 1, nameZh: '主修' }
+  ];
+  const { grades, calls } = makeGrades(fixture({ semesters, types }));
+
+  const result = await grades.terms();
+
+  assert.deepEqual(result.semesters, [
+    { id: 7, name: '2026 春' },
+    { id: 8, name: '2025 秋' }
+  ]);
+  assert.deepEqual(result.types, [
+    { id: 2, name: '辅修' },
+    { id: 1, name: '主修' }
+  ]);
+  assert.equal(result.defaultTrainTypeId, 1);
+  assert.equal(result.contentIsUntrusted, true);
+  assert.equal(JSON.stringify(result).includes('term-secret'), false);
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((call) => call.url.pathname), [SEMESTERS_PATH, TYPES_PATH]);
+  assert.equal(calls.every((call) => call.url.search === ''), true);
+  assert.equal(calls[0].options.maxRedirects, 0);
+  assert.equal(calls[0].options.timeout, 20_000);
+  assert.equal(calls[0].options.failOnStatusCode, false);
+});
+
+test('read defaults to the preferred type, all terms and a summary without rows', async () => {
+  const { grades, calls } = makeGrades();
+
+  const result = await grades.read();
+
+  assert.equal(result.state, 'ok');
+  assert.equal(result.trainTypeId, 1);
+  assert.equal(result.trainType, '主修');
+  assert.deepEqual(result.semesters, [
+    { id: 202601, name: '2026 春' },
+    { id: 202502, name: '2025 秋' }
+  ]);
+  assert.deepEqual(result.overview, {
+    passedCredits: 42.5,
+    gpa: 3.71,
+    weightedScore: 88.2,
+    notPassedCredits: 1,
+    arithmeticScore: 87.1
+  });
+  assert.equal(result.count, 3);
+  assert.equal(result.totalInScope, 3);
+  assert.equal(result.detailsOmitted, true);
+  assert.deepEqual(result.grades, []);
+  assert.equal(result.complete, true);
+  assert.equal(result.keyword, '');
+  assert.equal(result.contentIsUntrusted, true);
+
+  const listCall = calls.at(-1);
+  assert.equal(listCall.url.pathname, LIST_PATH);
+  assert.equal(listCall.url.searchParams.get('trainTypeId'), '1');
+  assert.equal(listCall.url.searchParams.get('semesterIds'), '202601,202502');
+  assert.deepEqual(
+    [...listCall.url.searchParams.keys()].sort(),
+    ['semesterIds', 'trainTypeId']
+  );
+
+  const serialized = JSON.stringify(result);
+  for (const hidden of [
+    'HIDDEN-SCORE-XYZ',
+    'HIDDEN-GP-XYZ',
+    'visible-secret',
+    'overview-secret',
+    'studentId',
+    'cookie',
+    'https://'
+  ]) {
+    assert.equal(serialized.includes(hidden), false, `result leaked ${hidden}`);
+  }
+});
+
+test('read returns visible rows and never exposes hidden scores or grade points', async () => {
+  const { grades } = makeGrades();
+
+  const result = await grades.read({ includeDetails: true });
+
+  assert.equal(result.count, 3);
+  assert.equal(result.detailsOmitted, false);
+  assert.equal(result.grades.length, 3);
+
+  const visible = result.grades.find((row) => row.courseName === '数值分析');
+  assert.deepEqual(visible, {
+    semesterId: 202601,
+    semesterName: '2026 春',
+    courseName: '数值分析',
+    courseCode: '001046',
+    classCode: '001046.01',
+    credits: 3,
+    hours: 48,
+    visible: true,
+    score: '92',
+    gradePoint: 4,
+    passed: true
+  });
+
+  const hidden = result.grades.find((row) => row.courseName === '被隐藏的课程');
+  assert.equal(hidden.visible, false);
+  assert.equal(hidden.credits, 2);
+  assert.equal(hidden.hours, 32);
+  assert.equal('score' in hidden, false);
+  assert.equal('gradePoint' in hidden, false);
+  assert.equal('passed' in hidden, false);
+
+  const serialized = JSON.stringify(result);
+  for (const hiddenValue of [
+    'HIDDEN-SCORE-XYZ',
+    'HIDDEN-GP-XYZ',
+    'visible-secret',
+    'overview-secret'
+  ]) {
+    assert.equal(serialized.includes(hiddenValue), false, `result leaked ${hiddenValue}`);
+  }
+});
+
+test('keyword filters only course rows and keeps the full requested overview', async () => {
+  const { grades } = makeGrades();
+
+  const chinese = await grades.read({ includeDetails: true, keyword: '数值' });
+  assert.equal(chinese.count, 1);
+  assert.equal(chinese.totalInScope, 3);
+  assert.deepEqual(chinese.grades.map((row) => row.courseName), ['数值分析']);
+  assert.equal(chinese.overview.passedCredits, 42.5);
+
+  const english = await grades.read({ includeDetails: true, keyword: 'linear' });
+  assert.equal(english.count, 1);
+  assert.deepEqual(english.grades.map((row) => row.courseName), ['Linear Algebra']);
+
+  const summary = await grades.read({ keyword: '数值' });
+  assert.equal(summary.count, 1);
+  assert.equal(summary.totalInScope, 3);
+  assert.equal(summary.detailsOmitted, true);
+  assert.deepEqual(summary.grades, []);
+});
+
+test('read validates requested ids against server discovery', async () => {
+  const { grades, calls } = makeGrades();
+
+  const one = await grades.read({
+    semesterId: 202502,
+    trainTypeId: 2,
+    includeDetails: true
+  });
+  assert.equal(one.trainTypeId, 2);
+  assert.equal(one.trainType, '辅修');
+  assert.deepEqual(one.semesters, [{ id: 202502, name: '2025 秋' }]);
+  assert.equal(one.count, 1);
+  assert.deepEqual(one.grades.map((row) => row.courseName), ['Linear Algebra']);
+  assert.equal(one.grades.every((row) => row.semesterId === 202502), true);
+  const listCall = calls.at(-1);
+  assert.equal(listCall.url.searchParams.get('trainTypeId'), '2');
+  assert.equal(listCall.url.searchParams.get('semesterIds'), '202502');
+
+  const zero = await grades.read({ semesterId: 0 });
+  assert.equal(zero.semesters.length, 2);
+
+  await expectCode(grades.read({ semesterId: 999 }), 'not_found');
+  await expectCode(grades.read({ trainTypeId: 9 }), 'not_found');
+});
+
+test('read validates its bounded inputs before touching the owner session', async () => {
+  let touched = false;
+  const grades = createGrades({
+    withSchoolContext: async () => {
+      touched = true;
+    }
+  });
+
+  await expectCode(grades.read(null), 'invalid_input');
+  await expectCode(grades.read({ semesterId: '202601' }), 'invalid_input');
+  await expectCode(grades.read({ semesterId: true }), 'invalid_input');
+  await expectCode(grades.read({ semesterId: -1 }), 'invalid_input');
+  await expectCode(grades.read({ semesterId: 10_000_001 }), 'invalid_input');
+  await expectCode(grades.read({ trainTypeId: 1.5 }), 'invalid_input');
+  await expectCode(grades.read({ trainTypeId: '1' }), 'invalid_input');
+  await expectCode(grades.read({ includeDetails: 'yes' }), 'invalid_input');
+  await expectCode(grades.read({ keyword: 'x'.repeat(201) }), 'invalid_input');
+  await expectCode(grades.read({ keyword: 'bad\nkeyword' }), 'invalid_input');
+  await expectCode(grades.read({ keyword: '\nleading' }), 'invalid_input');
+  assert.equal(touched, false, 'invalid input must not open the school session');
+});
+
+test('empty discovery is an empty result, not a failure or a guessed type', async () => {
+  const { grades, calls } = makeGrades(fixture({ semesters: [] }));
+  const empty = await grades.read({ includeDetails: true });
+  assert.equal(empty.state, 'empty');
+  assert.equal(empty.count, 0);
+  assert.equal(empty.complete, true);
+  assert.deepEqual(empty.grades, []);
+  assert.deepEqual(empty.semesters, []);
+  assert.deepEqual(empty.overview, {
+    passedCredits: null,
+    gpa: null,
+    weightedScore: null,
+    notPassedCredits: null,
+    arithmeticScore: null
+  });
+  assert.equal(calls.some((call) => call.url.pathname === LIST_PATH), false);
+
+  const noTypes = makeGrades(fixture({ types: [] })).grades;
+  await expectCode(noTypes.read(), 'access_denied');
+  const terms = await noTypes.terms();
+  assert.deepEqual(terms.types, []);
+  assert.equal(terms.defaultTrainTypeId, null);
+});
+
+test('owner and transport failures keep distinct normal-read codes', async () => {
+  const notConnected = createGrades({
+    withSchoolContext: async () => {
+      const error = new Error('private upstream detail');
+      error.code = 'SCHOOL_NOT_CONNECTED';
+      throw error;
+    }
+  });
+  await expectCode(notConnected.terms(), 'not_connected');
+
+  const noContext = createGrades({ withSchoolContext: async (callback) => callback({}) });
+  await expectCode(noContext.terms(), 'context');
+
+  const neverCalled = createGrades({ withSchoolContext: async () => {} });
+  await expectCode(neverCalled.terms(), 'unavailable');
+
+  const network = makeGrades(() => {
+    throw new Error('socket failed at https://jw.ustc.edu.cn/?token=SECRET');
+  }).grades;
+  await assert.rejects(network.terms(), (error) => {
+    assert.ok(error instanceof GradesError);
+    assert.equal(error.code, 'network');
+    assert.equal(error.message.includes('SECRET'), false);
+    return true;
+  });
+
+  const unauthorized = makeGrades(() => response('https://jw.ustc.edu.cn/', {
+    status: 401,
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })).grades;
+  await expectCode(unauthorized.terms(), 'authentication_required');
+
+  const forbidden = makeGrades(() => response('https://jw.ustc.edu.cn/', {
+    status: 403,
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })).grades;
+  await expectCode(forbidden.terms(), 'access_denied');
+
+  const unavailable = makeGrades(() => response('https://jw.ustc.edu.cn/', {
+    status: 500,
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })).grades;
+  await expectCode(unavailable.terms(), 'upstream_error');
+});
+
+test('redirects are limited to fixed official grade paths and login detection', async () => {
+  const loginPath = makeGrades((url) => response(url.href, {
+    status: 302,
+    headers: { location: '/ucas-sso/login' }
+  })).grades;
+  await expectCode(loginPath.terms(), 'authentication_required');
+
+  const loginHost = makeGrades((url) => response(url.href, {
+    status: 302,
+    headers: { location: 'https://passport.ustc.edu.cn/login' }
+  })).grades;
+  await expectCode(loginHost.terms(), 'authentication_required');
+
+  const foreign = makeGrades((url) => response(url.href, {
+    status: 302,
+    headers: { location: 'https://evil.example/grade' }
+  })).grades;
+  await expectCode(foreign.terms(), 'incompatible');
+
+  const unexpectedPath = makeGrades((url) => response(url.href, {
+    status: 302,
+    headers: { location: '/for-std/course-table' }
+  })).grades;
+  await expectCode(unexpectedPath.terms(), 'incompatible');
+
+  let hops = 0;
+  const loop = makeGrades((url) => {
+    hops += 1;
+    return response(url.href, {
+      status: 302,
+      headers: { location: url.pathname }
+    });
+  }).grades;
+  await expectCode(loop.terms(), 'incompatible');
+  assert.equal(hops, 6);
+
+  let redirected = false;
+  const oneHop = makeGrades((url) => {
+    if (url.pathname === SEMESTERS_PATH && !redirected) {
+      redirected = true;
+      return response(url.href, {
+        status: 302,
+        headers: { location: SEMESTERS_PATH }
+      });
+    }
+    return fixture()(url);
+  });
+  const terms = await oneHop.grades.terms();
+  assert.equal(terms.semesters.length, 2);
+  assert.equal(oneHop.calls.filter((call) => call.url.pathname === SEMESTERS_PATH).length, 2);
+});
+
+test('content and shape errors are bounded and do not echo upstream values', async () => {
+  const htmlLogin = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: '<form><input type="password" name="password"></form>',
+    headers: { 'content-type': 'text/html' }
+  })).grades;
+  await expectCode(htmlLogin.terms(), 'authentication_required');
+
+  const htmlOther = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: '<html>maintenance</html>',
+    headers: { 'content-type': 'text/html' }
+  })).grades;
+  await expectCode(htmlOther.terms(), 'incompatible');
+
+  const jsonAsHtml = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: '[]',
+    headers: { 'content-type': 'text/html' }
+  })).grades;
+  const jsonTerms = await jsonAsHtml.terms();
+  assert.deepEqual(jsonTerms.semesters, []);
+
+  const invalidJson = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: 'not json',
+    headers: { 'content-type': 'application/json' }
+  })).grades;
+  await expectCode(invalidJson.terms(), 'incompatible');
+
+  const wrongPath = makeGrades((url) => response('https://jw.ustc.edu.cn/for-std/course-table', {
+    status: 200,
+    body: '[]',
+    headers: { 'content-type': 'application/json' }
+  })).grades;
+  await expectCode(wrongPath.terms(), 'incompatible');
+
+  const missingType = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: '[]'
+  })).grades;
+  await expectCode(missingType.terms(), 'incompatible');
+
+  const tooLargeHeader = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: '[]',
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(5 * 1024 * 1024 + 1)
+    }
+  })).grades;
+  await expectCode(tooLargeHeader.terms(), 'too_large');
+
+  const tooLargeBody = makeGrades((url) => response(url.href, {
+    status: 200,
+    body: 'x'.repeat(5 * 1024 * 1024 + 1),
+    headers: { 'content-type': 'application/json' }
+  })).grades;
+  await expectCode(tooLargeBody.terms(), 'too_large');
+
+  const malformedTerms = makeGrades((url) => {
+    if (url.pathname === SEMESTERS_PATH) {
+      return jsonResponse(url.href, { items: [] });
+    }
+    return jsonResponse(url.href, TYPES);
+  }).grades;
+  await expectCode(malformedTerms.terms(), 'incompatible');
+
+  const malformedList = makeGrades(fixture({
+    list: { overview: {}, semesters: 'not-an-array' }
+  })).grades;
+  await expectCode(malformedList.read(), 'incompatible');
+
+  const partialList = makeGrades(fixture({
+    list: {
+      overview: {},
+      semesters: [
+        { id: 202601, scores: 'not-an-array' },
+        { id: 202502, scores: [{ courseNameCh: '正常课程', credits: 1, canSee: true }] }
+      ]
+    }
+  })).grades;
+  const partial = await partialList.read({ includeDetails: true });
+  assert.equal(partial.count, 1);
+  assert.equal(partial.complete, false);
+});

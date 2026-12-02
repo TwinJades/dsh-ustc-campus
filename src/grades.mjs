@@ -1,0 +1,516 @@
+/**
+ * Read-only official grade-sheet, credit and GPA reader.
+ *
+ * All network access happens through the dedicated school BrowserContext the
+ * owner supplies via `withSchoolContext`.  This module never creates a
+ * browser, never reads cookies or credentials, and never accepts a password,
+ * session, student number or any identifier other than a discovered term,
+ * train type and course keyword.
+ *
+ * Upstream contract (cross-checked against CPZIOO4/ustc-school-mcp@6c4268d):
+ *   GET /for-std/grade/sheet/getSemesters       -> [{ id, nameZh }]
+ *   GET /for-std/grade/sheet/getGradeSheetTypes -> [{ id, nameZh? }]
+ *   GET /for-std/grade/sheet/getGradeList?trainTypeId=<id>&semesterIds=<ids>
+ *       -> { overview, semesters: [{ id, scores: [...] }] }
+ *
+ * Visibility follows the official grade-sheet page: a row is visible unless
+ * `canSee === false`; `gradeIsShow`/`show` are not used to hide a displayed
+ * score.  A hidden row keeps only course metadata and never exposes its score,
+ * grade point or pass state.  No URL, cookie, token or student identifier is
+ * returned to callers.
+ */
+
+export const GRADE_ORIGIN = 'https://jw.ustc.edu.cn';
+
+const GRADE_HOST = 'jw.ustc.edu.cn';
+const SEMESTERS_PATH = '/for-std/grade/sheet/getSemesters';
+const TYPES_PATH = '/for-std/grade/sheet/getGradeSheetTypes';
+const LIST_PATH = '/for-std/grade/sheet/getGradeList';
+const READ_PATHS = new Set([SEMESTERS_PATH, TYPES_PATH, LIST_PATH]);
+const LOGIN_HOSTS = new Set(['passport.ustc.edu.cn', 'id.ustc.edu.cn']);
+const LOGIN_PATH = /^\/(?:login|ucas-sso\/login)(?:\/|$)/;
+const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 20_000;
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_TERMS = 500;
+const MAX_ID = 10_000_000;
+const MAX_KEYWORD_CHARS = 200;
+const MAX_SEMESTER_IDS_CHARS = 1_000;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
+
+export class GradesError extends Error {
+  constructor(message, code = 'grades') {
+    super(message);
+    this.name = 'GradesError';
+    this.code = code;
+  }
+}
+
+function fail(message, code = 'invalid_input') {
+  throw new GradesError(message, code);
+}
+
+function requireValue(condition, message, code = 'invalid_input') {
+  if (!condition) fail(message, code);
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validId(value) {
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= 0
+    && value <= MAX_ID;
+}
+
+function readId(value, label) {
+  requireValue(validId(value), `${label} 必须为 0–${MAX_ID} 的整数。`);
+  return value;
+}
+
+function cleanText(value, maxLength = 200) {
+  if (typeof value === 'number' && Number.isFinite(value)) value = String(value);
+  if (typeof value !== 'string') return '';
+  const cleaned = value.replace(CONTROL_CHARS, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.length > maxLength ? cleaned.slice(0, maxLength) : cleaned;
+}
+
+function firstText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function numberOrNull(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(text)) return null;
+  const number = Number(text);
+  return Number.isFinite(number) ? number : null;
+}
+
+function scoreOrNull(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  if (typeof value !== 'string') return null;
+  return cleanText(value, 64) || null;
+}
+
+function parseNamedIds(value, label) {
+  requireValue(Array.isArray(value), `${label}结构已变化。`, 'incompatible');
+  requireValue(value.length <= MAX_TERMS, `${label}数量超出读取范围。`, 'too_large');
+  const rows = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (!isPlainObject(item) || !validId(item.id) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    rows.push({
+      id: item.id,
+      name: cleanText(firstText(
+        item.nameZh, item.nameCh, item.nameEn, item.name, item.title, item.typeName
+      ), 200)
+    });
+  }
+  requireValue(value.length === 0 || rows.length > 0, `${label}结构已变化。`, 'incompatible');
+  return rows;
+}
+
+function emptyOverview() {
+  return {
+    passedCredits: null,
+    gpa: null,
+    weightedScore: null,
+    notPassedCredits: null,
+    arithmeticScore: null
+  };
+}
+
+function parseOverview(value) {
+  const source = isPlainObject(value) ? value : {};
+  return {
+    passedCredits: numberOrNull(source.passedCredits),
+    gpa: numberOrNull(source.gpa),
+    weightedScore: numberOrNull(source.weightedScore),
+    notPassedCredits: numberOrNull(source.notPassedCredits),
+    arithmeticScore: numberOrNull(source.arithmeticScore)
+  };
+}
+
+function parseGradeRows(data, keyword, allowedSemesterIds) {
+  requireValue(isPlainObject(data), '成绩接口结构已变化。', 'incompatible');
+  requireValue(Array.isArray(data.semesters), '成绩学期列表结构已变化。', 'incompatible');
+
+  const rows = [];
+  let totalInScope = 0;
+  let skipped = 0;
+  const needle = keyword.toLowerCase();
+
+  for (const semester of data.semesters) {
+    if (!isPlainObject(semester) || !validId(semester.id) || !Array.isArray(semester.scores)) {
+      skipped += 1;
+      continue;
+    }
+    const semesterId = semester.id;
+    const semesterName = cleanText(firstText(
+      semester.nameZh, semester.nameCh, semester.nameEn, semester.name, semester.semesterCh
+    ), 200);
+    if (!allowedSemesterIds.has(semesterId)) continue;
+    for (const score of semester.scores) {
+      if (!isPlainObject(score)) {
+        skipped += 1;
+        continue;
+      }
+      const courseName = cleanText(firstText(
+        score.courseNameCh, score.courseNameEn, score.courseName
+      ), 200);
+      const courseCode = cleanText(score.courseCode, 64);
+      if (!courseName && !courseCode) {
+        skipped += 1;
+        continue;
+      }
+      totalInScope += 1;
+      if (needle && !courseName.toLowerCase().includes(needle)) continue;
+
+      const visible = score.canSee !== false;
+      const row = {
+        semesterId,
+        semesterName: cleanText(score.semesterCh, 200) || semesterName,
+        courseName,
+        courseCode,
+        classCode: cleanText(score.lessonCode, 64),
+        credits: numberOrNull(score.credits),
+        hours: numberOrNull(score.total),
+        visible
+      };
+      if (visible) {
+        row.score = scoreOrNull(score.scoreCh);
+        row.gradePoint = numberOrNull(score.gp);
+        row.passed = typeof score.passed === 'boolean' ? score.passed : null;
+      }
+      rows.push(row);
+    }
+  }
+
+  return { rows, totalInScope, skipped };
+}
+
+function statusOf(response) {
+  try {
+    return typeof response.status === 'function' ? response.status() : Number(response.status);
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function headerOf(response, name) {
+  let headers;
+  try {
+    headers = typeof response.headers === 'function' ? response.headers() : response.headers;
+  } catch {
+    return '';
+  }
+  if (!isPlainObject(headers)) return '';
+  const key = Object.keys(headers).find((entry) => entry.toLowerCase() === name.toLowerCase());
+  return key ? String(headers[key] ?? '') : '';
+}
+
+function responseUrlOf(response, fallback) {
+  try {
+    const raw = typeof response.url === 'function' ? response.url() : response.url;
+    return raw ? new URL(raw, fallback) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function dispose(response) {
+  if (typeof response?.dispose !== 'function') return;
+  try {
+    await response.dispose();
+  } catch {
+    // The response is already gone.
+  }
+}
+
+function looksLikeLogin(text) {
+  return /(?:type\s*=\s*["']?password|ucas-sso\/login|passport\.ustc\.edu\.cn\/login|统一身份认证登录)/i
+    .test(text);
+}
+
+function redirectTarget(current, location) {
+  let next;
+  try {
+    next = new URL(location, current);
+  } catch {
+    fail('教务系统返回了无效跳转。', 'incompatible');
+  }
+  if (next.protocol !== 'https:' || next.port || next.username || next.password) {
+    fail('教务系统跳转到了非官方页面。', 'incompatible');
+  }
+  if (LOGIN_HOSTS.has(next.hostname)) return { login: true };
+  if (next.hostname !== GRADE_HOST) {
+    fail('教务系统跳转到了非官方页面。', 'incompatible');
+  }
+  if (LOGIN_PATH.test(next.pathname)) return { login: true };
+  if (next.pathname !== current.pathname || !READ_PATHS.has(next.pathname)) {
+    fail('教务系统跳转到了非预期页面。', 'incompatible');
+  }
+  return { login: false, url: next };
+}
+
+async function requestJson(context, path, params = {}) {
+  requireValue(READ_PATHS.has(path), '请求了不受支持的成绩页面。', 'incompatible');
+  let current = new URL(path, GRADE_ORIGIN);
+  for (const [key, value] of Object.entries(params)) {
+    current.searchParams.set(key, String(value));
+  }
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let response;
+    try {
+      response = await context.request.get(current.href, {
+        timeout: REQUEST_TIMEOUT_MS,
+        maxRedirects: 0,
+        failOnStatusCode: false,
+        headers: { accept: 'application/json' }
+      });
+    } catch {
+      fail('无法读取教务成绩，请检查网络与学校登录状态。', 'network');
+    }
+
+    try {
+      requireValue(response && typeof response.text === 'function',
+        '当前学校会话不支持只读成绩请求。', 'incompatible');
+      const status = statusOf(response);
+      if (status >= 300 && status < 400) {
+        const location = headerOf(response, 'location');
+        requireValue(Boolean(location), '教务系统返回了无目标跳转。', 'incompatible');
+        const target = redirectTarget(current, location);
+        if (target.login) fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
+        current = target.url;
+        continue;
+      }
+      if (status === 401) fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
+      if (status === 403) fail('当前账号没有访问此成绩单的权限。', 'access_denied');
+      if (status !== 200) fail('教务成绩接口暂时不可用，请稍后重试。', 'upstream_error');
+
+      const finalUrl = responseUrlOf(response, current.href);
+      if (!finalUrl
+        || finalUrl.protocol !== 'https:'
+        || finalUrl.hostname !== GRADE_HOST
+        || finalUrl.port
+        || finalUrl.username
+        || finalUrl.password) {
+        fail('教务成绩接口返回了非官方页面。', 'incompatible');
+      }
+      if (LOGIN_PATH.test(finalUrl.pathname)) {
+        fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
+      }
+      if (finalUrl.pathname !== path) {
+        fail('教务成绩接口返回了非预期页面。', 'incompatible');
+      }
+
+      const declaredLength = Number(headerOf(response, 'content-length'));
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+        fail('教务成绩内容超过读取大小限制。', 'too_large');
+      }
+
+      let bodyText;
+      try {
+        bodyText = await response.text();
+      } catch {
+        fail('教务成绩内容读取失败，请稍后重试。', 'upstream_error');
+      }
+      if (typeof bodyText !== 'string') bodyText = String(bodyText ?? '');
+      if (Buffer.byteLength(bodyText, 'utf8') > MAX_BODY_BYTES) {
+        fail('教务成绩内容超过读取大小限制。', 'too_large');
+      }
+
+      const contentType = headerOf(response, 'content-type');
+      if (!/json/i.test(contentType) && !/html/i.test(contentType)) {
+        fail('教务成绩接口返回的内容不是成绩 JSON。', 'incompatible');
+      }
+
+      let body;
+      try {
+        body = JSON.parse(bodyText);
+      } catch {
+        if (looksLikeLogin(bodyText)) {
+          fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
+        }
+        fail('教务成绩接口未返回有效 JSON，可能需要重新登录。', 'incompatible');
+      }
+      return body;
+    } finally {
+      await dispose(response);
+    }
+  }
+
+  fail('教务成绩接口跳转次数超过限制。', 'incompatible');
+}
+
+async function discover(context) {
+  const semesters = parseNamedIds(
+    await requestJson(context, SEMESTERS_PATH),
+    '成绩学期'
+  );
+  const types = parseNamedIds(
+    await requestJson(context, TYPES_PATH),
+    '修读类型'
+  );
+  const defaultTrainTypeId = types.some((type) => type.id === 1)
+    ? 1
+    : (types[0]?.id ?? null);
+  return { semesters, types, defaultTrainTypeId };
+}
+
+function selectSemesters(semesters, semesterId) {
+  if (semesterId == null || semesterId === 0) return semesters;
+  const selected = semesters.filter((semester) => semester.id === semesterId);
+  requireValue(selected.length === 1,
+    '成绩学期不在当前账号的教务成绩单列表中。', 'not_found');
+  return selected;
+}
+
+function emptyRead(type, selected, keyword, includeDetails) {
+  return {
+    state: 'empty',
+    trainTypeId: type.id,
+    trainType: type.name,
+    semesters: selected.map(({ id, name }) => ({ id, name })),
+    overview: emptyOverview(),
+    overviewScope: '所请求学期的完整成绩；关键词只筛选课程行。',
+    keyword,
+    count: 0,
+    totalInScope: 0,
+    detailsOmitted: !includeDetails,
+    grades: [],
+    complete: true,
+    contentIsUntrusted: true
+  };
+}
+
+export function createGrades({ withSchoolContext } = {}) {
+  if (typeof withSchoolContext !== 'function') {
+    throw new TypeError('withSchoolContext must be a function');
+  }
+
+  async function run(operation) {
+    let value;
+    try {
+      await withSchoolContext(async (context) => {
+        requireValue(context
+          && context.request
+          && typeof context.request.get === 'function',
+        '未提供已授权的学校浏览器会话。', 'context');
+        value = await operation(context);
+      });
+    } catch (error) {
+      if (error instanceof GradesError) throw error;
+      const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
+      if (error?.notConnected === true
+        || code === 'school_not_connected'
+        || code === 'school-not-connected'
+        || code === 'not_connected'
+        || code === 'not-connected') {
+        throw new GradesError('请先登录学校账号。', 'not_connected');
+      }
+      if (code === 'authentication_required'
+        || code === 'school_authentication_required'
+        || code === 'auth_required') {
+        throw new GradesError('教务登录已失效，请恢复学校连接。', 'authentication_required');
+      }
+      if (code === 'access_denied' || code === 'forbidden') {
+        throw new GradesError('当前账号没有访问成绩单的权限。', 'access_denied');
+      }
+      throw new GradesError('无法读取教务成绩，请检查网络与学校登录状态。', 'unavailable');
+    }
+    if (value === undefined) {
+      throw new GradesError('学校会话没有返回成绩。', 'unavailable');
+    }
+    return value;
+  }
+
+  async function terms() {
+    return run(async (context) => {
+      const { semesters, types, defaultTrainTypeId } = await discover(context);
+      return {
+        semesters,
+        types,
+        defaultTrainTypeId,
+        contentIsUntrusted: true
+      };
+    });
+  }
+
+  async function read(input = {}) {
+    requireValue(isPlainObject(input), '成绩读取参数必须为对象。');
+    const semesterId = input.semesterId == null
+      ? null
+      : readId(input.semesterId, 'semesterId');
+    const trainTypeId = input.trainTypeId == null
+      ? null
+      : readId(input.trainTypeId, 'trainTypeId');
+    const includeDetails = input.includeDetails === undefined
+      ? false
+      : input.includeDetails;
+    requireValue(typeof includeDetails === 'boolean', 'includeDetails 必须为布尔值。');
+    const rawKeyword = input.keyword == null ? '' : input.keyword;
+    requireValue(typeof rawKeyword === 'string', '课程关键词必须为字符串。');
+    requireValue(rawKeyword.length <= MAX_KEYWORD_CHARS, '课程关键词过长。');
+    requireValue(!CONTROL_CHAR.test(rawKeyword), '课程关键词包含无效字符。');
+    const keyword = cleanText(rawKeyword, MAX_KEYWORD_CHARS);
+
+    return run(async (context) => {
+      const { semesters, types, defaultTrainTypeId } = await discover(context);
+
+      const type = trainTypeId == null
+        ? types.find((entry) => entry.id === defaultTrainTypeId)
+        : types.find((entry) => entry.id === trainTypeId);
+      if (!type) {
+        if (trainTypeId != null) {
+          fail('修读类型不在当前账号可查询的成绩单类型中。', 'not_found');
+        }
+        fail('当前账号没有可查询的成绩单类型。', 'access_denied');
+      }
+
+      const selected = selectSemesters(semesters, semesterId);
+      if (selected.length === 0) return emptyRead(type, selected, keyword, includeDetails);
+
+      const selectedIds = selected.map((semester) => semester.id);
+      const semesterIds = selectedIds.join(',');
+      requireValue(semesterIds.length <= MAX_SEMESTER_IDS_CHARS,
+        '成绩学期数量超出读取范围。', 'too_large');
+
+      const data = await requestJson(context, LIST_PATH, {
+        trainTypeId: type.id,
+        semesterIds
+      });
+      const { rows, totalInScope, skipped } = parseGradeRows(
+        data, keyword, new Set(selectedIds)
+      );
+      return {
+        state: rows.length > 0 ? 'ok' : 'empty',
+        trainTypeId: type.id,
+        trainType: type.name,
+        semesters: selected.map(({ id, name }) => ({ id, name })),
+        overview: parseOverview(data.overview),
+        overviewScope: '所请求学期的完整成绩；关键词只筛选课程行。',
+        keyword,
+        count: rows.length,
+        totalInScope,
+        detailsOmitted: !includeDetails,
+        grades: includeDetails ? rows : [],
+        complete: skipped === 0,
+        contentIsUntrusted: true
+      };
+    });
+  }
+
+  return Object.freeze({ terms, read });
+}

@@ -225,7 +225,7 @@ test('login opens the official page and returns pending without waiting for auth
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 200 });
 
-  const pending = await school.login();
+  const pending = await school.login({manual:true});
   assert.equal(pending.state, 'pending');
   assert.equal(pending.connected, false);
   assert.equal(pending.count, null);
@@ -251,7 +251,7 @@ test('login completes in the background and keeps the authenticated context for 
   });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  assert.equal((await school.login()).state, 'pending');
+  assert.equal((await school.login({manual:true})).state, 'pending');
   page.advance(INFO_URL);
 
   await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
@@ -314,6 +314,19 @@ test('summary verifies read-only fixed paths and returns only derived counts', a
   assert.equal((await school.status()).state, 'connected');
   assert.equal(launcher.launches.length, before, 'status must not launch a browser');
   await school.close();
+});
+
+test('a restored official session serves dependent operations without opening another browser', async t => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive:true });
+  writeConnectedStatus(dir);
+  const launcher = makeLauncher({context:()=>fakeContext({request:mockRequest()})});
+  const school = createSchool({dir,launcher});
+  t.after(()=>school.close());
+  const contexts = await Promise.all([school.withSchoolContext(ctx=>ctx),school.withSchoolContext(ctx=>ctx)]);
+  assert.equal(contexts[0], contexts[1]);
+  assert.equal(launcher.launches.length, 1);
+  assert.equal(contexts[0].closed, false);
 });
 
 test('summary reports expired when a previous session now lands on the identity provider', async (t) => {
@@ -452,7 +465,7 @@ test('missing browser or launch failure is unavailable with a display message', 
   const launcher = makeLauncher({ error: new Error('no chrome or edge') });
   const school = createSchool({ dir, launcher });
 
-  const result = await school.login();
+  const result = await school.login({manual:true});
   assert.equal(result.state, 'unavailable');
   assert.equal(result.reason, 'browser');
   assert.match(result.message, /Chrome 或 Edge/);
@@ -467,7 +480,7 @@ test('login navigation failure is unavailable rather than pending', async (t) =>
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher });
 
-  const result = await school.login();
+  const result = await school.login({manual:true});
   assert.equal(result.state, 'unavailable');
   assert.equal(result.reason, 'network');
   assert.equal(launcher.contexts[0].closed, true);
@@ -480,7 +493,7 @@ test('login refuses to continue after a non-official redirect', async (t) => {
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher });
 
-  const result = await school.login();
+  const result = await school.login({manual:true});
   assert.equal(result.state, 'unavailable');
   assert.equal(result.reason, 'origin');
   assert.equal(launcher.contexts[0].closed, true);
@@ -493,7 +506,7 @@ test('login timeout settles as signed_out and releases the isolated browser', as
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 60 });
 
-  assert.equal((await school.login()).state, 'pending');
+  assert.equal((await school.login({manual:true})).state, 'pending');
   await waitFor(async () => {
     const status = await school.status();
     return status.state !== 'pending';
@@ -512,7 +525,7 @@ test('close cancels a pending login and its browser context', async (t) => {
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login();
+  await school.login({manual:true});
   await school.close();
   assert.equal(launcher.contexts[0].closed, true);
   assert.equal((await school.status()).state, 'unavailable');
@@ -526,7 +539,7 @@ test('status persists across instances and never invokes the launcher', async (t
   const launcher = makeLauncher({ context: () => fakeContext({ page, request: mockRequest() }) });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5 });
 
-  await school.login();
+  await school.login({manual:true});
   page.advance(INFO_URL);
   await waitFor(async () => (await school.status()).state === 'connected', 'did not connect');
   await school.close();
@@ -727,8 +740,8 @@ test('simultaneous login calls share a single browser initialization', async (t)
   };
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 500 });
 
-  const first = school.login();
-  const second = school.login();
+  const first = school.login({manual:true});
+  const second = school.login({manual:true});
   assert.equal(launches.length, 1);
   release();
   const [a, b] = await Promise.all([first, second]);
@@ -788,7 +801,7 @@ test('close disposes the browser context while initial navigation is pending', a
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher });
 
-  const pending = school.login();
+  const pending = school.login({manual:true});
   await waitFor(() => gotoStarted, 'navigation did not start');
   await school.close();
   assert.equal(context.closed, true, 'close must dispose the initializing context');
@@ -844,7 +857,7 @@ test('agenda reuses the authenticated browser and serializes with summary', asyn
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login();
+  await school.login({manual:true});
   page.advance(INFO_URL);
   await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
   calls.length = 0;
@@ -1013,7 +1026,7 @@ test('summary drops the retained browser when the session has expired', async (t
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login();
+  await school.login({manual:true});
   page.advance(INFO_URL);
   await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
   context.request = mockRequest({ contextUrl: PASSPORT_URL, contextHtml: '<html>登录</html>' });
@@ -1059,7 +1072,7 @@ test('logout clears only the dedicated profile and returns signed_out', async (t
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login();
+  await school.login({manual:true});
   page.advance(INFO_URL);
   await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
   const result = await school.logout();
@@ -1127,7 +1140,7 @@ test('logout cancels a pending login and awaits its browser cleanup', async (t) 
   });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 10000 });
 
-  assert.equal((await school.login()).state, 'pending');
+  assert.equal((await school.login({manual:true})).state, 'pending');
   const result = await school.logout();
   assert.equal(result.state, 'signed_out');
   assert.equal(result.cookiesCleared, true);
@@ -1164,7 +1177,7 @@ test('login reuses a retained session instead of opening the profile twice', asy
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login();
+  await school.login({manual:true});
   page.advance(INFO_URL);
   await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
   const repeated = await school.login();
@@ -1373,16 +1386,16 @@ test('manual login never fills or reads a password field', async (t) => {
   await school.close();
 });
 
-test('login(false) submits the saved credential once from a signed-out state', async (t) => {
+test('saved sign-in submits once in a headless browser', async (t) => {
   const dir = tempDir(t);
   const vault = fakeVault({ username: 'PB000002', password: 'saved-password' });
   const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
   const launcher = makeLauncher({ context: () => fakeContext({ page: cas, request: mockRequest() }) });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
 
-  const pending = await school.login(false);
+  const pending = await school.login();
   assert.equal(pending.state, 'pending');
-  assert.equal(launcher.launches[0].options.headless, false);
+  assert.equal(launcher.launches[0].options.headless, true);
   await waitFor(async () => (await school.status()).state === 'connected', 'stored login did not connect');
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills, [
@@ -1390,6 +1403,35 @@ test('login(false) submits the saved credential once from a signed-out state', a
     { field: 'password', value: 'saved-password' }
   ]);
   await school.close();
+});
+
+test('requesting silent login without saved credentials never opens a school window', async t => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher();
+  const school = createSchool({dir,launcher,vault:fakeVault()});
+  t.after(()=>school.close());
+  const result = await school.login();
+  assert.equal(result.state,'signed_out');
+  assert.match(result.message,/保存账号密码/);
+  assert.equal(launcher.launches.length,0);
+});
+
+test('an initial silent sign-in that needs MFA stops and asks for manual login', async t => {
+  const dir = tempDir(t);
+  const cas = fakeCasPage({afterSubmit:async()=>cas.setBody('请输入验证码')});
+  const context = fakeContext({page:cas});
+  const launcher = makeLauncher({context:()=>context});
+  const school = createSchool({dir,launcher,vault:fakeVault({username:'PB000002',password:'synthetic'}),pollIntervalMs:1,loginTimeoutMs:200});
+  t.after(()=>school.close());
+  assert.equal((await school.login()).reason,'auto');
+  await waitFor(()=>context.closed,'Headless session did not stop at MFA');
+  const after = school.status();
+  assert.equal(after.state,'signed_out');
+  assert.equal(after.reason,'mfa');
+  assert.match(after.message,/手动登录/);
+  assert.equal(cas.clicks,1);
+  assert.equal(launcher.launches.length,1);
+  assert.equal(launcher.launches[0].options.headless,true);
 });
 
 test('an expired session reconnects once in a headless background window', async (t) => {
@@ -1515,13 +1557,10 @@ test('MFA is never automated: background stops and a user login waits for the pe
   assert.equal(autoCas.clicks, 1);
   assert.equal(autoContext.closed, true);
 
-  const pending = await school.login();
+  const pending = await school.login({manual:true});
   assert.equal(pending.state, 'pending');
-  await waitFor(async () => {
-    const status = await school.status();
-    return status.state === 'pending' && status.reason === 'mfa';
-  }, 'manual MFA did not become pending');
-  assert.equal(userCas.clicks, 1, 'the credential is submitted only once');
+  assert.equal(pending.reason, 'auth');
+  assert.equal(userCas.clicks, 0, 'manual mode leaves the official form to the student');
   assert.equal(userContext.closed, false, 'the window stays open for the user');
   assert.equal(launcher.launches[2].options.headless, false);
   await school.close();
@@ -1618,13 +1657,13 @@ test('stored login follows the official unified-login anchor once and submits th
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
 
-  const pending = await school.login(false);
+  const pending = await school.login();
   assert.equal(pending.state, 'pending');
   await waitFor(async () => (await school.status()).state === 'connected', 'entry login did not connect');
   assert.equal(cas.anchorClicks, 1, 'the official entry is followed once');
   assert.equal(cas.clicks, 1, 'the live-shaped form is submitted once');
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000011', 'entry-password']);
-  assert.equal(launcher.launches[0].options.headless, false);
+  assert.equal(launcher.launches[0].options.headless, true);
   await school.close();
 });
 
@@ -1636,7 +1675,7 @@ test('an absent form method is rejected instead of defaulting to GET', async (t)
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
 
-  const pending = await school.login(false);
+  const pending = await school.login();
   assert.equal(pending.state, 'pending');
   await waitFor(async () => {
     const status = await school.status();
@@ -1656,7 +1695,7 @@ test('a hostile unified-login anchor is never clicked', async (t) => {
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
 
-  await school.login(false);
+  await school.login();
   await waitFor(async () => {
     const status = await school.status();
     return status.state === 'unavailable' && status.reason === 'origin';

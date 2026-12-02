@@ -47,7 +47,7 @@ function mount(root) {
   root.append(el('style', material), shell);
   const bar = el('header', null, 'campus-bar'), nav = el('nav'); nav.setAttribute('aria-label','校园页面');
   const calendarPage = el('div'), newsPage = el('div');
-  const avatar = button(null, () => school.showModal()); avatar.className = 'campus-avatar'; avatar.setAttribute('aria-label','学校账号'); avatar.title = '学校账号';
+  const avatar = button(null, () => { school.showModal(); void refreshCredentials(); }); avatar.className = 'campus-avatar'; avatar.setAttribute('aria-label','学校账号'); avatar.title = '学校账号';
   const avatarIcon = document.createElementNS('http://www.w3.org/2000/svg','svg'); avatarIcon.setAttribute('viewBox','0 0 24 24'); avatarIcon.setAttribute('aria-hidden','true');
   const avatarPath = document.createElementNS(avatarIcon.namespaceURI,'path'); avatarPath.setAttribute('d','M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2-7 5v1h14v-1c0-3-3-5-7-5Z'); avatarIcon.append(avatarPath); avatar.append(avatarIcon);
   const calendarNav = button('时间安排', () => showPage(false)), newsNav = button('资讯', () => showPage(true));
@@ -68,11 +68,13 @@ function mount(root) {
   schoolStatus.className = 'campus-school-status';
   let schoolTimer;
   const schoolButtons = row();
-  school.append(el('p', '可在此保存凭据并自动重登，也可只在学校页面手动登录。验证码和二次验证由本人完成。', 'campus-muted'), schoolButtons, schoolStatus);
+  school.append(el('p','保存后在后台登录，不弹出教务窗口。密码只存本机 Windows 凭据管理器。','campus-muted'),schoolStatus);
   const showSchool = result => {
     schoolStatus.dataset.state = result.state;
     avatar.dataset.state = result.state;
-    const stateLabel = { connected:'已登录', pending:'等候本人登录', expired:'登录已失效', signed_out:'未登录', unavailable:'暂无法核对', unknown:'尚未核对' }[result.state];
+    let stateLabel = { connected:'已登录', pending:'等候本人登录', expired:'登录已失效', signed_out:'未登录', unavailable:'暂无法核对', unknown:'尚未核对' }[result.state];
+    if (result.state === 'pending' && result.reason === 'auto') stateLabel = '正在后台登录';
+    else if (result.reason === 'mfa') stateLabel = '需要本人验证';
     schoolStatus.textContent = [stateLabel, result.message, result.state === 'connected' && Number.isInteger(result.count) ? `当前学期 ${result.count} 个已选教学班` : null].filter(Boolean).join(' · ');
   };
   const signIn = manual => task(schoolStatus, async () => {
@@ -81,50 +83,59 @@ function mount(root) {
     try {
       const state = await call('school-login',{manual});
       showSchool(state);
-      clearInterval(schoolTimer);
-      if (state.state === 'pending') schoolTimer = setInterval(() => void task(schoolStatus, async () => {
-        const status = await call('school-status');
-        showSchool(status);
-        if (status.state !== 'pending') clearInterval(schoolTimer);
-        if (status.state === 'connected') await loadAgenda(true);
-      }), 3000);
+      watchSchool(state.state);
+      if(state.state==='connected') await loadAgenda(true);
     } finally { loginSchool.disabled = false; }
   });
+  function watchSchool(state) {
+    if(state!=='pending' || schoolTimer) return;
+    schoolTimer=setInterval(()=>void task(schoolStatus,async()=>{
+      const status=await call('school-status');
+      showSchool(status);
+      if(status.state==='pending') return;
+      clearInterval(schoolTimer); schoolTimer=undefined;
+      if(status.state==='connected') await loadAgenda(true);
+    }),2000);
+  }
   const loginSchool = button('在学校网页手动登录',()=>signIn(true));
-  loginSchool.className = 'campus-primary';
+  loginSchool.hidden=true;
   schoolButtons.append(loginSchool, button('重新核对状态', () => task(schoolStatus, async () => {
     schoolStatus.textContent = '正在核对教务课表…';
     showSchool(await call('school-summary'));
     await loadAgenda(true);
   })), link('官方课表查询页 ↗', 'https://jw.ustc.edu.cn/for-std/course-table'));
-  const credentialPanel=el('details'); credentialPanel.append(el('summary','保存账号密码并自动登录'));
+  const credentialPanel=el('div');
   const credentialForm=el('form',null,'campus-fields');
   const username=el('input'),password=el('input');
   username.name='username'; username.autocomplete='username'; username.required=true; username.spellcheck=false;
   username.setAttribute('autocapitalize','none'); username.setAttribute('autocorrect','off'); username.maxLength=160;
   password.name='password'; password.type='password'; password.autocomplete='current-password'; password.required=true; password.maxLength=512;
   const credentialState=live(), saveCredential=el('button','保存并自动登录','campus-primary'); saveCredential.type='submit';
-  const reauth=button('用已保存账号登录',()=>signIn(false));
+  const reauth=button('后台重新登录',()=>signIn(false));
   const forget=button('删除已保存的凭据',()=>task(credentialState,async()=>paintCredentials(await call('school-credentials-forget'))));
   function paintCredentials(status) {
     credentialState.textContent=status.requiresLogout?'更换账号前，请先退出当前学校账号。':!status.available?'现在无法访问 Windows 凭据管理器。':status.enabled?'已保存到 Windows 凭据管理器，自动登录已启用。':status.saved?'已保存，自动登录已暂停。':'尚未保存凭据。';
     credentialForm.hidden=!status.available||status.requiresLogout; forget.hidden=!status.saved; reauth.hidden=!status.enabled;
+    loginSchool.hidden=false;
   }
   credentialForm.append(label('学校账号',username),label('密码',password),saveCredential);
   credentialForm.onsubmit=event=>{event.preventDefault();void task(credentialState,async()=>{
     const data={username:username.value,password:password.value};credentialForm.reset();saveCredential.disabled=true;
     try{const result=await call('school-credentials-save',data);paintCredentials(result);if(result.enabled) await signIn(false);else if(result.available&&!result.requiresLogout) credentialState.textContent='没有保存凭据，请检查账号和密码后再试。';}finally{saveCredential.disabled=false;}
   });};
-  credentialPanel.ontoggle=()=>{if(credentialPanel.open) void task(credentialState,async()=>paintCredentials(await call('school-credential-status')));};
+  const refreshCredentials=()=>task(credentialState,async()=>paintCredentials(await call('school-credential-status')));
   school.addEventListener('close',()=>credentialForm.reset());
   credentialPanel.append(credentialForm,credentialState,row(reauth,forget));school.append(credentialPanel);
-  school.append(el('p','查询页可能要求在常用浏览器另行登录。聊天仅读取连接状态与教学班数量。','campus-muted'));
+  const advanced=el('details'); advanced.append(el('summary','其他登录与账号操作'),schoolButtons);school.append(advanced);
   school.append(button('退出此插件的学校账号',()=>task(schoolStatus,async()=>{
-    const result=await call('school-logout');showSchool(result); clearInterval(schoolTimer);
-    if(credentialPanel.open) paintCredentials(await call('school-credential-status')); await loadAgenda();
+    const result=await call('school-logout');showSchool(result); clearInterval(schoolTimer);schoolTimer=undefined;
+    schoolStatus.append(result.credentialsRemoved && result.cookiesCleared
+      ? ' · 已清除本机保存的账号凭据和学校登录 Cookie。'
+      : ' · 登录已停用，但凭据或 Cookie 未完全清理，请先重试退出再卸载。');
+    await refreshCredentials(); await loadAgenda();
   })));
   school.append(row(button('关闭',()=>school.close())));
-  void task(schoolStatus, async () => showSchool(await call('school-status')));
+  void task(schoolStatus,async()=>{const state=await call('school-status');showSchool(state);watchSchool(state.state);});
 
   const agenda = section(calendarPage,'每周日历');
   const agendaStatus = live(), importStatus = live(), days = el('div', null, 'campus-days'), importedSources = el('ul', null, 'campus-list');
@@ -209,9 +220,9 @@ function mount(root) {
   }
   const showDemo = el('input'); showDemo.type = 'checkbox';
   let week = monday(), agendaSeq = 0, feedSeq = 0;
-  async function loadAgenda(refreshSchool = false) {
-    const id = ++agendaSeq, start = week;
-    const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked, refreshSchool });
+  async function loadAgenda(refreshSchool = false, includeYouth = false, refreshYouth = false, currentId = null) {
+    const id = currentId ?? ++agendaSeq, start = week;
+    const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked, refreshSchool, includeYouth, refreshYouth });
     if (id !== agendaSeq) return;
     const openTasks=[], openNotes=[];
     for(const item of data.unscheduled ?? []) {
@@ -227,11 +238,24 @@ function mount(root) {
     taskList.replaceChildren(...(openTasks.length?openTasks:[el('li','没有未排期的待办','campus-muted')]));
     noteList.replaceChildren(...(openNotes.length?openNotes:[el('li','还没有便笺','campus-muted')]));
     currentWeek.disabled = start === monday();
-    const has = type => (type==='course' && data.school?.state==='ok') || data.imported.some(x => !x.demo && x.kind === type);
-    const missing = [...(!has('course') ? ['尚未导入课表'] : []), ...(!has('exam') ? ['尚未导入考试'] : [])];
+    const has = type => data.imported.some(x => !x.demo && x.kind === type);
+    const missing = [...(!has('course') && !data.school ? ['尚未导入课表'] : []), ...(!has('exam') && (!data.exams || data.exams.state==='not_connected') ? ['尚未导入考试'] : [])];
     agendaStatus.textContent = [`${data.from} 至 ${data.through} · ${data.entries.length} 项`, ...missing,
       ...(data.truncated ? ['安排未完整展开，请勿视为完整课表'] : []), ...(data.warnings ?? [])].join(' · ');
-    if (data.school && (data.school.state!=='ok' || !data.school.complete)) agendaStatus.append(' · 学校课表未完整同步');
+    if (data.school?.state==='pending') { agendaStatus.append(' · 正在重新登录学校'); watchSchool('pending'); }
+    else if (data.school?.state==='expired') agendaStatus.append(' · 学校登录已失效，点右上角学校账号重新登录');
+    else if (data.school?.state==='signed_out') agendaStatus.append(' · 登录学校账号后同步教务课表');
+    else if (data.school && (data.school.state!=='ok' || !data.school.complete)) agendaStatus.append(' · 学校课表未完整同步');
+    if(data.exams?.state==='unavailable' || (['ok','empty'].includes(data.exams?.state) && !data.exams.complete)) agendaStatus.append(' · 官方考试安排未完整同步');
+    if(data.youth?.state==='failure') agendaStatus.append(' · 本人二课未能同步，不代表没有报名');
+    else if(data.school?.state==='ok' && data.youth?.state==='not_connected') agendaStatus.append(' · 青春科大尚未认证');
+    else if(data.youth?.state==='ok' && !data.youth.complete) agendaStatus.append(' · 二课记录未完整同步');
+    if(data.youth?.state==='pending' && !includeYouth) {
+      agendaStatus.append(' · 正在同步本人二课');
+      void loadAgenda(false,true,refreshSchool,id).catch(()=>{
+        if (id === agendaSeq && !lifetime.signal.aborted) agendaStatus.append(' · 二课同步未完成');
+      });
+    }
     importedSources.replaceChildren(...data.imported.map(item => {
       const li = el('li', `${labels[item.kind]} · ${item.label}${item.truncated ? '（未完整展开）' : ''} `);
       const remove = button('移除此来源', () => { remove.replaceWith(button('确认移除此来源', () => task(importStatus, async () => {
@@ -243,7 +267,135 @@ function mount(root) {
     if (!data.entries.length && data.truncated) agendaStatus.append(' · 本周结果不完整');
     renderWeek(start,data.entries);
   }
-  agenda.append(el('p','明确标注二课的公开活动会自动显示；不代表已报名。', 'campus-muted'),link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login'));
+  agenda.append(link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login'));
+  const bbDialog=el('dialog'); bbDialog.setAttribute('aria-label','BB 提交确认'); shell.append(bbDialog);
+  const bbStatus=live(), bbList=el('div');
+  bbDialog.append(el('h2','BB 提交确认'),el('p','只处理你要求的具体作业。核对作业与材料后，只有你点确认才会实际提交。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));
+  async function loadBbRequests() {
+    const rows=await call('bb-requests');bbList.replaceChildren();
+    if(!rows.length) bbList.append(el('p','没有待确认的请求。可先在聊天中要求提交一项具体 BB 作业。'));
+    for(const item of rows) {
+      const panel=el('section',null,'campus-card');panel.append(el('h3',item.assignment.title));bbList.append(panel);
+      const prepared=item.preparation;
+      if(item.busy) { panel.append(el('p','正在核对作业或回执，不要重复操作。')); continue; }
+      if(!prepared) {
+        const form=el('form',null,'campus-fields');form.method='post';form.action='/api/ustc-campus';form.enctype='multipart/form-data';
+        const files=el('input');files.type='file';files.name='files';files.required=true;files.multiple=true;
+        const comment=el('textarea');comment.name='comment';comment.maxLength=10000;
+        const resubmit=el('input');resubmit.type='checkbox';resubmit.name='resubmit';
+        const late=el('input');late.type='checkbox';late.name='allowLate';
+        const prepare=el('button','核对并冻结附件');prepare.type='submit';
+        form.append(label('作业附件（必选，最多 10 个，总计 50 MiB）',files),label('附言',comment),label('明确重交',resubmit),label('我接受迟交',late),prepare);
+        form.onsubmit=event=>{event.preventDefault();void task(bbStatus,async()=>{
+          if(files.files.length>10||Array.from(files.files).reduce((sum,file)=>sum+file.size,0)>50*1024*1024) throw Error('最多 10 个附件，总计 50 MiB');
+          const body=new FormData(form);body.set('id',item.id);prepare.disabled=true;
+          try{
+            const response=await fetch(form.action,{method:'POST',body,signal:lifetime.signal});
+            const result=await response.json();if(!response.ok) throw Error(result.error);
+            await loadBbRequests();
+          }finally{prepare.disabled=false;}
+        });};
+        panel.append(form);continue;
+      }
+      panel.append(el('p',[prepared.dueText,prepared.resubmit?'重交':'首次提交',prepared.lateNow?'已过截止':''].filter(Boolean).join(' · ')));
+      for(const file of prepared.files ?? []) panel.append(el('p',`${file.filename} · ${file.sizeBytes} 字节`));
+      if(prepared.comment) panel.append(el('p',prepared.comment));
+      const states={ready:'等待本人确认',executing:'正在提交并核对',verified:'已从 BB 核验提交',stopped_before_write:'未提交',uncertain:'提交结果未确认，不要重试'};
+      panel.append(el('p',states[prepared.state]??'状态未知'));
+      if(prepared.state==='verified') {
+        panel.append(el('p',`BB 提交编号：${prepared.result.newAttemptId} · 已核对 ${prepared.result.attachmentCount} 个附件`));
+      } else if(prepared.result?.message) {
+        panel.append(el('p',prepared.result.message));
+      } else if(prepared.state==='ready' && !prepared.canExecute) {
+        panel.append(el('p',prepared.deadlineKnown?'已过截止时间，当前未允许迟交。':'无法核实截止时间，不会提交。'));
+      }
+      if(prepared.state==='ready'&&prepared.canExecute&&item.confirmation) {
+        const confirm=button('确认提交到 BB',event=>{if(!event.isTrusted)return;void task(bbStatus,async()=>{confirm.disabled=true;try{await call('bb-confirm',{id:item.id,sha256:prepared.contentSha256,confirmation:item.confirmation});await loadBbRequests();}finally{confirm.disabled=false;}});});panel.append(confirm);
+      }
+      if(prepared.state==='uncertain') panel.append(button('只读核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
+    }
+  }
+  agenda.append(button('BB 提交确认',()=>{bbDialog.showModal();void task(bbStatus,loadBbRequests);}));
+  const libraryDialog=el('dialog');libraryDialog.setAttribute('aria-label','西区学习空间');shell.append(libraryDialog);
+  const libraryStatus=live(), libraryRooms=el('div'), libraryReview=el('div'), libraryHistory=el('div');
+  const libraryDate=el('input');libraryDate.type='date';libraryDate.name='date';libraryDate.required=true;
+  const libraryKind=select([]);libraryKind.name='kind';libraryKind.required=true;
+  const librarySearch=el('form',null,'campus-fields');
+  const searchRooms=el('button','查开放与占用');searchRooms.type='submit';
+  librarySearch.append(label('日期',libraryDate),label('分类',libraryKind),searchRooms);
+  libraryDialog.append(el('h2','西区图书馆学习空间'),link('官方预约系统 ↗','https://ic.lib.ustc.edu.cn/'),libraryStatus,librarySearch,libraryRooms,libraryReview,libraryHistory,button('关闭',()=>libraryDialog.close()));
+  function showBooking(result) {
+    libraryReview.replaceChildren(el('p',result.message??'请核对预约状态。'));
+    if(result.plan) {
+      const p=result.plan;
+      libraryReview.append(el('p',`${p.resource.devName} · ${p.begin} 至 ${p.end}`),el('p',`用途：${p.purpose} · ${p.people} 人`));
+      if(p.participants.length) libraryReview.append(el('p',`参与人账号：${p.participants.join('、')}`));
+    }
+    if(result.reservation) libraryReview.append(el('p',`已在本人预约列表读到记录：${result.reservation.id}。审核或生效状态以校方为准。`));
+    if(result.state==='ready' && result.confirmation) {
+      const confirm=button('确认向图书馆提交预约',event=>{
+        if(!event.isTrusted) return;
+        confirm.disabled=true;
+        void task(libraryStatus,async()=>{
+          try { showBooking(await call('library-booking-confirm',{planId:result.planId,digest:result.digest,confirmation:result.confirmation})); }
+          catch(error) {
+            libraryReview.replaceChildren(el('p','未取得预约结果。请先只读核对，不要重复提交。'),button('只读核对预约',()=>checkBooking(result.planId)));
+            throw error;
+          }
+        });
+      });
+      libraryReview.append(confirm);
+    } else if(result.state==='uncertain' || result.state==='busy') {
+      libraryReview.append(button('只读核对预约',()=>checkBooking(result.planId)));
+    }
+  }
+  function checkBooking(planId) { return task(libraryStatus,async()=>showBooking(await call('library-booking-status',{planId}))); }
+  function selectRoom(room,date) {
+    const form=el('form',null,'campus-fields');
+    const begin=el('input'),end=el('input'),purpose=el('input'),members=el('input');
+    begin.type=end.type='time';begin.name='begin';end.name='end';begin.required=end.required=true;
+    purpose.required=true;purpose.name='purpose';purpose.maxLength=100;members.name='participants';members.maxLength=1000;
+    const prepare=el('button','核对预约条件');prepare.type='submit';
+    form.append(el('h3',room.devName),label('开始时间',begin),label('结束时间',end),label('用途',purpose),label('其他参加者学校账号（用空格分隔；本人自动加入）',members),prepare);
+    form.onsubmit=event=>{event.preventDefault();prepare.disabled=true;void task(libraryStatus,async()=>{
+      try { showBooking(await call('library-booking-prepare',{kindId:room.kindId,devId:room.devId,begin:`${date} ${begin.value}`,end:`${date} ${end.value}`,title:purpose.value,participants:members.value.split(/[\s,，]+/).filter(Boolean)})); }
+      finally { prepare.disabled=false; }
+    });};
+    libraryReview.replaceChildren(form);
+  }
+  async function queryRooms(date,kindId,page=1) {
+    const result=await call('library-space-availability',{date,kindId,page,limit:15});
+    libraryRooms.replaceChildren(el('p',result.message??result.occupancyNote));
+    for(const room of result.items) {
+      const panel=el('section',null,'campus-card');panel.append(el('h3',room.devName),el('p',[room.labName,`${room.minUser??'?'}–${room.maxUser??'?'} 人`].filter(Boolean).join(' · ')));
+      if(room.openTimes?.length) panel.append(el('p',`开放：${room.openTimes.map(x=>`${x.openStartTime??'未公布'}–${x.openEndTime??'未公布'}`).join('、')}`));
+      if(room.occupancyKnown) {
+        if(room.occupied.length) {
+          const intervals=el('ul');
+          for(const x of room.occupied) intervals.append(el('li',`${x.startTime??x.resvBeginTime??'时间未公布'} – ${x.endTime??x.resvEndTime??'时间未公布'}`));
+          panel.append(el('p','平台列出以下占用；准备时会重新核对。'),intervals);
+        } else panel.append(el('p','未列出占用；仍需核对预约规则。'));
+      } else panel.append(el('p','未取得占用信息'));
+      panel.append(button('选择时段',()=>selectRoom({...room,kindId},date)));libraryRooms.append(panel);
+    }
+    if(result.nextPage) libraryRooms.append(button('下一页',()=>task(libraryStatus,()=>queryRooms(date,kindId,result.nextPage))));
+  }
+  librarySearch.onsubmit=event=>{event.preventDefault();libraryReview.replaceChildren();void task(libraryStatus,()=>queryRooms(libraryDate.value,Number(libraryKind.value)));};
+  agenda.append(button('西区学习空间',()=>{
+    libraryDialog.showModal();libraryDate.value=iso(Date.now());libraryRooms.replaceChildren();libraryReview.replaceChildren();libraryHistory.replaceChildren();
+    void task(libraryStatus,async()=>{
+      searchRooms.disabled=true;
+      const result=await call('library-space-categories');
+      libraryStatus.textContent=result.message??'选择日期和分类。';
+      libraryKind.replaceChildren(...result.items.map(x=>new Option(x.kindName,String(x.kindId))));
+      searchRooms.disabled=!result.items.length;
+    });
+    libraryHistory.append(button('查看待核实预约',()=>task(libraryStatus,async()=>{
+      const result=await call('library-booking-unresolved');
+      libraryHistory.replaceChildren(el('p',result.message??(result.items.length?'待核实预约':'没有待核实预约')));
+      for(const x of result.items) libraryHistory.append(button(`${x.resource.devName||'学习空间'} · ${x.begin} · 核对`,()=>checkBooking(x.planId)));
+    })));
+  }));
   const refreshAgenda = () => task(agendaStatus, loadAgenda);
   const currentWeek = button('回到本周', () => { week = monday(); refreshAgenda(); });
   const demoLabel = label('显示示例', showDemo); demoLabel.className = 'campus-inline';
