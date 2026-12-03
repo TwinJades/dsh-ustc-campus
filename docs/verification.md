@@ -1,5 +1,12 @@
 # 验证记录
 
+# v0.2.14 本地构建与验证（Windows）
+
+- **西区图书馆并发与统一认证跳转**：`library-spaces.mjs` 的 `openSession` 增加已登录快速跳过（跳过无谓标签页）、并发请求合并去重（同一轮多接口共享单页检测），以及等待统一认证自动跳转回官方页后再判定登录态，消除高并发时提前掐断引发的超时与误报未登录。
+- **Blackboard 截止时间排序**：课程卡片抓 `dueText` 时把含具体日期且带「截止/最后提交时限」的行排在「完成时间」等说明之前，确保真实截止 `12/07 05:00` 排在首位。
+- **青春科大志愿签到全站保护**：查志愿签到列表传入 `userId`，且当上游仍返回全站级总数（如超过 1000 条）时清空并跳过非本人记录。
+- **构建与测试**：`npm run build`、`npm run test:campus`、`npm run smoke:upstreams` 与文案套话审计全部通过；打包生成 `delivery/dsh-ustc-campus-0.2.14.tgz`，安装至用户日常 `desktop` 配置并于 `C:\Users\user\Documents\deepseek-harness\default-workspace` 完成全功能并发只读核验与 6 号大研宣讲真实报名→取消闭环测试。
+
 # v0.2.13 本地构建与验证（Windows）
 
 - **统一身份认证前端异步挂载兼容**：修复 `id.ustc.edu.cn` 在 `domcontentloaded` 时表单尚未挂载完毕导致后台 CAS 自动续期立即退出的问题，改为轮询等待 Vue 登录表单挂载后再提交并核验跳回，随后安装至用户日常 `desktop` 配置完成全部可见真账号并发与报名/取消实测。

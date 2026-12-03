@@ -638,7 +638,7 @@ test('a ticket exchange rejection is not mistaken for a data failure', async () 
   assert.equal(calls.length, 3);
 });
 
-function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), verifyLag = 0 } = {}) {
+function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), verifyLag = 0, volunteerTotal = 1 } = {}) {
   const posts = [];
   const state = {
     enrolled: new Set([B_ID]),
@@ -819,7 +819,7 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
             body: {
               success: true,
               result: {
-                total: 1,
+                total: volunteerTotal,
                 records: [{ id: 'vol1', itemName: '校园导览', signInTime: '2026-11-10 08:55', signOutTime: '2026-11-10 11:30', createTime: '2026-11-10', dataType: 1, userCode: 'PRIVATE_CODE', userName: 'PRIVATE_NAME' }]
               }
             }
@@ -968,4 +968,14 @@ test('youth async queue leaves state uncertain without re-POSTing and recovers v
   const settled = await actions.status({ planId: plan.planId });
   assert.equal(settled.state, 'verified');
   assert.equal(posts.length, 1, 'status recovery must be strictly read-only');
+});
+
+test('readCredits ignores all-school volunteer dump totals above 1000', async () => {
+  const { youth } = fullYouthHarness({ volunteerTotal: 123705 });
+  const credits = await youth.readCredits();
+  assert.equal(credits.state, 'ok');
+  assert.equal(credits.attendanceState, 'unavailable');
+  assert.equal(credits.attendanceTotal, 0);
+  assert.deepEqual(credits.attendanceRecords, []);
+  assert.match(credits.attendanceNote, /全站/);
 });

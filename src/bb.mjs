@@ -333,9 +333,13 @@ function parseAssignments(html, courseId) {
     const lines = cardText($, card.length ? card : $(anchor));
     const description = lines.join('\n').slice(0, MAX_DESCRIPTION_CHARS);
     const hasDateTime = (line) => /\d{1,4}[-/年.]\d{1,2}|\d{1,2}:\d{2}/.test(line);
+    const dueLineScore = (line) => {
+      if (!hasDateTime(line)) return 0;
+      return /截止|到期|提交时限|最后提交|due\b|deadline\b/i.test(line) ? 2 : 1;
+    };
     const dueLines = lines
       .filter((line) => /截止|到期|提交时间|提交时限|最后提交|完成时间|due\b|deadline\b/i.test(line))
-      .sort((a, b) => Number(hasDateTime(b)) - Number(hasDateTime(a)))
+      .sort((a, b) => dueLineScore(b) - dueLineScore(a))
       .map((line) => line.slice(0, 300))
       .slice(0, 4);
     assignments.push({

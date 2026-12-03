@@ -581,6 +581,7 @@ test('listAssignments prioritizes date/time deadline lines over generic closing 
           return htmlRes(`<ul><li>
             <a href="${hwPath}">HW-4</a>
             <p>提交通道关闭后不再接受任何提交（不设补交）。</p>
+            <p>本次作业的布置时间是 2026/11/27，完成时间是 2026/12/06（周日）。</p>
             <p>2026/12/07（周一）05:00 （24 小时制）是本次作业的最后提交时限。</p>
           </li></ul>`);
         }
@@ -597,6 +598,9 @@ test('listAssignments prioritizes date/time deadline lines over generic closing 
   const bb = createBb({ withSchoolContext: async (cb) => cb(context) });
   const checked = await bb.listAssignments({ courseId: COURSE, checkStatus: true });
   assert.equal(checked.assignments.length, 1);
-  assert.match(checked.assignments[0].dueText[0], /2026/);
+  assert.match(checked.assignments[0].dueText[0], /2026年12月7日|最后提交时限/);
   assert.equal(checked.assignments[0].dueAt, '2026-12-07T05:00:00+08:00');
+  const unchecked = await bb.listAssignments({ courseId: COURSE, checkStatus: false });
+  assert.match(unchecked.assignments[0].dueText[0], /最后提交时限/);
+  assert.match(unchecked.assignments[0].dueText[1], /完成时间/);
 });

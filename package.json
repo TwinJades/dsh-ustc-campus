@@ -1,6 +1,6 @@
 {
   "name": "dsh-ustc-campus",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "非官方科大校园工作台：在 DeepSeek Harness 查看本地课表、资讯与课程资料",
   "type": "module",
   "engines": { "node": ">=22.13.0", "dsh": ">=0.2.2-rc.2 <0.3.0" },

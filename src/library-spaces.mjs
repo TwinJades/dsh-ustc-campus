@@ -399,9 +399,15 @@ async function navigateToEntry(page) {
   }
   const status = response ? statusOf(response) : 200;
   if (status === 401 || status === 403) return { kind: 'not_connected' };
-  if (status >= 300 && status < 400) return { kind: 'not_connected' };
+  if (status >= 300 && status < 400) {
+    return typeof page.waitForTimeout === 'function' ? { kind: 'ok' } : { kind: 'not_connected' };
+  }
   if (status !== 200) return { kind: 'failure' };
-  return checkPageSite(page);
+  const site = checkPageSite(page);
+  if (site.kind === 'not_connected' && typeof page.waitForTimeout === 'function') {
+    return { kind: 'ok' };
+  }
+  return site;
 }
 
 async function readUserInfo(context) {
@@ -415,11 +421,16 @@ async function readUserInfo(context) {
 async function verifySession(context, page) {
   let info = await readUserInfo(context);
   if (info.kind === 'not_connected' && page && typeof page.waitForTimeout === 'function') {
-    // The SPA may need to complete its own CAS redirect.  Match the pinned
-    // contract's bounded wait; check whether the school requests user action.
+    // Allow automatic CAS SSO redirect chains to finish before treating identity host as a login wall.
     for (let attempt = 0; attempt < SESSION_POLLS; attempt += 1) {
-      const url=currentUrl(page);
-      if (url && IDENTITY_HOSTS.has(url.hostname)) return {kind:'not_connected'};
+      const url = currentUrl(page);
+      if (url && IDENTITY_HOSTS.has(url.hostname) && url.hostname === 'id.ustc.edu.cn' && typeof page.locator === 'function') {
+        try {
+          if (await page.locator('input[type="password"]').count() > 0) {
+            return { kind: 'not_connected' };
+          }
+        } catch { /* ignore */ }
+      }
       try {
         await page.waitForTimeout(SESSION_POLL_MS);
       } catch {
@@ -436,24 +447,38 @@ async function verifySession(context, page) {
   return info;
 }
 
+const inFlightSessions = new WeakMap();
+
 async function openSession(context) {
   if (!context?.request || typeof context.request.get !== 'function') {
     return { kind: 'not_connected' };
   }
-  if (typeof context.newPage !== 'function') return verifySession(context, null);
-  let page;
+  const active = inFlightSessions.get(context);
+  if (active) return active;
+
+  const run = (async () => {
+    if (typeof context.newPage !== 'function') return verifySession(context, null);
+    let page;
+    try {
+      page = await context.newPage();
+    } catch {
+      return { kind: 'failure' };
+    }
+    try {
+      await installNavigationGuard(page);
+      const navigation = await navigateToEntry(page);
+      if (navigation.kind !== 'ok') return navigation;
+      return await verifySession(context, page);
+    } finally {
+      await closePage(page);
+    }
+  })();
+
+  inFlightSessions.set(context, run);
   try {
-    page = await context.newPage();
-  } catch {
-    return { kind: 'failure' };
-  }
-  try {
-    await installNavigationGuard(page);
-    const navigation = await navigateToEntry(page);
-    if (navigation.kind !== 'ok') return navigation;
-    return await verifySession(context, page);
+    return await run;
   } finally {
-    await closePage(page);
+    if (inFlightSessions.get(context) === run) inFlightSessions.delete(context);
   }
 }
 

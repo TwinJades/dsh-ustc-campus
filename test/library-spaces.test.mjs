@@ -745,3 +745,49 @@ test('ruleSummary explains openState 0 and earliestResvTime 2880 clearly', async
     '起止时间粒度 30 分钟'
   ]);
 });
+
+test('openSession coalesces concurrent callers and allows an in-flight SSO redirect to settle', async () => {
+  let infoCalls = 0;
+  let newPageCalls = 0;
+  let settled = false;
+  let urlNow = 'https://passport.ustc.edu.cn/login?service=x';
+  const fakePage = {
+    url: () => urlNow,
+    async goto() {},
+    async route() {},
+    async waitForTimeout() {
+      settled = true;
+      urlNow = 'https://ic.lib.ustc.edu.cn/';
+    },
+    async close() {}
+  };
+  const context = {
+    async newPage() {
+      newPageCalls += 1;
+      return fakePage;
+    },
+    request: {
+      async get(rawUrl) {
+        const parsed = new URL(rawUrl);
+        if (parsed.pathname === '/ic-web/auth/userInfo') {
+          infoCalls += 1;
+          return settled
+            ? json({ code: 0, data: { logonName: PRIVATE } })
+            : json({ code: 300, data: null });
+        }
+        if (parsed.pathname === '/ic-web/roomMenu') return json({ code: 0, data: MENU_ROWS });
+        if (parsed.pathname === '/ic-web/reserve') return json({ code: 0, count: 1, data: [{ devId: 101, devName: '101', kindId: 1 }] });
+        assert.fail(`unexpected request ${rawUrl}`);
+      }
+    }
+  };
+  const spaces = reader(context);
+  const [cats, avail] = await Promise.all([
+    spaces.categories(),
+    spaces.availability({ date: '2026-12-04', kindId: 1 })
+  ]);
+  assert.equal(cats.state, 'ok');
+  assert.equal(avail.state, 'ok');
+  assert.equal(newPageCalls, 1);
+  assert.ok(infoCalls >= 2);
+});

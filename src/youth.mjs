@@ -1043,29 +1043,38 @@ export async function readYouthCredits({
     context,
     session.token,
     'scVolunteerService/scVolunteerService/list',
-    { pageNo, pageSize: size },
+    { pageNo, pageSize: size, userId },
     opts
   );
   const statusDict = { '0': '待处理', '1': '已转化', '2': '入学前' };
   let attendance = [];
   let attendanceState = 'unavailable';
   let attendanceTotal = 0;
+  let attendanceNote = null;
   if (attendanceRes.kind === 'ok' && Array.isArray(attendanceRes.value.records)) {
-    attendanceTotal = intOrNull(attendanceRes.value.total) ?? attendanceRes.value.records.length;
-    attendance = attendanceRes.value.records.slice(0, size).map((rec) => {
-      const itemName = cleanText(rec?.itemName, 200);
-      if (!itemName) return null;
-      const dt = rec?.dataType == null ? '' : String(rec.dataType);
-      return {
-        id: cleanId(rec?.id) || null,
-        itemName,
-        signInTime: cleanText(rec?.signInTime, 32) || null,
-        signOutTime: cleanText(rec?.signOutTime, 32) || null,
-        createTime: cleanText(rec?.createTime, 32) || null,
-        conversionStatus: statusDict[dt] ?? (cleanText(dt, 20) || null)
-      };
-    }).filter(Boolean);
-    attendanceState = attendance.length > 0 ? 'ok' : 'empty';
+    const rawTotal = intOrNull(attendanceRes.value.total) ?? attendanceRes.value.records.length;
+    if (rawTotal > 1000) {
+      attendanceState = 'unavailable';
+      attendanceTotal = 0;
+      attendance = [];
+      attendanceNote = '志愿签到接口返回全站记录，已忽略非本人数据。';
+    } else {
+      attendanceTotal = rawTotal;
+      attendance = attendanceRes.value.records.slice(0, size).map((rec) => {
+        const itemName = cleanText(rec?.itemName, 200);
+        if (!itemName) return null;
+        const dt = rec?.dataType == null ? '' : String(rec.dataType);
+        return {
+          id: cleanId(rec?.id) || null,
+          itemName,
+          signInTime: cleanText(rec?.signInTime, 32) || null,
+          signOutTime: cleanText(rec?.signOutTime, 32) || null,
+          createTime: cleanText(rec?.createTime, 32) || null,
+          conversionStatus: statusDict[dt] ?? (cleanText(dt, 20) || null)
+        };
+      }).filter(Boolean);
+      attendanceState = attendance.length > 0 ? 'ok' : 'empty';
+    }
   }
 
   const totalHours = Math.round(Object.values(moduleHours).reduce((sum, val) => sum + val, 0) * 100) / 100;
@@ -1086,6 +1095,7 @@ export async function readYouthCredits({
     attendancePageSize: size,
     attendanceTotal,
     attendanceRecords: attendance,
+    ...(attendanceNote ? { attendanceNote } : {}),
     officialPortalUrl: YOUTH_ENROLLED_URL,
     untrustedContent: true
   };
