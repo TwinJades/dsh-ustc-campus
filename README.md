@@ -8,8 +8,8 @@
 
 ## 安装与卸载
 
-1. 从 [Releases](https://github.com/TwinJades/dsh-ustc-campus/releases) 下载插件包（`.tgz`），不要使用 GitHub 自动生成的源码 ZIP。
-2. 在桌面端侧栏进入「插件」→「添加插件」，填入 `.tgz` 文件的完整路径并安装启用。
+1. 在 DeepSeek Harness 桌面端侧栏进入「插件」→「添加插件」，直接输入包名 `dsh-ustc-campus` 安装并启用。
+2. 如需离线安装，也可从 [Releases](https://github.com/TwinJades/dsh-ustc-campus/releases) 下载 `.tgz` 安装包（不要使用 GitHub 自动生成的源码 ZIP），在「添加插件」中填入该 `.tgz` 文件的完整路径。
 3. 安装后从侧栏打开「校园」即可使用。若使用多个桌面端或独立配置目录，需分别安装。
 
 卸载时在「插件」页点击「卸载」。如需一并移除已保存的学校凭据，请在卸载前先在校园页右上角点击「退出此插件的学校账号」；本地导入课表、日程和缓存位于当前配置目录下的 `ustc-campus` 与 `ustc-campus-mcp`，可按需自行清理。

@@ -1,7 +1,10 @@
 {
   "name": "dsh-ustc-campus",
   "version": "0.2.14",
-  "description": "非官方科大校园工作台：在 DeepSeek Harness 查看本地课表、资讯与课程资料",
+  "description": "非官方科大校园工作台：在 DeepSeek Harness 中查询课表、作业、二课、图书馆与校园班车",
+  "homepage": "https://github.com/TwinJades/dsh-ustc-campus#readme",
+  "bugs": { "url": "https://github.com/TwinJades/dsh-ustc-campus/issues" },
+  "repository": { "type": "git", "url": "git+https://github.com/TwinJades/dsh-ustc-campus.git" },
   "type": "module",
   "engines": { "node": ">=22.13.0", "dsh": ">=0.2.2-rc.2 <0.3.0" },
   "exports": { ".": "./src/host.mjs", "./tools": "./src/tools.mjs", "./mcp-host": "./src/mcp-host.mjs", "./client": "./dist/client.js", "./package.json": "./package.json" },
@@ -12,6 +15,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepublishOnly": "npm run build",
     "test:campus": "node --test test/*.test.mjs",
     "smoke:upstreams": "node scripts/upstreams.mjs"
   },
