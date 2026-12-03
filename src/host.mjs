@@ -4,11 +4,13 @@ import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
 import { createYouth } from './youth.mjs';
+import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
 import { createBbActions, openBbSession } from './bb-actions.mjs';
 import { createGrades, GradesError } from './grades.mjs';
 import { createLibrarySpaces } from './library-spaces.mjs';
 import { createLibraryBooking } from './library-booking.mjs';
+import { createHsLibrary } from './hs-library.mjs';
 import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
@@ -54,9 +56,11 @@ export function apply(ctx) {
   const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
+  const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
   const grades = createGrades({withSchoolContext:school.withSchoolContext});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
+  const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
   const exams = createExams({withSchoolContext:school.withSchoolContext});
   const transit = createCampusTransit();
   const libraryApprovals = new Map();
@@ -72,6 +76,7 @@ export function apply(ctx) {
     youthWeeks.clear();
     bbActions.clear();
     libraryApprovals.clear();
+    hsLibrary.clear();
   }
   function youthAgenda(from, through, refresh=false) {
     const key = `${from}/${through}`;
@@ -228,11 +233,27 @@ export function apply(ctx) {
   }
   ctx.provide('ustcCampus', campus);
   ctx.provide('ustcSchool', school);
-  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,request:bbActions.request,status:bbActions.status,
+  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
     confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal]))});
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking',{prepare:prepareBooking,status:bookingStatus,reservations,confirm:confirmBooking});
+  ctx.provide('ustcHsLibrary', {
+    categories: hsLibrary.categories,
+    availability: hsLibrary.availability,
+    reservations: hsLibrary.reservations,
+    prepareBooking: hsLibrary.prepareBooking,
+    prepareCancel: hsLibrary.prepareCancel,
+    status: hsLibrary.status,
+    confirm: (data, approve, signal) => hsLibrary.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal]))
+  });
+  ctx.provide('ustcYouth', youth);
+  ctx.provide('ustcYouthActions', {
+    prepareEnroll: youthActions.prepareEnroll,
+    prepareCancel: youthActions.prepareCancel,
+    status: youthActions.status,
+    confirm: (data, approve, signal) => youthActions.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal]))
+  });
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => { accountSignal.abort(); campus.close(); await school.close(); });

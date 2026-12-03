@@ -68,7 +68,7 @@ const MESSAGES = Object.freeze({
   failure: '未能读取学习空间平台，请稍后重试。',
   invalidArguments: '请提供有效的 YYYY-MM-DD 日期、分类 kindId、页码和每页数量。',
   unknownKind: '请先调用 categories() 并使用当前列表中的 kindId。',
-  occupancy: '占用与开放信息只代表查询时刻；空占用列表不能单独证明可预约，查询不占位。'
+  occupancy: '当前为查询时刻的开放与占用快照（查询不占位），可约性请结合开放状态与预约规则判断。'
 });
 
 function resultForCategories(state, items = [], complete = false, reason = null, message = null) {
@@ -491,6 +491,36 @@ function mapRules(value) {
   return rules;
 }
 
+function summarizeSpaceRules({ openStart, openEnd, openTimes, openState, rules }) {
+  const notes = [];
+  if (
+    openState === 0
+    || (openStart === '00:00' && openEnd === '00:00' && (!openTimes || openTimes.length === 0))
+  ) {
+    notes.push('当天开放时段为空或 openState 为 0，可能未开放预约，请以官方页面为准');
+  }
+  if (rules) {
+    if (typeof rules.minResvTime === 'number' || typeof rules.maxResvTime === 'number') {
+      const min = typeof rules.minResvTime === 'number' ? rules.minResvTime : null;
+      const max = typeof rules.maxResvTime === 'number' ? rules.maxResvTime : null;
+      if (min !== null && max !== null) notes.push(`单次预约时长 ${min}–${max} 分钟`);
+      else if (min !== null) notes.push(`单次至少预约 ${min} 分钟`);
+      else if (max !== null) notes.push(`单次最多预约 ${max} 分钟`);
+    }
+    if (typeof rules.earliestResvTime === 'number' && rules.earliestResvTime > 0) {
+      const hours = Number((rules.earliestResvTime / 60).toFixed(1));
+      notes.push(`最多可提前 ${rules.earliestResvTime} 分钟（约 ${hours} 小时）预约`);
+    }
+    if (typeof rules.latestResvTime === 'number' && rules.latestResvTime > 0) {
+      notes.push(`最晚须在开始前 ${rules.latestResvTime} 分钟预约`);
+    }
+    if (typeof rules.timeInterval === 'number' && rules.timeInterval > 0) {
+      notes.push(`起止时间粒度 ${rules.timeInterval} 分钟`);
+    }
+  }
+  return notes;
+}
+
 function mapSpace(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const devId = positiveInteger(value.devId, Number.MAX_SAFE_INTEGER);
@@ -503,6 +533,11 @@ function mapSpace(value) {
   const occupied = rawReservations === null
     ? []
     : rawReservations.map(mapOccupied).filter((entry) => entry !== null);
+  const openStart = cleanText(value.openStart, 40) || null;
+  const openEnd = cleanText(value.openEnd, 40) || null;
+  const openTimes = times(value.openTimes);
+  const openState = scalar(value.openState, 40);
+  const rules = mapRules(value.resvRule);
   return {
     devId,
     devName,
@@ -511,15 +546,16 @@ function mapSpace(value) {
     labName: cleanText(value.labName, 120),
     minUser: nonNegativeInteger(value.minUser, 100_000),
     maxUser: nonNegativeInteger(value.maxUser, 100_000),
-    openStart: cleanText(value.openStart, 40) || null,
-    openEnd: cleanText(value.openEnd, 40) || null,
-    openTimes: times(value.openTimes),
-    openState: scalar(value.openState, 40),
+    openStart,
+    openEnd,
+    openTimes,
+    openState,
     devStatus: scalar(value.devStatus, 40),
     onlyView: scalar(value.onlyView, 40),
     occupancyKnown: rawReservations !== null && occupied.length === resvInfo.length,
     occupied,
-    rules: mapRules(value.resvRule)
+    rules,
+    ruleSummary: summarizeSpaceRules({ openStart, openEnd, openTimes, openState, rules })
   };
 }
 

@@ -382,12 +382,18 @@ test('availability maps occupancy, rules and opening data while dropping other p
       latestResvTime: 24,
       cancelTime: 30,
       timeInterval: 30
-    }
+    },
+    ruleSummary: [
+      '单次预约时长 60–240 分钟',
+      '最晚须在开始前 24 分钟预约',
+      '起止时间粒度 30 分钟'
+    ]
   });
   assert.equal(output.items[1].occupancyKnown, false);
   assert.deepEqual(output.items[1].occupied, []);
   assert.equal(Object.hasOwn(output.items[1], 'available'), false);
   assert.equal(output.items[1].rules, null);
+  assert.deepEqual(output.items[1].ruleSummary, []);
 
   assert.doesNotMatch(JSON.stringify(output), /must-not-leak/);
 
@@ -710,4 +716,32 @@ test('the next page is not advertised beyond the bounded page range', async () =
 test('createLibrarySpaces requires a school accessor', () => {
   assert.throws(() => createLibrarySpaces({}), TypeError);
   assert.throws(() => createLibrarySpaces(), TypeError);
+});
+
+test('ruleSummary explains openState 0 and earliestResvTime 2880 clearly', async () => {
+  const reserve = {
+    code: 0,
+    count: 1,
+    data: [
+      {
+        devId: 109,
+        devName: '研讨间 X',
+        kindId: 1,
+        openStart: '00:00',
+        openEnd: '00:00',
+        openTimes: [],
+        openState: 0,
+        resvInfo: [],
+        resvRule: { minResvTime: 30, maxResvTime: 240, earliestResvTime: 2880, latestResvTime: 0, timeInterval: 30 }
+      }
+    ]
+  };
+  const { context } = contextWith(siteHandler({ reserve }));
+  const output = await reader(context).availability({ date: '2026-12-04', kindId: 1 });
+  assert.deepEqual(output.items[0].ruleSummary, [
+    '当天开放时段为空或 openState 为 0，可能未开放预约，请以官方页面为准',
+    '单次预约时长 30–240 分钟',
+    '最多可提前 2880 分钟（约 48 小时）预约',
+    '起止时间粒度 30 分钟'
+  ]);
 });

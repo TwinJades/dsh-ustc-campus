@@ -111,6 +111,9 @@ function fakeContext(dir, summary, extra = {}) {
       ustcGrades: extra.grades,
       ustcLibrarySpaces: extra.library,
       ustcLibraryBooking: extra.libraryBooking,
+      ustcHsLibrary: extra.hsLibrary,
+      ustcYouth: extra.youth,
+      ustcYouthActions: extra.youthActions,
       ustcExams: extra.exams,
       ustcTransit: extra.transit,
       effect(fn) {
@@ -223,18 +226,29 @@ test('school status exposes only fixed safe keys and never timetable fields', as
 test('BB MCP can request an owner review but cannot submit or select local files', async t => {
   const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
   const calls=[];
+  const listCalls=[];
+  const inspectCalls=[];
   let status='uncertain';
   const assignment={title:'合成作业',reviewUrl:'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'};
   const entry=await registrationFor(t,async()=>null,{bb:{
     listCourses:async()=>({courses:[{id:'_1_1',title:'合成课程'}]}),
-    listAssignments:async()=>({assignments:[]}),
+    listAssignments:async args=>{listCalls.push(args);return {courseId:args.courseId,assignments:[{contentId:'_2_1',submissionState:args.checkStatus?'not_submitted':'not_checked'}]};},
+    inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
     request:async args=>{calls.push(args);return {id,assignment,preparation:calls.length===1?null:{state:status}};},
     status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
   assert(names.includes('bb_request_submission'));
+  assert(names.includes('bb_inspect_assignment'));
   assert(!names.includes('bb_submit_assignment'));
+  const listed=parseText(await client.callTool({name:'bb_list_assignments',arguments:{courseId:'_1_1',checkStatus:true}}));
+  assert.equal(listed.assignments[0].submissionState,'not_submitted');
+  assert.deepEqual(listCalls,[{courseId:'_1_1',checkStatus:true}]);
+  const inspected=parseText(await client.callTool({name:'bb_inspect_assignment',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
+  assert.equal(inspected.submissionState,'not_submitted');
+  assert.equal(inspected.review.url,assignment.reviewUrl);
+  assert.deepEqual(inspectCalls,[{courseId:'_1_1',contentId:'_2_1',includeAttachmentNames:false}]);
   const reply=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
   assert.equal(reply.id,id);assert.equal(reply.preparation,null);
   assert.equal(reply.state,'awaiting_materials');
@@ -336,6 +350,92 @@ test('exam and shuttle tools preserve source scope without private fields or a g
   assert.equal(ordinary.schedules.holiday.departures[0].time,'11:00');
   const explicit=parseText(await client.callTool({name:'campus_shuttle',arguments:{...trip,scheduleType:'workday'}}));
   assert.equal(explicit.departures[0].time,'09:00');
+  const gaoxin=parseText(await client.callTool({name:'campus_shuttle',arguments:{fromCampus:'中区',toCampus:'高新园区',date,scheduleType:'workday'}}));
+  assert.equal(gaoxin.departures[0].time,'09:00');
+  const taihu=parseText(await client.callTool({name:'campus_shuttle',arguments:{fromCampus:'东区',toCampus:'太湖路园区',date,scheduleType:'workday'}}));
+  assert.equal(taihu.departures[0].time,'09:00');
+});
+
+test('youth MCP tools expose reads and preparation only without direct submit', async t => {
+  const planId = '11111111-2222-4333-8444-555555555555';
+  const entry = await registrationFor(t, async () => null, {
+    youth: {
+      listActivities: async ({ mode, keyword }) => ({ state: 'ok', mode, items: [{ id: 'act1', title: keyword || '活动一' }] }),
+      getActivityDetail: async ({ itemId }) => ({ state: 'ok', id: itemId, title: '活动一', signInRequired: true }),
+      readCredits: async () => ({ state: 'ok', sumScore: 5.5, moduleHours: { 智: 2 }, attendanceRecords: [] })
+    },
+    youthActions: {
+      prepareEnroll: async ({ itemId }) => ({ state: 'ready', planId, action: 'enroll', requestSent: false, plan: { itemId } }),
+      prepareCancel: async ({ itemId }) => ({ state: 'ready', planId, action: 'cancel', requestSent: false, plan: { itemId } }),
+      status: async () => ({ state: 'verified', planId, action: 'enroll', requestSent: true })
+    }
+  });
+  const client = await connect(t, entry);
+  const names = (await client.listTools()).tools.map((x) => x.name);
+  for (const expected of ['youth_list_activities', 'youth_activity_detail', 'youth_credits_attendance', 'youth_request_enroll', 'youth_request_cancel', 'youth_action_status']) {
+    assert(names.includes(expected), `missing ${expected}`);
+  }
+  assert(!names.includes('campus_submit_youth_action'), 'DSH-only submit tool must not be exposed via MCP');
+
+  const list = parseText(await client.callTool({ name: 'youth_list_activities', arguments: { mode: 'enrolling', keyword: '宣介' } }));
+  assert.equal(list.items[0].title, '宣介');
+  assert.match(list.review.url, /young\.ustc\.edu\.cn/);
+
+  const detail = parseText(await client.callTool({ name: 'youth_activity_detail', arguments: { itemId: 'act1' } }));
+  assert.equal(detail.signInRequired, true);
+
+  const credits = parseText(await client.callTool({ name: 'youth_credits_attendance', arguments: {} }));
+  assert.equal(credits.sumScore, 5.5);
+
+  const enrollDraft = parseText(await client.callTool({ name: 'youth_request_enroll', arguments: { itemId: 'act1' } }));
+  assert.equal(enrollDraft.requestSent, false);
+  assert.equal(enrollDraft.planId, planId);
+
+  const cancelDraft = parseText(await client.callTool({ name: 'youth_request_cancel', arguments: { itemId: 'act1' } }));
+  assert.equal(cancelDraft.action, 'cancel');
+
+  const checked = parseText(await client.callTool({ name: 'youth_action_status', arguments: { planId } }));
+  assert.equal(checked.state, 'verified');
+});
+
+test('high-tech campus library MCP tools expose reads and preparation only without direct submit', async t => {
+  const planId = '22222222-3333-4444-8555-666666666666';
+  const entry = await registrationFor(t, async () => null, {
+    hsLibrary: {
+      categories: async () => ({ state: 'ok', campus: '高新园区图书馆', groups: [{ groupId: 1, name: '学习空间', partitions: [{ partitionId: 38, name: '单人研讨室' }] }] }),
+      availability: async ({ groupId, partitionId, date }) => ({ state: 'ok', campus: '高新园区图书馆', groupId, partitionId, date, ruleSummary: '开放时段 07:00–23:00', rooms: [{ resId: 875, name: '510B', availableForSlot: true }] }),
+      reservations: async () => ({ state: 'ok', campus: '高新园区图书馆', items: [{ appointmentId: 9001, resourceName: '510B', stateText: '预约成功', cancellable: true }], total: 1 }),
+      prepareBooking: async ({ resId, date, startTime, endTime }) => ({ state: 'ready', campus: '高新园区图书馆', planId, action: 'book', requestSent: false, plan: { resId, date, startTime, endTime } }),
+      prepareCancel: async ({ appointmentId }) => ({ state: 'ready', campus: '高新园区图书馆', planId, action: 'cancel', requestSent: false, plan: { appointmentId } }),
+      status: async () => ({ state: 'verified', campus: '高新园区图书馆', planId, action: 'book', requestSent: true })
+    }
+  });
+  const client = await connect(t, entry);
+  const names = (await client.listTools()).tools.map((x) => x.name);
+  for (const expected of ['hs_library_categories', 'hs_library_availability', 'hs_library_my_reservations', 'hs_library_request_booking', 'hs_library_request_cancel', 'hs_library_booking_status']) {
+    assert(names.includes(expected), `missing ${expected}`);
+  }
+  assert(!names.includes('campus_submit_hs_library'), 'DSH-only submit tool must not be exposed via MCP');
+
+  const cats = parseText(await client.callTool({ name: 'hs_library_categories', arguments: {} }));
+  assert.equal(cats.groups[0].name, '学习空间');
+  assert.match(cats.review.url, /hs\.lib\.ustc\.edu\.cn/);
+
+  const avail = parseText(await client.callTool({ name: 'hs_library_availability', arguments: { groupId: 1, partitionId: 38, date: '2026-12-03', startTime: '14:00', endTime: '16:00' } }));
+  assert.equal(avail.rooms[0].name, '510B');
+
+  const mine = parseText(await client.callTool({ name: 'hs_library_my_reservations', arguments: {} }));
+  assert.equal(mine.items[0].appointmentId, 9001);
+
+  const bookDraft = parseText(await client.callTool({ name: 'hs_library_request_booking', arguments: { groupId: 1, partitionId: 38, resId: 875, date: '2026-12-03', startTime: '14:00', endTime: '16:00' } }));
+  assert.equal(bookDraft.requestSent, false);
+  assert.equal(bookDraft.planId, planId);
+
+  const cancelDraft = parseText(await client.callTool({ name: 'hs_library_request_cancel', arguments: { appointmentId: 9001 } }));
+  assert.equal(cancelDraft.action, 'cancel');
+
+  const checked = parseText(await client.callTool({ name: 'hs_library_booking_status', arguments: { planId } }));
+  assert.equal(checked.state, 'verified');
 });
 
 test('school status degrades to a fixed unavailable/error status without leaking details', async (t) => {

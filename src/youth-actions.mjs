@@ -1,0 +1,554 @@
+/**
+ * Owner-confirmed second-classroom (二课) enrollment and cancellation actions.
+ *
+ * Follows the same fail-closed prepare -> confirm -> official-readback
+ * contract as `library-booking.mjs`:
+ *   1. `prepareEnroll` / `prepareCancel` verify upstream eligibility and freeze
+ *      a single plan with a SHA-256 digest bound to the preparing context.
+ *   2. `confirm` displays the frozen details in the main conversation via
+ *      `approve(operation, details, signal)` and sends at most ONE POST.
+ *   3. After POST, read-only verification checks both `scParticipateItem/list`
+ *      and `scItem/queryById` (retrying only the read-only check when the
+ *      upstream async queue is still settling).
+ *   4. `status` is strictly read-only and never re-sends a POST.
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
+import { approvalFailure, approvalText } from './approval.mjs';
+import { YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
+import {
+  cleanId,
+  cleanText,
+  deriveCancelPolicy,
+  formatEnrollmentRatio,
+  intOrNull,
+  localTime,
+  locationOf,
+  notConnectedError,
+  obtainYouthSession,
+  registration,
+  youthPost,
+  youthQuery
+} from './youth.mjs';
+
+const PLAN_TTL_MS = 15 * 60_000;
+const MAX_PLANS = 32;
+const DEFAULT_VERIFY_ATTEMPTS = 3;
+const DEFAULT_VERIFY_DELAY_MS = 800;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function digestOf(value) {
+  return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
+}
+
+function sleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function findInOwnList(context, token, itemId, opts) {
+  const maxPages = 10;
+  const pageSize = 100;
+  for (let pageNo = 1; pageNo <= maxPages; pageNo += 1) {
+    const res = await youthQuery(
+      context,
+      token,
+      'item/scParticipateItem/list',
+      { queryCatelog: 0, pageNo, pageSize },
+      opts
+    );
+    if (res.kind !== 'ok') return { kind: res.kind };
+    const records = Array.isArray(res.value.records) ? res.value.records : null;
+    if (!records) return { kind: 'failure' };
+    const hit = records.find((row) => cleanId(row?.id ?? row?.itemId) === itemId);
+    if (hit) return { kind: 'ok', found: true, record: hit };
+    const total = Number(res.value.total);
+    if (!Number.isFinite(total) || pageNo * pageSize >= total || records.length === 0) {
+      return { kind: 'ok', found: false, record: null };
+    }
+  }
+  return { kind: 'failure' };
+}
+
+async function readItemState(context, token, itemId, opts) {
+  const detailRes = await youthQuery(context, token, 'item/scItem/queryById', { id: itemId }, opts);
+  if (detailRes.kind !== 'ok') return { kind: detailRes.kind };
+  const ownRes = await findInOwnList(context, token, itemId, opts);
+  if (ownRes.kind !== 'ok') return { kind: ownRes.kind };
+  return { kind: 'ok', detail: detailRes.value, ownFound: ownRes.found, ownRecord: ownRes.record };
+}
+
+function summarizePlanContent(action, itemId, detail) {
+  const enrolledCount = intOrNull(detail.applyNum);
+  const capacity = intOrNull(detail.peopleNum);
+  return {
+    version: 1,
+    action,
+    itemId,
+    title: cleanText(detail.itemName ?? detail.title, 200),
+    organizer: cleanText(detail.businessDeptName ?? detail.bussinessDeptName ?? detail.businessDeptId_dictText, 120) || null,
+    module: cleanText(detail.moduleName ?? detail.module_dictText, 80) || null,
+    holdStart: cleanText(detail.st ?? detail.startTime, 32) || null,
+    holdEnd: cleanText(detail.et ?? detail.endTime, 32) || null,
+    location: locationOf(detail) || null,
+    hours: detail.validHour ?? detail.serviceHour ?? null,
+    enrolledCount,
+    capacity,
+    enrollmentRatio: formatEnrollmentRatio(enrolledCount, capacity)
+  };
+}
+
+function formatApprovalDetails(plan) {
+  const c = plan.content;
+  const actionLabel = c.action === 'enroll' ? '报名二课活动' : '取消二课活动报名';
+  const timeText = c.holdStart && c.holdEnd
+    ? `${c.holdStart} 至 ${c.holdEnd}`
+    : (c.holdStart || '以官方详情页为准');
+  const lines = [
+    `操作：${actionLabel}`,
+    `活动：${approvalText(c.title)}`,
+    `活动编号：${c.itemId}`,
+    `组织方：${approvalText(c.organizer || '未提供')}`,
+    `举办时间：${approvalText(timeText)}`,
+    `地点：${approvalText(c.location || '以官方详情页为准')}`
+  ];
+  if (c.enrollmentRatio) {
+    lines.push(`报名人数：${c.enrollmentRatio}`);
+  }
+  return lines.join('\n');
+}
+
+export function createYouthActions({
+  withSchoolContext,
+  now = Date.now,
+  requestTimeoutMs = 20_000,
+  verifyAttempts = DEFAULT_VERIFY_ATTEMPTS,
+  verifyDelayMs = DEFAULT_VERIFY_DELAY_MS
+} = {}) {
+  if (typeof withSchoolContext !== 'function') {
+    throw new TypeError('withSchoolContext must be a function');
+  }
+
+  const plans = new Map();
+  const clockMs = () => (typeof now === 'function' ? Number(now()) : Date.now());
+
+  function pruneExpired() {
+    const t = clockMs();
+    for (const [id, plan] of plans) {
+      if (plan.state === 'ready' && plan.expiresAt <= t) {
+        plan.state = 'expired';
+      }
+      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain') {
+        plans.delete(id);
+      }
+    }
+  }
+
+  function view(plan, extra = {}) {
+    return {
+      state: plan.state,
+      planId: plan.planId,
+      action: plan.content.action,
+      requestSent: plan.requestSent,
+      accepted: plan.accepted,
+      plan: {
+        ...plan.content,
+        preparedAt: plan.preparedAt,
+        expiresAt: plan.expiresAt
+      },
+      review: YOUTH_ENROLLED_LINK,
+      ...(plan.reason ? { reason: plan.reason } : {}),
+      ...(plan.message ? { message: plan.message } : {}),
+      untrustedContent: true,
+      ...extra
+    };
+  }
+
+  async function runWithContext(fn) {
+    try {
+      return await withSchoolContext(async (context) => {
+        if (!context) return { kind: 'not_connected' };
+        return fn(context);
+      });
+    } catch (error) {
+      return { kind: notConnectedError(error) ? 'not_connected' : 'failure' };
+    }
+  }
+
+  function validateEnrollEligibility(detail, ownFound, tNow) {
+    if (String(detail.itemCategory) === '1') {
+      return { ok: false, state: 'series_parent', message: '该条目为系列项目，请先用 youth_activity_detail 查看并选择具体子活动 ID。' };
+    }
+    if (Number(detail.marathon) === 1 || String(detail.needSignInfo) === '1') {
+      return {
+        ok: false,
+        state: 'requires_portal_form',
+        message: '该活动需要填写额外报名表单或马拉松参赛资料，请前往青春科大官网手动填写提交。',
+        review: YOUTH_PORTAL_LINK
+      };
+    }
+    const reg = registration(detail);
+    if (reg === true || ownFound) {
+      return { ok: false, state: 'already_enrolled', message: '本人已报名该活动，无需重复报名。', review: YOUTH_ENROLLED_LINK };
+    }
+    if (String(detail.examineStatus) === '-3') {
+      return { ok: false, state: 'not_eligible', message: '该活动已终止，当前不可报名。' };
+    }
+    if (detail.applyStatus != null && Number(detail.applyStatus) !== 26) {
+      return { ok: false, state: 'not_eligible', message: '该活动当前不在报名中状态，无法报名。' };
+    }
+    const applyStart = localTime(detail.applySt);
+    const applyEnd = localTime(detail.applyEt);
+    if (applyStart && tNow < applyStart.epoch) {
+      return { ok: false, state: 'not_eligible', message: '尚未到该活动的报名开始时间。' };
+    }
+    if (applyEnd && tNow >= applyEnd.epoch) {
+      return { ok: false, state: 'not_eligible', message: '该活动报名时间已截止。' };
+    }
+    const peopleNum = Number(detail.peopleNum);
+    const applyNum = Number(detail.applyNum);
+    if (Number.isFinite(peopleNum) && peopleNum > 0 && Number.isFinite(applyNum) && applyNum >= peopleNum) {
+      return { ok: false, state: 'full', message: '该活动报名人数已满。' };
+    }
+    return { ok: true };
+  }
+
+  async function prepareEnroll({ itemId } = {}) {
+    pruneExpired();
+    const id = cleanId(itemId);
+    if (!id) {
+      return { state: 'invalid', message: '请提供有效的二课活动 ID。', untrustedContent: true };
+    }
+
+    const res = await runWithContext(async (context) => {
+      const opts = { now, requestTimeoutMs };
+      const session = await obtainYouthSession(context, opts);
+      if (session.kind !== 'token') return { kind: session.kind };
+      const stateRes = await readItemState(context, session.token, id, opts);
+      if (stateRes.kind !== 'ok') return { kind: stateRes.kind };
+      const check = validateEnrollEligibility(stateRes.detail, stateRes.ownFound, clockMs());
+      if (!check.ok) return { kind: 'blocked', check };
+      return { kind: 'ok', context, detail: stateRes.detail };
+    });
+
+    if (res.kind === 'not_connected') {
+      return { state: 'not_connected', message: '请先登录学校账号后再准备二课报名。', untrustedContent: true };
+    }
+    if (res.kind === 'failure') {
+      return { state: 'failure', message: '未能核实该二课活动信息，请稍后重试。', untrustedContent: true };
+    }
+    if (res.kind === 'blocked') {
+      return {
+        state: res.check.state,
+        itemId: id,
+        requestSent: false,
+        message: res.check.message,
+        review: res.check.review ?? YOUTH_PORTAL_LINK,
+        untrustedContent: true
+      };
+    }
+
+    const content = summarizePlanContent('enroll', id, res.detail);
+    if (!content.title) {
+      return { state: 'failure', message: '活动标题缺失，无法准备报名计划。', untrustedContent: true };
+    }
+    const t = clockMs();
+    const plan = {
+      planId: randomUUID(),
+      state: 'ready',
+      content,
+      digest: digestOf(content),
+      owner: res.context,
+      requestSent: false,
+      accepted: null,
+      preparedAt: new Date(t).toISOString(),
+      expiresAt: t + PLAN_TTL_MS,
+      busy: false,
+      reason: null,
+      message: '二课报名计划已准备，尚未提交。请在本对话确认后执行报名。'
+    };
+    plans.set(plan.planId, plan);
+    return view(plan);
+  }
+
+  async function prepareCancel({ itemId } = {}) {
+    pruneExpired();
+    const id = cleanId(itemId);
+    if (!id) {
+      return { state: 'invalid', message: '请提供有效的二课活动 ID。', untrustedContent: true };
+    }
+
+    const res = await runWithContext(async (context) => {
+      const opts = { now, requestTimeoutMs };
+      const session = await obtainYouthSession(context, opts);
+      if (session.kind !== 'token') return { kind: session.kind };
+      const stateRes = await readItemState(context, session.token, id, opts);
+      if (stateRes.kind !== 'ok') return { kind: stateRes.kind };
+      const reg = registration(stateRes.detail);
+      if (!stateRes.ownFound && reg !== true) {
+        return { kind: 'blocked', state: 'not_enrolled', message: '当前账号未报名该活动，无需取消。' };
+      }
+      const policy = deriveCancelPolicy(stateRes.detail);
+      if (!policy.cancelAllowed) {
+        return { kind: 'blocked', state: 'not_cancellable', message: policy.cancelRuleNote };
+      }
+      return { kind: 'ok', context, detail: stateRes.detail };
+    });
+
+    if (res.kind === 'not_connected') {
+      return { state: 'not_connected', message: '请先登录学校账号后再准备取消报名。', untrustedContent: true };
+    }
+    if (res.kind === 'failure') {
+      return { state: 'failure', message: '未能核实该二课报名状态，请稍后重试。', untrustedContent: true };
+    }
+    if (res.kind === 'blocked') {
+      return {
+        state: res.state,
+        itemId: id,
+        requestSent: false,
+        message: res.message,
+        review: YOUTH_ENROLLED_LINK,
+        untrustedContent: true
+      };
+    }
+
+    const content = summarizePlanContent('cancel', id, res.detail);
+    const t = clockMs();
+    const plan = {
+      planId: randomUUID(),
+      state: 'ready',
+      content,
+      digest: digestOf(content),
+      owner: res.context,
+      requestSent: false,
+      accepted: null,
+      preparedAt: new Date(t).toISOString(),
+      expiresAt: t + PLAN_TTL_MS,
+      busy: false,
+      reason: null,
+      message: '二课取消报名计划已准备，尚未提交。请在本对话确认后执行取消。'
+    };
+    plans.set(plan.planId, plan);
+    return view(plan);
+  }
+
+  async function verifyOutcome(context, token, action, itemId, opts, signal) {
+    const attempts = Math.max(1, verifyAttempts);
+    for (let i = 0; i < attempts; i += 1) {
+      if (i > 0) await sleep(verifyDelayMs, signal);
+      if (signal?.aborted) break;
+      const check = await readItemState(context, token, itemId, opts);
+      if (check.kind === 'ok') {
+        const reg = registration(check.detail);
+        if (action === 'enroll' && (check.ownFound || reg === true)) {
+          return { kind: 'verified' };
+        }
+        if (action === 'cancel' && !check.ownFound && reg === false) {
+          return { kind: 'verified' };
+        }
+      }
+    }
+    return { kind: 'uncertain' };
+  }
+
+  async function confirm({ planId } = {}, approve, signal) {
+    pruneExpired();
+    if (typeof planId !== 'string' || !UUID_PATTERN.test(planId)) {
+      return { state: 'invalid', message: '请提供有效的二课操作计划编号。', untrustedContent: true };
+    }
+    const plan = plans.get(planId);
+    if (!plan) {
+      return { state: 'not_found', planId, message: '找不到此二课操作计划，或计划已过期，请重新准备。', untrustedContent: true };
+    }
+    if (plan.busy) {
+      return { state: 'busy', planId, message: '此二课请求正在处理中，请等待当前操作结束。', untrustedContent: true };
+    }
+    if (plan.state !== 'ready') {
+      return view(plan);
+    }
+    if (plan.expiresAt <= clockMs()) {
+      plan.state = 'expired';
+      plan.message = '二课操作计划已过期，请重新准备。';
+      return view(plan);
+    }
+    if (typeof approve !== 'function') {
+      return { state: 'authorization_required', planId, message: '需要在对话中明确确认后才能提交。', untrustedContent: true };
+    }
+
+    plan.busy = true;
+    try {
+      const opKey = plan.content.action === 'enroll' ? 'youth_enroll' : 'youth_cancel';
+      const decision = await approve(opKey, formatApprovalDetails(plan), signal);
+      if (signal?.aborted) {
+        return { state: 'expired', planId, requestSent: false, message: '确认已失效，没有提交。', untrustedContent: true };
+      }
+      if (decision !== 'approved') {
+        return { state: decision, planId, requestSent: false, message: approvalFailure(decision), untrustedContent: true };
+      }
+      if (plan.expiresAt <= clockMs()) {
+        plan.state = 'expired';
+        plan.message = '二课操作计划已过期，没有提交。';
+        return view(plan);
+      }
+
+      const execRes = await runWithContext(async (context) => {
+        if (context !== plan.owner) {
+          return { kind: 'state_changed', message: '学校账号或浏览器会话已变化，请重新准备。' };
+        }
+        const opts = { now, requestTimeoutMs };
+        const session = await obtainYouthSession(context, opts);
+        if (session.kind !== 'token') return { kind: session.kind };
+
+        const preflight = await readItemState(context, session.token, plan.content.itemId, opts);
+        if (preflight.kind !== 'ok') return { kind: preflight.kind };
+
+        if (plan.content.action === 'enroll') {
+          const check = validateEnrollEligibility(preflight.detail, preflight.ownFound, clockMs());
+          if (!check.ok) {
+            return { kind: 'state_changed', reason: check.state, message: check.message };
+          }
+        } else {
+          const reg = registration(preflight.detail);
+          if (!preflight.ownFound && reg !== true) {
+            return { kind: 'state_changed', reason: 'not_enrolled', message: '该活动已不在本人报名列表中，未重复取消。' };
+          }
+          const policy = deriveCancelPolicy(preflight.detail);
+          if (!policy.cancelAllowed) {
+            return { kind: 'state_changed', reason: 'not_cancellable', message: policy.cancelRuleNote };
+          }
+        }
+
+        const endpoint = plan.content.action === 'enroll'
+          ? `item/scItemRegistration/enter/${encodeURIComponent(plan.content.itemId)}`
+          : `item/scItemRegistration/cancellRegistration/${encodeURIComponent(plan.content.itemId)}`;
+
+        plan.state = 'executing';
+        plan.requestSent = true;
+        const post = await youthPost(context, session.token, endpoint, {}, opts);
+        if (post.kind === 'rejected') {
+          return { kind: 'rejected', message: post.message };
+        }
+        if (post.kind === 'not_connected' || post.kind === 'failure') {
+          return { kind: 'uncertain', accepted: null, message: '提交时会话或网络中断，请用 youth_action_status 只读核对官方状态，不要重复提交。' };
+        }
+        if (post.kind === 'uncertain') {
+          return { kind: 'uncertain', accepted: null, message: '未确认平台响应，请用 youth_action_status 只读核对官方状态，不要重复提交。' };
+        }
+
+        const verified = await verifyOutcome(context, session.token, plan.content.action, plan.content.itemId, opts, signal);
+        if (verified.kind === 'verified') {
+          return { kind: 'verified', serverMessage: post.message };
+        }
+        return {
+          kind: 'uncertain',
+          accepted: true,
+          message: '平台已受理请求但尚未在本人列表核实落库（可能正在异步处理），请稍后用 youth_action_status 只读复查，不要重复提交。'
+        };
+      });
+
+      if (execRes.kind === 'not_connected') {
+        if (!plan.requestSent) {
+          return { state: 'not_connected', planId, requestSent: false, message: '学校会话不可用，没有提交。', untrustedContent: true };
+        }
+        plan.state = 'uncertain';
+        plan.message = '提交后会话不可用，请用 youth_action_status 只读核对官方状态，不要重复提交。';
+        return view(plan);
+      }
+      if (execRes.kind === 'failure') {
+        plan.state = 'failure';
+        plan.message = '确认前未能连上二课平台，没有提交。';
+        return view(plan);
+      }
+      if (execRes.kind === 'state_changed') {
+        plan.state = 'state_changed';
+        plan.reason = execRes.reason ?? 'state_changed';
+        plan.message = execRes.message;
+        return view(plan);
+      }
+      if (execRes.kind === 'rejected') {
+        plan.state = 'rejected';
+        plan.accepted = false;
+        plan.message = execRes.message;
+        return view(plan);
+      }
+      if (execRes.kind === 'verified') {
+        plan.state = 'verified';
+        plan.accepted = true;
+        plan.message = plan.content.action === 'enroll'
+          ? '已向二课平台提交报名，并在官方记录中核实已报名。'
+          : '已向二课平台提交取消报名，并在官方记录中核实已取消。';
+        return view(plan);
+      }
+      plan.state = 'uncertain';
+      plan.accepted = execRes.accepted ?? null;
+      plan.message = execRes.message;
+      return view(plan);
+    } finally {
+      plan.busy = false;
+    }
+  }
+
+  async function status({ planId } = {}) {
+    pruneExpired();
+    if (typeof planId !== 'string' || !UUID_PATTERN.test(planId)) {
+      return { state: 'invalid', message: '请提供有效的二课操作计划编号。', untrustedContent: true };
+    }
+    const plan = plans.get(planId);
+    if (!plan) {
+      return { state: 'not_found', planId, message: '找不到此二课操作计划，或计划已过期。', untrustedContent: true };
+    }
+    if (plan.state !== 'uncertain') {
+      return view(plan);
+    }
+
+    const res = await runWithContext(async (context) => {
+      const opts = { now, requestTimeoutMs };
+      const session = await obtainYouthSession(context, opts);
+      if (session.kind !== 'token') return { kind: session.kind };
+      const check = await readItemState(context, session.token, plan.content.itemId, opts);
+      if (check.kind !== 'ok') return { kind: check.kind };
+      const reg = registration(check.detail);
+      if (plan.content.action === 'enroll' && (check.ownFound || reg === true)) {
+        return { kind: 'verified' };
+      }
+      if (plan.content.action === 'cancel' && !check.ownFound && reg === false) {
+        return { kind: 'verified' };
+      }
+      return { kind: 'still_uncertain' };
+    });
+
+    if (res.kind === 'verified') {
+      plan.state = 'verified';
+      plan.accepted = true;
+      plan.message = plan.content.action === 'enroll'
+        ? '只读核对已在官方记录中确认报名成功。'
+        : '只读核对已在官方记录中确认取消成功。';
+    }
+    return view(plan);
+  }
+
+  return Object.freeze({
+    prepareEnroll,
+    prepareCancel,
+    confirm,
+    status
+  });
+}

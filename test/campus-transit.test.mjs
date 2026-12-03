@@ -394,7 +394,7 @@ test('reports a valid empty answer when no trip starts at the requested campus',
   assert.deepEqual(out.routes, []);
   assert.deepEqual(out.departures, []);
   assert.match(out.message, /始发站/);
-  assert.match(out.message, /不推断中途站/);
+  assert.match(out.message, /中途站发车时刻未公布/);
   assert.equal(out.source.scheduleDate, '2026-08-30');
   assert.equal(fetchImpl.calls.length, 1);
 });
@@ -472,7 +472,7 @@ test('rejects invalid dates, campuses, schedule types and same-campus queries wi
   assert.equal(badDate.reason, 'invalid_date');
 
   const badCampus = await transit.read({
-    fromCampus: '中区',
+    fromCampus: '未知校区',
     toCampus: '西区',
     date: '2026-12-04',
     scheduleType: 'workday'
@@ -700,4 +700,157 @@ test('the fixed source is the only URL used, even for unexpected query fields', 
   const called = new URL(fetchImpl.calls[0]);
   assert.equal(called.origin, 'https://weixine.ustc.edu.cn');
   assert.equal(called.pathname, '/ustcqy/mobile/busTimetable');
+});
+
+const GAOXIN_PAGE = `<!doctype html><html><body>
+  <div class="weui_cell top_tip_div">高新校区班车运行时刻表（2026年08月30日运行）</div>
+  <table class="bus_table"><tbody>
+    <tr><td colspan="7">工作日</td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>东区-</th><th>&gt;西区-</th><th>&gt;先研院-</th><th>&gt;高新园区</th></tr>
+      <tr><td>06:50</td><td>07:00</td><td rowspan="2">即停即走</td><td>07:40</td></tr>
+      <tr><td>08:00</td><td>08:10</td><td>09:00</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>高新园区-</th><th>&gt;先研院-</th><th>&gt;西区-</th><th>&gt;东区</th></tr>
+      <tr><td>06:40</td><td>06:45</td><td rowspan="2">即停即走</td><td>07:25</td></tr>
+      <tr><td>08:00</td><td>08:05</td><td>08:50</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7">双休节假日</td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>东区-</th><th>&gt;西区-</th><th>&gt;先研院-</th><th>&gt;高新园区</th></tr>
+      <tr><td>06:50</td><td>07:00</td><td>即停即走</td><td>07:40</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>高新园区-</th><th>&gt;先研院-</th><th>&gt;西区-</th><th>&gt;东区</th></tr>
+      <tr><td>08:00</td><td>08:05</td><td>即停即走</td><td>08:50</td></tr>
+    </tbody></table></td></tr>
+  </tbody></table>
+</body></html>`;
+
+const TAIHU_PAGE = `<!doctype html><html><body>
+  <div class="weui_cell top_tip_div">太湖路园区班车运行时刻表（2026年08月27日运行）</div>
+  <table class="bus_table"><tbody>
+    <tr><td colspan="7">周一至周六</td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>太湖路园区-</th><th>&gt;东区</th></tr>
+      <tr><td>07:10(仅周六)</td><td>07:40(仅周六)</td></tr>
+      <tr><td>09:10</td><td>09:40</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7"><table class="bus_time_table"><tbody>
+      <tr><th>东区-</th><th>&gt;太湖路园区</th></tr>
+      <tr><td>07:10</td><td>07:40</td></tr>
+      <tr><td>18:40</td><td>19:10</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7">周日</td></tr>
+    <tr><td colspan="7"><table><tbody>
+      <tr><th>太湖路园区-</th><th>&gt;东区</th></tr>
+      <tr><td>11:30</td><td>12:00</td></tr>
+    </tbody></table></td></tr>
+    <tr><td colspan="7"><table><tbody>
+      <tr><th>太湖路园区-</th><th>&gt;东区</th></tr>
+      <tr><td>07:30</td><td>08:00</td></tr>
+    </tbody></table></td></tr>
+  </tbody></table>
+</body></html>`;
+
+test('parses 高新园区 timetable with rowspan pass-through stops and both classes', async () => {
+  const fetchImpl = makeFetch((href) => (href.includes('/xyy') ? GAOXIN_PAGE : WORKDAY_EAST));
+  const transit = createCampusTransit({ fetch: fetchImpl, now: () => NOW });
+
+  const westToGaoxin = await transit.read({
+    fromCampus: '西区',
+    toCampus: '高新园区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(westToGaoxin.state, 'ok');
+  assert.equal(westToGaoxin.source.category, '高新园区');
+  assert.deepEqual(westToGaoxin.departures.map((d) => d.time), ['07:00', '08:10']);
+  assert.equal(westToGaoxin.departures[0].stopTimes['先研院'], '即停即走');
+
+  const xyyPassThrough = await transit.read({
+    fromCampus: '先研院',
+    toCampus: '高新园区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(xyyPassThrough.state, 'ok');
+  assert.equal(xyyPassThrough.routes[0].originIsPassThrough, true);
+  assert.equal(xyyPassThrough.departures[0].passThrough, true);
+  assert.equal(xyyPassThrough.departures[0].time, '06:50');
+  assert.match(xyyPassThrough.departures[0].note, /即停即走/);
+
+  const holidayReturn = await transit.read({
+    fromCampus: '高新',
+    toCampus: '东区',
+    date: '2026-12-06',
+    scheduleType: 'holiday'
+  });
+  assert.equal(holidayReturn.state, 'ok');
+  assert.deepEqual(holidayReturn.departures.map((d) => d.time), ['08:00']);
+});
+
+test('parses 太湖路园区 timetable including saturday-only note and sunday header warning', async () => {
+  const fetchImpl = makeFetch(TAIHU_PAGE);
+  const transit = createCampusTransit({ fetch: fetchImpl, now: () => NOW });
+
+  const monSat = await transit.read({
+    fromCampus: '太湖路',
+    toCampus: '东区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(monSat.state, 'ok');
+  assert.equal(monSat.source.category, '太湖路园区');
+  assert.equal(monSat.departures[0].time, '07:10');
+  assert.equal(monSat.departures[0].saturdayOnly, true);
+  assert.equal(monSat.departures[1].time, '09:10');
+
+  const sunday = await transit.read({
+    fromCampus: '东区',
+    toCampus: '太湖路园区',
+    date: '2026-12-06',
+    scheduleType: 'holiday'
+  });
+  assert.equal(sunday.state, 'empty');
+  assert.ok(sunday.warnings.some((w) => w.code === 'partial_parse' && /排版错标/.test(w.message)));
+});
+
+test('maps 中校区 to nearest hubs for 高新园区/南区 and explains walk for 东/西/北区', async () => {
+  const fetchImpl = makeFetch((href) => {
+    const u = new URL(href);
+    if (u.pathname.endsWith('/xyy')) return GAOXIN_PAGE;
+    return WORKDAY_EAST;
+  });
+  const transit = createCampusTransit({ fetch: fetchImpl, now: () => NOW });
+
+  const midToGaoxin = await transit.read({
+    fromCampus: '中校区',
+    toCampus: '高新园区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(midToGaoxin.state, 'ok');
+  assert.match(midToGaoxin.transferNotice, /下穿隧道/);
+  assert.deepEqual(midToGaoxin.departures.map((d) => d.time), ['06:50', '07:00', '08:00', '08:10']);
+
+  const midToSouth = await transit.read({
+    fromCampus: '中区',
+    toCampus: '南区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(midToSouth.state, 'ok');
+  assert.match(midToSouth.transferNotice, /肥西路/);
+
+  const midToWest = await transit.read({
+    fromCampus: '中区',
+    toCampus: '西区',
+    date: '2026-12-04',
+    scheduleType: 'workday'
+  });
+  assert.equal(midToWest.state, 'empty');
+  assert.equal(midToWest.reason, 'adjacent_campus_walk');
+  assert.match(midToWest.transferNotice, /黄山路/);
 });

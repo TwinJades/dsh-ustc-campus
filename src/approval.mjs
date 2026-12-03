@@ -1,6 +1,10 @@
 const questions = {
   bb: '把这些附件提交到 Blackboard？',
-  library: '提交这笔西区图书馆预约？'
+  library: '提交这笔西区图书馆预约？',
+  hs_library_book: '提交这笔高新园区图书馆预约？',
+  hs_library_cancel: '取消这笔高新园区图书馆预约？',
+  youth_enroll: '确认报名这项二课活动？',
+  youth_cancel: '确认取消这项二课活动报名？'
 };
 const yes = '确认提交', no = '不提交';
 

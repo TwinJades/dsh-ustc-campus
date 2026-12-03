@@ -425,3 +425,105 @@ test('a crashed BB confirmer blocks only until its approval lease expires', { ti
   assert.deepEqual(await recovered, {type:'outcome', state:'verified', approvals:1, posts:1});
   await b.stop();
 });
+
+test('inspectAssignment detects unsubmitted and draft upload forms without opening attempts', async (t) => {
+  const { bb, fake } = makeBb(t);
+  const unsubmitted = await bb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
+  assert.equal(unsubmitted.pageKind, 'upload_form');
+  assert.equal(unsubmitted.submissionState, 'not_submitted');
+  assert.equal(unsubmitted.submitted, false);
+  assert.equal(unsubmitted.attemptOpened, false);
+  assert.equal(unsubmitted.uploadSupported, true);
+  assert.equal(unsubmitted.dueAt, '2099-01-01T23:59:00+08:00');
+  assert.equal(fake.sim.posts, 0);
+
+  const draftContext = {
+    newPage: fake.context.newPage,
+    request: {
+      async get(url) {
+        const parsed = new URL(url, 'https://www.bb.ustc.edu.cn');
+        if (parsed.pathname === '/webapps/assignment/uploadAssignment') {
+          return {
+            status: () => 200,
+            ok: () => true,
+            headers: () => ({ 'content-type': 'text/html; charset=utf-8' }),
+            text: async () => `<html><body><div id="contentPanel">截止日期 2099年1月1日 下午11:59 满分 100
+              <form id="uploadAssignmentFormId" action="/webapps/assignment/uploadAssignment?action=submit" method="post" enctype="multipart/form-data">
+                <input name="course_id" value="${COURSE}" type="hidden">
+                <input name="content_id" value="${CONTENT}" type="hidden">
+                <input name="attempt_id" value="_8_1" type="hidden">
+                <textarea id="studentSubmission.text"></textarea>
+              </form></div></body></html>`
+          };
+        }
+        return fake.context.request.get(url);
+      }
+    }
+  };
+  const draftBb = createBb({ withSchoolContext: async (cb) => cb(draftContext) });
+  const draft = await draftBb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
+  assert.equal(draft.pageKind, 'upload_form_draft');
+  assert.equal(draft.submissionState, 'draft_present');
+  assert.equal(draft.submitted, false);
+});
+
+test('listAssignments with checkStatus checks submitted, unsubmitted, and group assignments safely', async (t) => {
+  const htmlRes = (html) => ({
+    status: () => 200,
+    ok: () => true,
+    headers: () => ({ 'content-type': 'text/html; charset=utf-8' }),
+    text: async () => html
+  });
+  const context = {
+    async newPage() { throw new Error('must not open browser page'); },
+    request: {
+      async get(url) {
+        const parsed = new URL(url, 'https://www.bb.ustc.edu.cn');
+        if (parsed.pathname === '/webapps/blackboard/execute/launcher') {
+          return htmlRes(`<html><body><ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
+          </ul></body></html>`);
+        }
+        if (parsed.pathname === '/webapps/blackboard/content/listContent.jsp') {
+          return htmlRes(`<html><body><ul>
+            <li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=_2_1&amp;mode=view&amp;group_id=">作业一</a></h3></li>
+            <li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=_2_2&amp;mode=view&amp;group_id=">作业二</a></h3></li>
+            <li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=_2_3&amp;mode=view&amp;group_id=_7_1">小组作业三</a></h3></li>
+          </ul></body></html>`);
+        }
+        if (parsed.pathname === '/webapps/assignment/uploadAssignment') {
+          const contentId = parsed.searchParams.get('content_id');
+          if (contentId === '_2_1') {
+            return htmlRes(`<html><body><h1 id="pageTitleHeader">复查提交历史记录: 作业一</h1>
+              <div id="assignmentInfo"><h3>截止日期</h3><p>2099年1月1日 下午11:59</p></div>
+              <h3 id="currentAttempt_label"><span class="mainLabel">尝试</span><span class="dateStamp">26-12-2 上午10:00</span></h3>
+              <ul id="currentAttempt_submissionList"><li><a class="attachment">a.pdf</a></li></ul></body></html>`);
+          }
+          if (contentId === '_2_2') {
+            return htmlRes(`<html><body><h1 id="pageTitleHeader">上载作业：作业二</h1>
+              <div id="contentPanel">截止日期 2099年1月2日 下午11:59 满分 100
+              <form id="uploadAssignmentFormId" action="/webapps/assignment/uploadAssignment?action=submit" method="post" enctype="multipart/form-data">
+                <input name="course_id" value="${COURSE}" type="hidden">
+                <input name="content_id" value="_2_2" type="hidden">
+                <input name="attempt_id" value="" type="hidden">
+                <input id="newFile_chooseLocalFile" type="file" multiple>
+                <input name="bottom_提交" value="提交" type="submit">
+              </form></div></body></html>`);
+          }
+        }
+        return htmlRes('not found');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: async (cb) => cb(context) });
+  const result = await bb.listAssignments({ courseId: COURSE, checkStatus: true });
+  assert.equal(result.statusChecked, true);
+  assert.equal(result.attemptsOpened, false);
+  assert.equal(result.assignments.length, 3);
+  assert.equal(result.assignments[0].submissionState, 'historical_attempt_present');
+  assert.equal(result.assignments[0].attachmentCount, 1);
+  assert.equal(result.assignments[1].submissionState, 'not_submitted');
+  assert.equal(result.assignments[1].dueTextAvailable, true);
+  assert.equal(result.assignments[2].submissionState, 'unknown');
+  assert.match(result.assignments[2].statusNote, /小组作业/);
+});

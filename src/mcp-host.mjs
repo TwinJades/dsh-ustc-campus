@@ -615,7 +615,10 @@ export function createHostHandlers(ctx) {
   if (ctx?.ustcBb) {
     const bb=ctx.ustcBb;
     handlers['bb-courses']=({keyword='',term=''})=>bb.listCourses({keyword,term});
-    handlers['bb-assignments']=({courseId})=>bb.listAssignments({courseId});
+    handlers['bb-assignments']=({courseId,checkStatus=false})=>bb.listAssignments({courseId,checkStatus:checkStatus===true});
+    if(typeof bb.inspectAssignment==='function') {
+      handlers['bb-inspect']=({courseId,contentId,includeAttachmentNames=false})=>bb.inspectAssignment({courseId,contentId,includeAttachmentNames:includeAttachmentNames===true});
+    }
     handlers['bb-request']=async ({courseId,contentId})=>bbFeedback(await bb.request({courseId,contentId}));
     handlers['bb-status']=async ({id})=>bbFeedback(await bb.status(id));
   }
@@ -636,6 +639,27 @@ export function createHostHandlers(ctx) {
     handlers['library-booking-prepare']=async data=>libraryFeedback(await booking.prepare(data));
     handlers['library-booking-status']=async ({planId})=>libraryFeedback(await booking.status({planId}));
     handlers['library-booking-reservations']=({date})=>booking.reservations({date});
+  }
+  if(ctx?.ustcHsLibrary) {
+    const hl=ctx.ustcHsLibrary;
+    handlers['hs-library-categories']=()=>hl.categories();
+    handlers['hs-library-availability']=({groupId,partitionId,date,startTime,endTime})=>hl.availability({groupId,partitionId,date,startTime,endTime});
+    handlers['hs-library-reservations']=({page=1,pageSize=10})=>hl.reservations({page,pageSize});
+    handlers['hs-library-booking-prepare']=(data)=>hl.prepareBooking(data);
+    handlers['hs-library-cancel-prepare']=({appointmentId})=>hl.prepareCancel({appointmentId});
+    handlers['hs-library-booking-status']=({planId})=>hl.status({planId});
+  }
+  if(ctx?.ustcYouth) {
+    const y=ctx.ustcYouth;
+    handlers['youth-activities']=({mode='enrolling',keyword='',page=1,pageSize=20})=>y.listActivities({mode,keyword,page,pageSize});
+    handlers['youth-detail']=({itemId})=>y.getActivityDetail({itemId});
+    handlers['youth-credits']=({page=1,pageSize=20})=>y.readCredits({page,pageSize});
+  }
+  if(ctx?.ustcYouthActions) {
+    const ya=ctx.ustcYouthActions;
+    handlers['youth-enroll-prepare']=({itemId})=>ya.prepareEnroll({itemId});
+    handlers['youth-cancel-prepare']=({itemId})=>ya.prepareCancel({itemId});
+    handlers['youth-action-status']=({planId})=>ya.status({planId});
   }
   if (ctx?.ustcExams) {
     handlers['school-exams'] = async args => {
@@ -880,7 +904,7 @@ export function buildMcpRegistration(pipe, dataDir) {
 }
 
 export const name = 'dsh-ustc-campus-mcp';
-export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcExams', 'ustcTransit', 'profileContext'];
+export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouth', 'ustcYouthActions', 'ustcExams', 'ustcTransit', 'profileContext'];
 
 export async function apply(ctx) {
   const dataDir = join(ctx.profileContext.dir, 'ustc-campus-mcp');
@@ -896,6 +920,9 @@ export async function apply(ctx) {
     if(handlers['grade-read']) registration.env.CAMPUS_MCP_GRADES='1';
     if(handlers['library-space-availability']) registration.env.CAMPUS_MCP_LIBRARY='1';
     if(handlers['library-booking-prepare']) registration.env.CAMPUS_MCP_LIBRARY_BOOKING='1';
+    if(handlers['hs-library-categories']) registration.env.CAMPUS_MCP_HS_LIBRARY='1';
+    if(handlers['youth-activities']) registration.env.CAMPUS_MCP_YOUTH='1';
+    if(handlers['youth-enroll-prepare']) registration.env.CAMPUS_MCP_YOUTH_ACTIONS='1';
     if(handlers['school-exams']) registration.env.CAMPUS_MCP_EXAMS='1';
     if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
     ctx.mcpManager.register('ustc_campus', registration);

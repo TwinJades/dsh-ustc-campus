@@ -30,8 +30,8 @@ const ROOM = {
   resvRule: {
     minResvTime: 30,
     maxResvTime: 240,
-    earliestResvTime: 0,
-    latestResvTime: 10_080,
+    earliestResvTime: 10_080,
+    latestResvTime: 0,
     timeInterval: 30,
     cancelTime: 30
   }
@@ -381,8 +381,8 @@ test('resource and rule prechecks stop without inventing availability', async ()
   assert.equal((await attempt({ room: { openTimes: [{ unknown: true }] } })).output.reason, 'rules_unreadable');
   assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, minResvTime: 120 } } })).output.reason, 'duration_rule');
   assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, maxResvTime: 60 } } })).output.reason, 'duration_rule');
-  assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, earliestResvTime: 4000 } } })).output.reason, 'advance_rule');
-  assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, latestResvTime: 1000 } } })).output.reason, 'advance_rule');
+  assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, earliestResvTime: 1000 } } })).output.reason, 'advance_rule');
+  assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, latestResvTime: 4000 } } })).output.reason, 'advance_rule');
   assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, timeInterval: 60 } } })).output.reason, 'interval_rule');
   assert.equal((await attempt({ room: { resvRule: { ...ROOM.resvRule, maxResvTime: '60' } } })).output.reason, 'rules_unreadable');
   assert.equal((await attempt({ room: { resvInfo: [{ startTime: '14:30', endTime: '15:00' }] } })).output.reason, 'occupied');
@@ -391,6 +391,25 @@ test('resource and rule prechecks stop without inventing availability', async ()
   const adjacent = await attempt({ room: { resvInfo: [{ startTime: '13:30', endTime: '14:00' }] } });
   assert.equal(adjacent.output.state, 'ready');
   assert.equal(posts(adjacent.calls).length, 0);
+
+  // Real USTC 48h window: earliestResvTime=2880 (max 48h ahead), latestResvTime=0
+  const ustcRule = { ...ROOM.resvRule, earliestResvTime: 2880, latestResvTime: 0 };
+  const withinState = server();
+  withinState.rooms = [{ ...ROOM, resvRule: ustcRule }];
+  const within48h = await bookingFor(withinState).booking.prepare(input({
+    begin: '2026-12-03 14:00',
+    end: '2026-12-03 15:00'
+  }));
+  assert.equal(within48h.state, 'ready');
+  const beyondState = server();
+  beyondState.rooms = [{ ...ROOM, resvRule: ustcRule }];
+  const beyond48h = await bookingFor(beyondState).booking.prepare(input({
+    begin: '2026-12-06 14:00',
+    end: '2026-12-06 15:00'
+  }));
+  assert.equal(beyond48h.state, 'not_bookable');
+  assert.equal(beyond48h.reason, 'advance_rule');
+  assert.equal(posts(beyondState.calls).length, 0);
 
   const past = server();
   const pastOut = await bookingFor(past).booking.prepare(input({
@@ -451,7 +470,7 @@ test('confirm submits once, then verifies only through the official personal rec
   assert.equal(output.reservation.title, '小组讨论');
   assert.equal(output.reservation.status, 1);
   assert.equal(output.reservation.resources[0].devId, 101);
-  assert.match(output.message, /本人预约记录/);
+  assert.match(output.message, /本人(?:官方)?预约记录/);
   assert.equal(output.review.kind,'official_portal');
   assert.equal(output.review.url,'https://ic.lib.ustc.edu.cn/');
 

@@ -266,7 +266,7 @@ function mount(root) {
     else if (data.school?.state==='signed_out') agendaStatus.append(' · 登录学校账号后同步教务课表');
     else if (data.school && (data.school.state!=='ok' || !data.school.complete)) agendaStatus.append(' · 学校课表未完整同步');
     if(data.exams?.state==='unavailable' || (['ok','empty'].includes(data.exams?.state) && !data.exams.complete)) agendaStatus.append(' · 官方考试安排未完整同步');
-    if(data.youth?.state==='failure') agendaStatus.append(' · 本人二课未能同步，不代表没有报名');
+    if(data.youth?.state==='failure') agendaStatus.append(' · 本人二课同步失败，请稍后刷新');
     else if(data.youth?.state==='not_connected') agendaStatus.append(data.school?.state==='ok' ? ' · 青春科大尚未认证' : ' · 登录学校账号后可同步本人二课');
     else if(data.youth?.state==='empty') agendaStatus.append(' · 青春科大未返回本人报名记录');
     else if(data.youth?.state==='ok') {
@@ -477,7 +477,7 @@ function mount(root) {
   }); };
   importer.append(form, button('导入示例课表（测试数据）', () => task(importStatus, async () => {
     await call('import', { kind: 'course', demo: true }); showDemo.checked = true; week = Date.parse('2026-11-30');
-    importStatus.textContent = '已导入示例，不是本人已选课'; await loadAgenda();
+    importStatus.textContent = '已导入示例课表（测试数据）'; await loadAgenda();
   })), importStatus, importedSources);
   agenda.append(importer);
 

@@ -4,9 +4,11 @@ import test from 'node:test';
 
 import {
   createYouth,
+  formatEnrollmentRatio,
   readEnrolled,
   YOUTH_SERVICE
 } from '../src/youth.mjs';
+import { createYouthActions } from '../src/youth-actions.mjs';
 
 const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
 const ACCESS_TOKEN = 'synthetic-access-token-0123456789abcdef';
@@ -633,4 +635,303 @@ test('a ticket exchange rejection is not mistaken for a data failure', async () 
     { state: 'not_connected', entries: [], complete: false }
   );
   assert.equal(calls.length, 3);
+});
+
+function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), verifyLag = 0 } = {}) {
+  const posts = [];
+  const state = {
+    enrolled: new Set([B_ID]),
+    verifyPolls: 0,
+    items: {
+      [A_ID]: {
+        id: A_ID,
+        itemName: '大学生研究计划宣介会',
+        moduleName: '智',
+        businessDeptName: '教务处',
+        applySt: '2026-12-02 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        st: '2026-12-06 15:00:00',
+        et: '2026-12-06 16:30:00',
+        placeInfo: '东校区 5101',
+        validHour: 1.5,
+        peopleNum: 130,
+        applyNum: 50,
+        applyStatus: 26,
+        examineStatus: 10,
+        cancelSign: '1',
+        signInfo: 0,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0',
+        form: '0',
+        signInType: 0,
+        signOutType: 1,
+        conceive: '宣介会详情',
+        tel: '13800000000'
+      },
+      [B_ID]: {
+        id: B_ID,
+        itemName: '已报名讲座',
+        moduleName: '德',
+        businessDeptName: '校团委',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        st: '2026-12-06 19:00:00',
+        et: '2026-12-06 20:30:00',
+        placeInfo: '西区学活',
+        validHour: 1,
+        peopleNum: 100,
+        applyNum: 80,
+        applyStatus: 26,
+        examineStatus: 10,
+        cancelSign: '1',
+        signInfo: 0,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0',
+        form: '0',
+        signInType: 0,
+        signOutType: 0
+      },
+      extra_form: {
+        id: 'extra_form',
+        itemName: '需填表活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        peopleNum: 100,
+        applyNum: 10,
+        applyStatus: 26,
+        needSignInfo: '1',
+        marathon: 0,
+        itemCategory: '0'
+      },
+      full_item: {
+        id: 'full_item',
+        itemName: '已满活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        peopleNum: 10,
+        applyNum: 10,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
+      no_cancel: {
+        id: 'no_cancel',
+        itemName: '不可取消活动',
+        applyStatus: 26,
+        cancelSign: '0',
+        examineStatus: 10,
+        itemCategory: '0'
+      },
+      series_parent: {
+        id: 'series_parent',
+        itemName: '系列讲座',
+        itemCategory: '1',
+        applyStatus: 26
+      }
+    }
+  };
+  state.enrolled.add('no_cancel');
+
+  const context = {
+    request: {
+      async get(rawUrl, options = {}) {
+        const url = new URL(rawUrl);
+        if (url.hostname === 'passport.ustc.edu.cn') {
+          return redirect('https://id.ustc.edu.cn/cas/login?service=example');
+        }
+        if (url.hostname === 'id.ustc.edu.cn') {
+          return redirect(`${YOUTH_SERVICE}?ticket=${encodeURIComponent(TICKET)}`);
+        }
+        if (url.pathname.endsWith('/cas/client/checkSsoLogin')) {
+          return reply(rawUrl, { body: { success: true, result: { token: ACCESS_TOKEN } } });
+        }
+        const payload = decryptEnvelope(url.searchParams.get('requestParams'), ACCESS_TOKEN);
+        if (url.pathname.endsWith('/mobile/item/enrolmentList')) {
+          const recs = [state.items[A_ID], state.items.extra_form]
+            .filter((r) => !payload.itemName || r.itemName.includes(payload.itemName))
+            .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName, peopleNum: r.peopleNum, applyNum: r.applyNum, tel: 'PRIVATE' }));
+          return reply(rawUrl, { body: { success: true, result: { records: recs, total: recs.length } } });
+        }
+        if (url.pathname.endsWith('/item/scParticipateItem/list')) {
+          state.verifyPolls += 1;
+          const recs = [...state.enrolled].map((id) => ({
+            ...state.items[id],
+            booleanRegistration: 1
+          }));
+          return reply(rawUrl, { body: { success: true, result: { records: recs, total: recs.length } } });
+        }
+        if (url.pathname.endsWith('/item/scItem/queryById')) {
+          const item = state.items[payload.id];
+          if (!item) return reply(rawUrl, { body: { success: false, message: '未找到' } });
+          const settled = verifyLag > 0 ? state.verifyPolls > verifyLag : true;
+          const reg = settled && state.enrolled.has(item.id) ? 1 : 0;
+          return reply(rawUrl, { body: { success: true, result: { ...item, booleanRegistration: reg } } });
+        }
+        if (url.pathname.endsWith('/item/scItem/selectSignChirdItem')) {
+          return reply(rawUrl, { body: { success: true, result: [state.items[A_ID]] } });
+        }
+        if (url.pathname.endsWith('/paramdesign/scMyInfo/info')) {
+          return reply(rawUrl, { body: { success: true, result: { id: 'uid-999', username: 'PRIVATE_NO', phone: '13811112222' } } });
+        }
+        if (url.pathname.endsWith('/score/scScoreReport/getModuleScoreAndHours')) {
+          assert.equal(payload.userId, 'uid-999');
+          return reply(rawUrl, {
+            body: {
+              success: true,
+              result: {
+                sumScore: 6.5,
+                hours: { d: 1.5, z: 2, t: 1, m: 1, l: 1 },
+                score: { d: 1, z: 1.5, t: 1, m: 1, l: 1 },
+                activity: { d: 1, z: 2, t: 1, m: 1, l: 1 }
+              }
+            }
+          });
+        }
+        if (url.pathname.endsWith('/score/scScoreReport/userScoreHours')) {
+          return reply(rawUrl, {
+            body: {
+              success: true,
+              result: [{ itemMap: { d: [{ itemName: '德育实践', hours: 1.5 }], z: [{ itemName: '宣介会', hours: 2 }], t: [], m: [], l: [] } }]
+            }
+          });
+        }
+        if (url.pathname.endsWith('/scVolunteerService/scVolunteerService/list')) {
+          return reply(rawUrl, {
+            body: {
+              success: true,
+              result: {
+                total: 1,
+                records: [{ id: 'vol1', itemName: '校园导览', signInTime: '2026-11-10 08:55', signOutTime: '2026-11-10 11:30', createTime: '2026-11-10', dataType: 1, userCode: 'PRIVATE_CODE', userName: 'PRIVATE_NAME' }]
+              }
+            }
+          });
+        }
+        assert.fail(`unexpected GET ${rawUrl}`);
+      },
+      async post(rawUrl, options = {}) {
+        const url = new URL(rawUrl);
+        const bodyObj = typeof options.data === 'string' ? JSON.parse(options.data) : options.data;
+        const payload = decryptEnvelope(bodyObj.requestParams, ACCESS_TOKEN);
+        posts.push({ path: url.pathname, payload });
+        if (url.pathname.endsWith(`/item/scItemRegistration/enter/${A_ID}`)) {
+          state.verifyPolls = 0;
+          if (verifyLag === 0) state.enrolled.add(A_ID);
+          return reply(rawUrl, { body: { success: true, message: '报名成功,请等待系统处理' } });
+        }
+        if (url.pathname.endsWith(`/item/scItemRegistration/cancellRegistration/${B_ID}`)) {
+          state.enrolled.delete(B_ID);
+          return reply(rawUrl, { body: { success: true, message: '取消成功' } });
+        }
+        return reply(rawUrl, { body: { success: false, message: '未知操作' } });
+      }
+    }
+  };
+
+  const youth = createYouth({ withSchoolContext: async (cb) => cb(context), now: () => nowMs });
+  const actions = createYouthActions({
+    withSchoolContext: async (cb) => cb(context),
+    now: () => nowMs,
+    verifyAttempts: 3,
+    verifyDelayMs: 0
+  });
+  return { youth, actions, state, posts };
+}
+
+test('youth lists activities, fetches detail with check-in/cancel info, and reads credits without leaking private IDs', async () => {
+  const { youth } = fullYouthHarness();
+  const list = await youth.listActivities({ mode: 'enrolling', keyword: '宣介' });
+  assert.equal(list.state, 'ok');
+  assert.equal(list.items.length, 1);
+  assert.equal(list.items[0].id, A_ID);
+  assert.equal(list.items[0].enrollmentRatio, '50/130');
+  assert.equal(list.items[0].remainingSlots, 80);
+  assert.equal(list.items[0].detailRequiredForHoldTime, true);
+  assert.doesNotMatch(JSON.stringify(list), /PRIVATE/);
+
+  assert.equal(formatEnrollmentRatio(12, 0), '12/不限');
+  assert.equal(formatEnrollmentRatio(null, 100), null);
+
+  const detail = await youth.getActivityDetail({ itemId: A_ID });
+  assert.equal(detail.state, 'ok');
+  assert.equal(detail.holdStart, '2026-12-06 15:00:00');
+  assert.equal(detail.enrollmentRatio, '50/130');
+  assert.equal(detail.remainingSlots, 80);
+  assert.equal(detail.cancelAllowed, true);
+  assert.equal(detail.signInRequired, true);
+  assert.equal(detail.signOutRequired, false);
+  assert.match(detail.checkInNote, /签到/);
+
+  const series = await youth.getActivityDetail({ itemId: 'series_parent' });
+  assert.equal(series.isSeries, true);
+  assert.equal(series.children.length, 1);
+
+  const credits = await youth.readCredits();
+  assert.equal(credits.state, 'ok');
+  assert.equal(credits.sumScore, 6.5);
+  assert.equal(credits.moduleHours['智'], 2);
+  assert.equal(credits.creditItems.length, 2);
+  assert.equal(credits.attendanceRecords[0].conversionStatus, '已转化');
+  assert.doesNotMatch(JSON.stringify(credits), /PRIVATE_|13811112222|uid-999/);
+});
+
+test('youth enroll & cancel enforce fail-closed checks, in-chat approval, single POST, and readback verification', async () => {
+  const { actions, posts } = fullYouthHarness();
+
+  assert.equal((await actions.prepareEnroll({ itemId: 'extra_form' })).state, 'requires_portal_form');
+  assert.equal((await actions.prepareEnroll({ itemId: 'full_item' })).state, 'full');
+  assert.equal((await actions.prepareEnroll({ itemId: B_ID })).state, 'already_enrolled');
+  assert.equal((await actions.prepareEnroll({ itemId: 'series_parent' })).state, 'series_parent');
+  assert.equal((await actions.prepareCancel({ itemId: 'no_cancel' })).state, 'not_cancellable');
+  assert.equal((await actions.prepareCancel({ itemId: A_ID })).state, 'not_enrolled');
+
+  const enrollPlan = await actions.prepareEnroll({ itemId: A_ID });
+  assert.equal(enrollPlan.state, 'ready');
+  assert.equal(enrollPlan.plan.enrollmentRatio, '50/130');
+  assert.equal(enrollPlan.requestSent, false);
+
+  const cancelled = await actions.confirm({ planId: enrollPlan.planId }, async () => 'cancelled');
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(posts.length, 0);
+
+  const enrolled = await actions.confirm({ planId: enrollPlan.planId }, async (op, detail) => {
+    assert.equal(op, 'youth_enroll');
+    assert.match(detail, /大学生研究计划宣介会/);
+    assert.match(detail, /报名人数：50\/130/);
+    return 'approved';
+  });
+  assert.equal(enrolled.state, 'verified');
+  assert.equal(enrolled.requestSent, true);
+  assert.equal(posts.length, 1);
+
+  // Repeat confirm on verified plan does not re-POST
+  const repeat = await actions.confirm({ planId: enrollPlan.planId }, async () => assert.fail('must not re-prompt'));
+  assert.equal(repeat.state, 'verified');
+  assert.equal(posts.length, 1);
+
+  const cancelPlan = await actions.prepareCancel({ itemId: B_ID });
+  assert.equal(cancelPlan.state, 'ready');
+  const uncancelled = await actions.confirm({ planId: cancelPlan.planId }, async (op) => {
+    assert.equal(op, 'youth_cancel');
+    return 'approved';
+  });
+  assert.equal(uncancelled.state, 'verified');
+  assert.equal(posts.length, 2);
+});
+
+test('youth async queue leaves state uncertain without re-POSTing and recovers via read-only status()', async () => {
+  const { actions, state, posts } = fullYouthHarness({ verifyLag: 10 });
+  const plan = await actions.prepareEnroll({ itemId: A_ID });
+  const pending = await actions.confirm({ planId: plan.planId }, async () => 'approved');
+  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.requestSent, true);
+  assert.equal(posts.length, 1);
+
+  state.enrolled.add(A_ID);
+  state.verifyPolls = 99;
+  const settled = await actions.status({ planId: plan.planId });
+  assert.equal(settled.state, 'verified');
+  assert.equal(posts.length, 1, 'status recovery must be strictly read-only');
 });

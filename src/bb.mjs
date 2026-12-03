@@ -352,12 +352,13 @@ function parseAssignments(html, courseId) {
   return assignments;
 }
 
-async function listAssignmentsInternal(context, courseId, maxPages, limit) {
+async function listAssignmentsInternal(context, courseId, maxPages, limit, checkStatus = false) {
   requireValue(typeof courseId === 'string' && ID.test(courseId), '请使用有效的 BB 课程 ID。');
   requireValue(Number.isSafeInteger(maxPages) && maxPages >= 1 && maxPages <= 15,
     'maxPages 必须为 1–15 的整数。');
   requireValue(Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,
     'limit 必须为 1–50 的整数。');
+  requireValue(typeof checkStatus === 'boolean', 'checkStatus 必须为布尔值。');
   const launcher = `/webapps/blackboard/execute/launcher?type=Course&id=${encodeURIComponent(courseId)}`;
   const entry = await fetchPage(context, launcher);
   const queue = [];
@@ -396,16 +397,50 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit) {
       if (!visited.has(candidate) && !queue.includes(candidate)) queue.push(candidate);
     });
   }
+  const listed = assignments.slice(0, limit);
+  if (checkStatus) {
+    for (let i = 0; i < listed.length; i += 1) {
+      const item = listed[i];
+      try {
+        const target = reviewUrl(item, courseId, item.contentId);
+        const page = await fetchPage(context, target, { timeout: HISTORY_TIMEOUT_MS });
+        const review = parseReview(page.text, { includeAttachmentNames: false, assignment: item });
+        listed[i] = {
+          ...item,
+          pageKind: review.pageKind,
+          submissionState: review.submissionState,
+          attemptOpened: false,
+          attemptTimeText: review.attemptTimeText ?? null,
+          attachmentCount: review.attachmentCount ?? 0,
+          lateLabelPresent: Boolean(review.lateLabelPresent),
+          dueText: item.dueTextAvailable ? item.dueText : (review.dueText ?? []),
+          dueTextAvailable: item.dueTextAvailable || Boolean(review.dueTextAvailable),
+          dueAt: review.dueAt ?? null
+        };
+      } catch (error) {
+        if (error instanceof BbError && error.code === 'authentication_required') throw error;
+        listed[i] = {
+          ...item,
+          submissionState: 'unknown',
+          attemptOpened: false,
+          statusNote: error instanceof BbError ? error.message : '无法读取该作业的提交状态。'
+        };
+      }
+    }
+  }
   return {
     courseId,
-    assignments: assignments.slice(0, limit),
+    assignments: listed,
     pagesChecked: visited.size,
     truncated: queue.length > 0 || assignments.length > limit,
+    statusChecked: checkStatus,
     attemptsOpened: false,
     scope: 'reachable_course_content_pages',
     contentIsUntrusted: true,
     status: assignments.length ? 'entries_found' : 'not_found_in_scanned_pages',
-    note: '没有找到仅表示本次可达内容页未列出标准 BB 作业；不覆盖隐藏条目、外部教学工具或其他学期。'
+    note: checkStatus
+      ? '已逐项核对可达作业的官方提交状态；查询范围限于当前课程可见内容页。'
+      : '当前仅读取作业目录；传 checkStatus: true 或调用 bb_inspect_assignment 可核对是否已交。'
   };
 }
 
@@ -444,7 +479,7 @@ function deadline(text) {
   return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00+08:00`;
 }
 
-function parseReview(html, { includeAttachmentNames = false } = {}) {
+function parseReview(html, { includeAttachmentNames = false, assignment = null } = {}) {
   const $ = load(html);
   const heading = $('#pageTitleHeader');
   const title = cleanText(heading.text());
@@ -460,10 +495,58 @@ function parseReview(html, { includeAttachmentNames = false } = {}) {
     contentIsUntrusted: true
   };
   if (!history) {
+    const form = $('#uploadAssignmentFormId').first();
+    if (form.length) {
+      let target = null;
+      try {
+        target = safeUrl(form.attr('action') ?? '');
+      } catch {
+        target = null;
+      }
+      const actionMatches = target && target.pathname === ASSIGNMENT_PATH && oneQuery(target, 'action') === 'submit';
+      const idsMatch = !assignment || (
+        formValues($, form, 'course_id').length === 1
+        && formValues($, form, 'course_id')[0] === assignment.courseId
+        && formValues($, form, 'content_id').length === 1
+        && formValues($, form, 'content_id')[0] === assignment.contentId
+      );
+      if (actionMatches && idsMatch) {
+        const panel = $('#contentPanel');
+        const panelText = cleanText((panel.length ? panel : $.root()).text(), 100_000);
+        const match = /截止日期\s*(.{0,90})/.exec(panelText);
+        const dueRaw = match ? match[1].split('满分')[0].trim() : '';
+        const attemptIds = formValues($, form, 'attempt_id');
+        const hasAttemptId = attemptIds.some((value) => value.trim() !== '');
+        const draftAttachments = form.find('#newFile_table a.attachment').length;
+        let hasTextDraft = false;
+        form.find('textarea').each((_, node) => {
+          if ($(node).text().trim()) hasTextDraft = true;
+        });
+        const uploadSupported = form.find('#newFile_chooseLocalFile').length > 0
+          && form.find('input[name="bottom_提交"][type="submit"]').length > 0;
+        const isBlankForm = !hasAttemptId && draftAttachments === 0 && !hasTextDraft;
+        return {
+          ...result,
+          pageKind: isBlankForm ? 'upload_form' : 'upload_form_draft',
+          submissionState: isBlankForm ? 'not_submitted' : 'draft_present',
+          submitted: false,
+          attemptOpened: false,
+          uploadSupported,
+          attachmentCount: draftAttachments,
+          dueText: dueRaw ? [dueRaw] : [],
+          dueTextAvailable: Boolean(dueRaw),
+          dueAt: deadline(dueRaw),
+          nextAction: isBlankForm ? 'ready_to_prepare_submission' : 'review_existing_draft',
+          note: isBlankForm
+            ? '已核对只读作业页：当前显示空白提交表单且无已有提交记录，尚未提交。'
+            : '页面存在未提交草稿或已有作答尝试，请先在 BB 核对。'
+        };
+      }
+    }
     return {
       ...result,
       nextAction: 'verify_page_template_before_proceeding',
-      note: '页面不是已验证的历史记录模板；没有运行脚本或操作表单，不能推断未提交。'
+      note: '该作业页面结构暂未适配，无法判定提交状态，请打开 Blackboard 原页查看。'
     };
   }
   const due = [];
@@ -500,7 +583,7 @@ function parseReview(html, { includeAttachmentNames = false } = {}) {
     next.attachmentNamesTruncated = attachments.length > 50;
   }
   next.nextAction = 'stop_at_existing_history';
-  next.note = '仅核对当前显示的历史尝试；不是全部历史、不是本次提交回执。存在开始新的按钮不代表目前可重交；未标迟交也不代表按时。';
+  next.note = '已读取当前显示的历史提交记录；重交资格与是否按时以 Blackboard 页面为准。';
   return next;
 }
 
@@ -1133,7 +1216,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
     requireValue(typeof contentId === 'string' && ID.test(contentId), '请使用有效的 BB 作业 ID。');
     const listing = await listAssignmentsInternal(context, courseId, 15, 50);
     const matches = listing.assignments.filter((entry) => entry.contentId === contentId);
-    requireValue(matches.length === 1, '未在当前课程内容页核实该作业，请重新查找，不猜测入口。', 'not_found');
+    requireValue(matches.length === 1, '未在当前课程内容页找到该作业，请重新查询作业列表。', 'not_found');
     return matches[0];
   };
 
@@ -1165,11 +1248,12 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
       }, true);
     },
 
-    async listAssignments({ courseId, maxPages = 5, limit = 20 } = {}) {
+    async listAssignments({ courseId, maxPages = 5, limit = 20, checkStatus = false } = {}) {
       requireValue(typeof courseId === 'string' && ID.test(courseId), '请使用有效的 BB 课程 ID。');
+      requireValue(typeof checkStatus === 'boolean', 'checkStatus 必须为布尔值。');
       const pages = boundedInt(maxPages, 5, 1, 15, 'maxPages');
       const count = boundedInt(limit, 20, 1, 50, 'limit');
-      return run((context) => listAssignmentsInternal(context, courseId, pages, count), true);
+      return run((context) => listAssignmentsInternal(context, courseId, pages, count, checkStatus), true);
     },
 
     async inspectAssignment({ courseId, contentId, includeAttachmentNames = false } = {}) {
@@ -1185,7 +1269,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
           contentId,
           title: assignment.title,
           reviewUrl: target,
-          ...parseReview(page.text, { includeAttachmentNames }),
+          ...parseReview(page.text, { includeAttachmentNames, assignment }),
           headless: true,
           pageScriptsExecuted: false
         };

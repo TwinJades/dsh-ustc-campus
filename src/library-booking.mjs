@@ -150,7 +150,7 @@ const MESSAGES = Object.freeze({
   openHours: '所选时间不在该资源的开放时段内。',
   rulesUnreadable: '平台预约规则或占用信息无法完整读取，已停止，不能推测可预约。',
   durationRule: '预约时长不符合当前平台规则。',
-  advanceRule: '提前预约时间不符合当前平台规则。',
+  advanceRule: '所选时间不在平台允许的提前预约窗口内（需在最晚提前时间之后、且不超过最大可提前天数/小时数）。',
   futureOnly: '仅支持未来同一天的预约，结束须晚于开始。',
   intervalRule: '开始或结束时间不符合平台时间间隔。',
   occupied: '该时段已被占用。',
@@ -168,7 +168,7 @@ const MESSAGES = Object.freeze({
   captchaUnknown: '平台未返回可判定的预约验证码配置；无法确认是否免验证，请在官方预约界面由本人确认，本计划尚未提交。',
   rejected: '平台未接受该预约。',
   uncertain: '提交结果未确认；只会查询本人预约记录，不会重发。',
-  verified: '预约记录已出现在本人预约记录中；审核或生效状态以官方页面 resvStatus 为准。',
+  verified: '已在本人官方预约记录中查到该预约，审核与生效状态以官方页面为准。',
   busy: '此预约请求正在处理，请等待当前操作结束。',
   tooManyPlans: '待处理的预约计划过多，请先完成或等待已有计划过期。',
   recordsUnreadable: '本人预约记录结构变化，本次没有读全，已停止变更。',
@@ -759,10 +759,10 @@ function validateRoom(resource, content, people, nowEpoch) {
   if (durationRule.value && duration < durationRule.value) {
     return { ok: false, reason: 'duration_rule', message: MESSAGES.durationRule };
   }
-  if (earliestRule.value && advance < earliestRule.value) {
+  if (earliestRule.value && advance > earliestRule.value) {
     return { ok: false, reason: 'advance_rule', message: MESSAGES.advanceRule };
   }
-  if (latestRule.value && advance > latestRule.value) {
+  if (latestRule.value && advance < latestRule.value) {
     return { ok: false, reason: 'advance_rule', message: MESSAGES.advanceRule };
   }
   let interval = 1;

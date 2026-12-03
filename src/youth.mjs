@@ -36,6 +36,7 @@ import { shanghaiEpoch } from './public-fetch.mjs';
 export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
 export const YOUTH_LOGIN_URL = `${YOUTH_ORIGIN}/login`;
 export const YOUTH_SERVICE = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/`;
+export const YOUTH_ENROLLED_URL = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/myproject/HaveSign`;
 
 const API_BASE = `${YOUTH_ORIGIN}/login/wisdom-group-learning-bg/`;
 const CAS_ENTRY_URL = 'https://passport.ustc.edu.cn/login';
@@ -55,7 +56,8 @@ const MAX_TICKET_CHARS = 512;
 const MAX_TOKEN_CHARS = 4_096;
 const MAX_ID_CHARS = 128;
 const TICKET_PATTERN = /^ST-[A-Za-z0-9._-]{6,500}$/;
-const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+export const YOUTH_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const ID_PATTERN = YOUTH_ID_PATTERN;
 const LOCAL_TIME_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -338,27 +340,40 @@ async function exchangeTicket(context, ticket, options) {
 
   const token = tokenValue(body?.result?.token);
   if (!token) return { kind: 'failure' };
-  return { kind: 'token', token };
+  const userId = cleanId(body?.result?.userInfo?.id ?? body?.result?.userInfo?.userId ?? '');
+  return { kind: 'token', token, userId };
 }
 
-async function obtainToken(context, options) {
+export async function obtainYouthSession(context, options = {}) {
+  const opts = {
+    now: typeof options.now === 'function' ? options.now : Date.now,
+    timeout: boundedInteger(options.requestTimeoutMs ?? options.timeout, DEFAULT_TIMEOUT_MS, 1_000, 120_000)
+  };
+  if (!context || !context.request || typeof context.request.get !== 'function') {
+    return { kind: 'not_connected' };
+  }
   let ticket;
   try {
-    ticket = await casTicket(context, options);
+    ticket = await casTicket(context, opts);
   } catch {
     return { kind: 'failure' };
   }
   if (ticket.kind !== 'ticket') return ticket;
 
   try {
-    return await exchangeTicket(context, ticket.ticket, options);
+    return await exchangeTicket(context, ticket.ticket, opts);
   } catch {
     return { kind: 'failure' };
   }
 }
 
-async function youthQuery(context, token, operation, payload, options) {
+async function obtainToken(context, options) {
+  return obtainYouthSession(context, options);
+}
+
+export async function youthQuery(context, token, operation, payload, options = {}) {
   const timestamp = clockValue(options.now);
+  const timeout = boundedInteger(options.timeout ?? options.requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000);
   const params = new URLSearchParams();
   params.set('_t', String(timestamp));
   params.set('requestParams', encryptEnvelope({ ...payload, _t: timestamp }, token));
@@ -366,7 +381,7 @@ async function youthQuery(context, token, operation, payload, options) {
   let response;
   try {
     response = await context.request.get(`${API_BASE}${operation}?${params}`, {
-      timeout: options.timeout,
+      timeout,
       maxRedirects: 0,
       failOnStatusCode: false,
       headers: {
@@ -412,8 +427,71 @@ async function youthQuery(context, token, operation, payload, options) {
   }
 
   const value = body.result;
+  if (options.allowArray && Array.isArray(value)) {
+    return { kind: 'ok', value };
+  }
   return value && typeof value === 'object' && !Array.isArray(value)
     ? { kind: 'ok', value } : { kind: 'failure' };
+}
+
+export async function youthPost(context, token, operation, payload = {}, options = {}) {
+  if (!context || !context.request || typeof context.request.post !== 'function') {
+    return { kind: 'failure', reason: 'no_post' };
+  }
+  const timestamp = clockValue(options.now);
+  const timeout = boundedInteger(options.timeout ?? options.requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000);
+  const params = new URLSearchParams();
+  params.set('_t', String(timestamp));
+  params.set('requestParams', encryptEnvelope({ _t: timestamp }, token));
+
+  let response;
+  try {
+    response = await context.request.post(`${API_BASE}${operation}?${params}`, {
+      data: { requestParams: encryptEnvelope({ ...payload, _t: timestamp }, token) },
+      timeout,
+      maxRedirects: 0,
+      failOnStatusCode: false,
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'X-Access-Token': token
+      }
+    });
+  } catch {
+    return { kind: 'uncertain' };
+  }
+
+  const status = responseStatus(response);
+  if (status === 401 || status === 403 || (status >= 300 && status < 400)) {
+    await disposeResponse(response);
+    return { kind: 'not_connected' };
+  }
+  if (status !== 200) {
+    await disposeResponse(response);
+    return { kind: 'uncertain' };
+  }
+
+  const text = await responseText(response);
+  await disposeResponse(response);
+  if (text === null) return { kind: 'uncertain' };
+
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return looksLikeLoginPage(text)
+      ? { kind: 'not_connected' }
+      : { kind: 'uncertain' };
+  }
+  if (!body || typeof body !== 'object') return { kind: 'uncertain' };
+  const message = cleanText(body.message ?? '', 240);
+  if (body.success === true) {
+    return { kind: 'ok', value: body.result ?? null, message };
+  }
+  if (/token|login|登录/i.test(message)) {
+    return { kind: 'not_connected', message };
+  }
+  return { kind: 'rejected', message: message || '二课平台未接受本次操作。' };
 }
 
 async function listPage(context, token, pageNo, pageSize, options) {
@@ -632,6 +710,367 @@ function notConnectedError(error) {
     || reason === 'not-connected';
 }
 
+export { cleanText, cleanId, intOrNull, localTime, locationOf, registration, notConnectedError };
+
+function numberOrNull(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function intOrNull(value) {
+  const num = numberOrNull(value);
+  return num !== null && Number.isSafeInteger(num) ? num : null;
+}
+
+export function formatEnrollmentRatio(enrolledCount, capacity) {
+  if (enrolledCount === null) return null;
+  if (capacity !== null && capacity > 0) return `${enrolledCount}/${capacity}`;
+  if (capacity === 0) return `${enrolledCount}/不限`;
+  return `${enrolledCount}/未知`;
+}
+
+export function deriveCancelPolicy(record) {
+  if (!record || typeof record !== 'object') {
+    return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，无法确认是否允许取消报名' };
+  }
+  if (String(record.examineStatus) === '-3') {
+    return { cancelAllowed: false, cancelRuleNote: '该项目已异常结项/终止，不可取消报名' };
+  }
+  if (String(record.cancelSign) === '0') {
+    return { cancelAllowed: false, cancelRuleNote: '该项目设置为不可取消报名' };
+  }
+  if (Number(record.signInfo) === 1 && Number(record.applyStatus) === 28) {
+    return { cancelAllowed: false, cancelRuleNote: '该项目已截止且不可取消报名' };
+  }
+  return { cancelAllowed: true, cancelRuleNote: '可在官方「已参与项目」页面或通过确认式取消工具取消报名' };
+}
+
+function deriveCheckInInfo(record) {
+  const isOnline = String(record?.form) === '1';
+  const signInRequired = record?.signInType !== undefined && record?.signInType !== null
+    ? !isOnline && Number(record.signInType) === 0
+    : null;
+  const signOutRequired = record?.signOutType !== undefined && record?.signOutType !== null
+    ? !isOnline && Number(record.signOutType) === 0
+    : null;
+  const checkInNote = isOnline
+    ? '该项目为线上参与/提交形式；请注意官方提示“线上参加项目不能获取第二课堂学时”，具体以活动说明为准。'
+    : (signInRequired || signOutRequired)
+      ? `需要现场${signInRequired && signOutRequired ? '签到与签退' : signInRequired ? '签到' : '签退'}；请本人前往活动现场并在青春科大官方「已参与项目」页面完成。`
+      : '请按活动说明参加并在青春科大官方页面核对考勤与学时状态。';
+  return {
+    participationMode: isOnline ? 'online' : 'offline',
+    signInRequired,
+    signOutRequired,
+    officialPortalUrl: YOUTH_ENROLLED_URL,
+    checkInNote
+  };
+}
+
+function mapActivitySummary(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const id = cleanId(record.id ?? record.itemId);
+  const title = cleanText(record.itemName ?? record.title, 200);
+  if (!id || !title) return null;
+  const holdStart = cleanText(record.st ?? record.startTime, 32) || null;
+  const holdEnd = cleanText(record.et ?? record.endTime, 32) || null;
+  const capacity = intOrNull(record.peopleNum);
+  const enrolledCount = intOrNull(record.applyNum);
+  return {
+    id,
+    title,
+    module: cleanText(record.moduleName ?? record.module_dictText, 80) || null,
+    organizer: cleanText(record.businessDeptName ?? record.bussinessDeptName ?? record.businessDeptId_dictText, 120) || null,
+    statusText: cleanText(record.itemStatus_dictText ?? record.applyStatus_dictText, 40) || null,
+    applyStart: cleanText(record.applySt, 32) || null,
+    applyEnd: cleanText(record.applyEt, 32) || null,
+    holdStart,
+    holdEnd,
+    location: locationOf(record) || null,
+    hours: numberOrNull(record.validHour ?? record.serviceHour),
+    capacity,
+    enrolledCount,
+    enrollmentRatio: formatEnrollmentRatio(enrolledCount, capacity),
+    remainingSlots: enrolledCount !== null && capacity !== null && capacity > 0
+      ? Math.max(0, capacity - enrolledCount)
+      : null,
+    registered: registration(record),
+    isSeries: String(record.itemCategory) === '1',
+    marathon: Number(record.marathon) === 1,
+    needSignInfo: String(record.needSignInfo) === '1',
+    detailRequiredForHoldTime: !holdStart
+  };
+}
+
+const ACTIVITY_ENDPOINTS = Object.freeze({
+  enrolling: 'mobile/item/enrolmentList',
+  ended: 'mobile/item/endList',
+  enrolled: 'item/scParticipateItem/list'
+});
+
+const MODULE_LABELS = Object.freeze({
+  d: '德',
+  z: '智',
+  t: '体',
+  m: '美',
+  l: '劳'
+});
+
+export async function listYouthActivities({
+  context,
+  now = Date.now,
+  requestTimeoutMs = DEFAULT_TIMEOUT_MS,
+  mode = 'enrolling',
+  keyword = '',
+  page = 1,
+  pageSize = 20
+} = {}) {
+  const normalizedMode = typeof mode === 'string' && Object.hasOwn(ACTIVITY_ENDPOINTS, mode) ? mode : null;
+  if (!normalizedMode) {
+    return { state: 'invalid', message: 'mode 必须是 enrolling、ended 或 enrolled。', items: [], untrustedContent: true };
+  }
+  const kw = cleanText(keyword, 100);
+  const pageNo = boundedInteger(page, 1, 1, 50);
+  const size = boundedInteger(pageSize, 20, 1, 50);
+  const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
+
+  const session = await obtainYouthSession(context, opts);
+  if (session.kind !== 'token') {
+    return {
+      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      mode: normalizedMode,
+      items: [],
+      untrustedContent: true
+    };
+  }
+
+  const payload = {
+    pageNo,
+    pageSize: size,
+    ...(normalizedMode === 'enrolled' ? { queryCatelog: 0 } : {}),
+    ...(kw ? { itemName: kw } : {})
+  };
+  const res = await youthQuery(context, session.token, ACTIVITY_ENDPOINTS[normalizedMode], payload, opts);
+  if (res.kind !== 'ok') {
+    return {
+      state: res.kind === 'not_connected' ? 'not_connected' : 'failure',
+      mode: normalizedMode,
+      items: [],
+      untrustedContent: true
+    };
+  }
+  const records = Array.isArray(res.value.records) ? res.value.records : null;
+  const total = intOrNull(res.value.total);
+  if (!records || records.length > MAX_RESPONSE_ROWS) {
+    return { state: 'failure', mode: normalizedMode, items: [], untrustedContent: true };
+  }
+  const items = records.map(mapActivitySummary).filter(Boolean).slice(0, size);
+  return {
+    state: items.length > 0 ? 'ok' : 'empty',
+    mode: normalizedMode,
+    page: pageNo,
+    pageSize: size,
+    total: total ?? items.length,
+    items,
+    officialPortalUrl: normalizedMode === 'enrolled' ? YOUTH_ENROLLED_URL : YOUTH_SERVICE,
+    note: '列表中的 applyStart/applyEnd 为报名起止时间；若 holdStart 为空，请调用 youth_activity_detail 获取实际举办时间。',
+    untrustedContent: true
+  };
+}
+
+export async function getYouthActivityDetail({
+  context,
+  now = Date.now,
+  requestTimeoutMs = DEFAULT_TIMEOUT_MS,
+  itemId
+} = {}) {
+  const id = cleanId(itemId);
+  if (!id) {
+    return { state: 'invalid', message: '请提供有效的二课活动 ID。', untrustedContent: true };
+  }
+  const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
+  const session = await obtainYouthSession(context, opts);
+  if (session.kind !== 'token') {
+    return {
+      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      itemId: id,
+      untrustedContent: true
+    };
+  }
+  const res = await youthQuery(context, session.token, 'item/scItem/queryById', { id }, opts);
+  if (res.kind !== 'ok') {
+    return {
+      state: res.kind === 'not_connected' ? 'not_connected' : 'failure',
+      itemId: id,
+      untrustedContent: true
+    };
+  }
+  const raw = res.value;
+  const base = mapActivitySummary({ ...raw, id: raw.id ?? id });
+  if (!base) {
+    return { state: 'failure', itemId: id, untrustedContent: true };
+  }
+  let children = [];
+  if (base.isSeries) {
+    const childRes = await youthQuery(
+      context,
+      session.token,
+      'item/scItem/selectSignChirdItem',
+      { id },
+      { ...opts, allowArray: true }
+    );
+    if (childRes.kind === 'ok' && Array.isArray(childRes.value)) {
+      children = childRes.value.map(mapActivitySummary).filter(Boolean).slice(0, 50);
+    }
+  }
+  const cancelPolicy = deriveCancelPolicy(raw);
+  const checkIn = deriveCheckInInfo(raw);
+  return {
+    state: 'ok',
+    ...base,
+    summary: cleanText(raw.conceive ?? raw.itemIntro ?? raw.remark, 600) || null,
+    applyStatus: intOrNull(raw.applyStatus),
+    examineStatus: intOrNull(raw.examineStatus),
+    ...cancelPolicy,
+    ...checkIn,
+    ...(base.isSeries ? { children } : {}),
+    untrustedContent: true
+  };
+}
+
+export async function readYouthCredits({
+  context,
+  now = Date.now,
+  requestTimeoutMs = DEFAULT_TIMEOUT_MS,
+  page = 1,
+  pageSize = 20
+} = {}) {
+  const pageNo = boundedInteger(page, 1, 1, 50);
+  const size = boundedInteger(pageSize, 20, 1, 50);
+  const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
+  const session = await obtainYouthSession(context, opts);
+  if (session.kind !== 'token') {
+    return {
+      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      untrustedContent: true
+    };
+  }
+
+  let userId = session.userId;
+  if (!userId) {
+    const infoRes = await youthQuery(context, session.token, 'paramdesign/scMyInfo/info', {}, opts);
+    if (infoRes.kind === 'not_connected') {
+      return { state: 'not_connected', untrustedContent: true };
+    }
+    if (infoRes.kind === 'ok') {
+      userId = cleanId(infoRes.value.id ?? infoRes.value.userId ?? '');
+    }
+  }
+  if (!userId) {
+    return { state: 'failure', message: '无法确定当前账号的二课用户标识。', untrustedContent: true };
+  }
+
+  const summaryRes = await youthQuery(
+    context,
+    session.token,
+    'score/scScoreReport/getModuleScoreAndHours',
+    { userId },
+    opts
+  );
+  if (summaryRes.kind !== 'ok') {
+    return {
+      state: summaryRes.kind === 'not_connected' ? 'not_connected' : 'failure',
+      untrustedContent: true
+    };
+  }
+
+  const moduleHours = {};
+  for (const [k, label] of Object.entries(MODULE_LABELS)) {
+    const val = numberOrNull(summaryRes.value.hours?.[k] ?? summaryRes.value.hours?.[label]);
+    if (val !== null) moduleHours[label] = val;
+  }
+  const moduleScores = {};
+  for (const [k, label] of Object.entries(MODULE_LABELS)) {
+    const val = numberOrNull(summaryRes.value.score?.[k] ?? summaryRes.value.score?.[label]);
+    if (val !== null) moduleScores[label] = val;
+  }
+  const moduleActivities = {};
+  for (const [k, label] of Object.entries(MODULE_LABELS)) {
+    const val = intOrNull(summaryRes.value.activity?.[k] ?? summaryRes.value.activity?.[label]);
+    if (val !== null) moduleActivities[label] = val;
+  }
+
+  const hoursRes = await youthQuery(
+    context,
+    session.token,
+    'score/scScoreReport/userScoreHours',
+    { userId },
+    { ...opts, allowArray: true }
+  );
+  const creditItems = [];
+  if (hoursRes.kind === 'ok' && Array.isArray(hoursRes.value) && hoursRes.value[0]?.itemMap) {
+    const itemMap = hoursRes.value[0].itemMap;
+    for (const [k, label] of Object.entries(MODULE_LABELS)) {
+      const list = Array.isArray(itemMap[k]) ? itemMap[k] : [];
+      for (const entry of list) {
+        const itemName = cleanText(entry?.itemName, 200);
+        const hours = numberOrNull(entry?.hours);
+        if (itemName) creditItems.push({ module: label, itemName, hours });
+      }
+    }
+  }
+
+  const attendanceRes = await youthQuery(
+    context,
+    session.token,
+    'scVolunteerService/scVolunteerService/list',
+    { pageNo, pageSize: size },
+    opts
+  );
+  const statusDict = { '0': '待处理', '1': '已转化', '2': '入学前' };
+  let attendance = [];
+  let attendanceState = 'unavailable';
+  let attendanceTotal = 0;
+  if (attendanceRes.kind === 'ok' && Array.isArray(attendanceRes.value.records)) {
+    attendanceTotal = intOrNull(attendanceRes.value.total) ?? attendanceRes.value.records.length;
+    attendance = attendanceRes.value.records.slice(0, size).map((rec) => {
+      const itemName = cleanText(rec?.itemName, 200);
+      if (!itemName) return null;
+      const dt = rec?.dataType == null ? '' : String(rec.dataType);
+      return {
+        id: cleanId(rec?.id) || null,
+        itemName,
+        signInTime: cleanText(rec?.signInTime, 32) || null,
+        signOutTime: cleanText(rec?.signOutTime, 32) || null,
+        createTime: cleanText(rec?.createTime, 32) || null,
+        conversionStatus: statusDict[dt] ?? (cleanText(dt, 20) || null)
+      };
+    }).filter(Boolean);
+    attendanceState = attendance.length > 0 ? 'ok' : 'empty';
+  }
+
+  return {
+    state: 'ok',
+    sumScore: numberOrNull(summaryRes.value.sumScore),
+    moduleHours,
+    moduleScores,
+    moduleActivities,
+    creditItems: creditItems.slice(0, 100),
+    creditItemsTruncated: creditItems.length > 100,
+    attendanceState,
+    attendancePage: pageNo,
+    attendancePageSize: size,
+    attendanceTotal,
+    attendanceRecords: attendance,
+    officialPortalUrl: YOUTH_ENROLLED_URL,
+    untrustedContent: true
+  };
+}
+
 /**
  * Bind the reader to the school module's authenticated browser context.
  *
@@ -646,41 +1085,59 @@ function notConnectedError(error) {
  * authenticated context they keep open themselves.
  */
 export function createYouth({ withSchoolContext, acquireContext, ...options } = {}) {
-  if (typeof withSchoolContext === 'function') {
-    return Object.freeze({
-      async read({ from, through } = {}) {
-        let captured = null;
-        try {
-          const returned = await withSchoolContext(async context => {
-            captured = context
-              ? await readEnrolled({ context, ...options, from, through })
-              : result('not_connected');
-            return captured;
-          });
-          if (isReadResult(returned)) return returned;
-          if (isReadResult(captured)) return captured;
-          return result('failure');
-        } catch (error) {
-          return result(notConnectedError(error) ? 'not_connected' : 'failure');
-        }
-      }
-    });
-  }
-
-  if (typeof acquireContext !== 'function') {
+  if (typeof withSchoolContext !== 'function' && typeof acquireContext !== 'function') {
     throw new TypeError('withSchoolContext or acquireContext must be a function');
   }
 
-  return Object.freeze({
-    async read({ from, through } = {}) {
-      let context;
+  async function runScoped(fn, fallback) {
+    if (typeof withSchoolContext === 'function') {
+      let captured = null;
       try {
-        context = await acquireContext();
+        const returned = await withSchoolContext(async (context) => {
+          captured = context ? await fn(context) : fallback('not_connected');
+          return captured;
+        });
+        if (returned && typeof returned === 'object' && typeof returned.state === 'string') return returned;
+        if (captured && typeof captured === 'object' && typeof captured.state === 'string') return captured;
+        return fallback('failure');
       } catch (error) {
-        return result(notConnectedError(error) ? 'not_connected' : 'failure');
+        return fallback(notConnectedError(error) ? 'not_connected' : 'failure');
       }
-      if (!context) return result('not_connected');
-      return readEnrolled({ context, ...options, from, through });
+    }
+    let context;
+    try {
+      context = await acquireContext();
+    } catch (error) {
+      return fallback(notConnectedError(error) ? 'not_connected' : 'failure');
+    }
+    if (!context) return fallback('not_connected');
+    return fn(context);
+  }
+
+  return Object.freeze({
+    read({ from, through } = {}) {
+      return runScoped(
+        (context) => readEnrolled({ context, ...options, from, through }),
+        (state) => result(state)
+      );
+    },
+    listActivities(args = {}) {
+      return runScoped(
+        (context) => listYouthActivities({ context, ...options, ...args }),
+        (state) => ({ state, items: [], untrustedContent: true })
+      );
+    },
+    getActivityDetail(args = {}) {
+      return runScoped(
+        (context) => getYouthActivityDetail({ context, ...options, ...args }),
+        (state) => ({ state, untrustedContent: true })
+      );
+    },
+    readCredits(args = {}) {
+      return runScoped(
+        (context) => readYouthCredits({ context, ...options, ...args }),
+        (state) => ({ state, untrustedContent: true })
+      );
     }
   });
 }

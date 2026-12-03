@@ -11,21 +11,12 @@
  * https://www.ustc.edu.cn/info/1029/25470.htm.  The announcement itself is an
  * image; this module only reads the machine-readable page above.
  *
- * Verified coverage on 2026-12-02:
- *   - category "校园班车" only.  "高新园区", "太湖路园区" and "国金院" are
- *     separate timetables and are deliberately not mixed in.
- *   - Six directed routes: 东区→西区, 西区→东区, 东区→南区, 南区→东区,
- *     南区→西区, 西区→南区.  The page returns every route that starts at the
- *     selected startpoint; the destination filter is applied here.
- *   - Campuses: 东区, 西区, 南区.  北区 is only listed as an intermediate
- *     stop on the 东区→西区 and 南区→西区 directions; westbound pages do not
- *     list it.  It therefore never originates a trip here.
- *   - The page publishes a single schedule date (currently 2026-08-30) and
- *     two independent classes: 工作日 and 节假日.  It does not publish a
- *     statutory holiday calendar, so a calendar date alone cannot select one
- *     class.  The caller must pass `scheduleType`; without it the module
- *     fetches both classes, returns `state:'needs_schedule_type'`, and never
- *     presents a weekday guess as the exact timetable.
+ * Verified coverage on 2026-12-03:
+ *   - category "校园班车" (`busTimetable`): 东区, 西区, 南区, 北区 (intermediate on east/south->west).
+ *   - category "高新园区" (`busTimetable/xyy`): 东区 <-> 西区 <-> 先研院 <-> 高新园区 (工作日 & 双休节假日).
+ *   - category "太湖路园区" (`busTimetable/thl`): 太湖路园区 <-> 东区 (周一至周六 & 周日).
+ *   - 中区 (中校区) has no standalone stop; queries map to nearest 东区/西区 hub stops with explicit guidance.
+ *   - 国金院 is not available on the mobile timetable selector.
  *
  * The module never writes anything and never accepts a user-supplied URL.
  * It keeps a bounded per-process cache of the last good page per
@@ -39,19 +30,21 @@ import { errorText, fetchText, sanitizeText } from './public-fetch.mjs';
 
 export const TRANSIT_SOURCE = Object.freeze({
   id: 'ustc-campus-shuttle',
-  label: '中国科学技术大学班车查询（校园班车）',
+  label: '中国科学技术大学班车查询（校园班车 / 高新园区 / 太湖路园区）',
   baseUrl: 'https://weixine.ustc.edu.cn/ustcqy/mobile/busTimetable',
+  gaoxinUrl: 'https://weixine.ustc.edu.cn/ustcqy/mobile/busTimetable/xyy',
+  taihuUrl: 'https://weixine.ustc.edu.cn/ustcqy/mobile/busTimetable/thl',
   host: 'weixine.ustc.edu.cn',
   category: '校园班车',
   officialIndexUrl: 'https://www.ustc.edu.cn/ggfw/xxcx.htm',
-  campuses: Object.freeze(['东区', '西区', '南区', '北区']),
+  campuses: Object.freeze(['东区', '西区', '南区', '北区', '中区', '高新园区', '先研院', '太湖路园区']),
   dayTypes: Object.freeze(['workday', 'holiday']),
   timeBasis: 'origin-departure',
   coverage:
-    '仅校园班车（东区/西区/南区；北区只在东区→西区、南区→西区方向作为中途站）；不含高新园区、太湖路园区、国金院；只公布始发站发车时间，不推断中途站到发时刻',
+    '覆盖校园班车（东区/西区/南区；北区仅部分方向中途站）、高新园区（东区/西区/先研院/高新园区）、太湖路园区（东区/太湖路园区），并提供中区就近东区/西区换乘建议；暂未接入国金院',
   calendarNote:
-    '官方页面只区分工作日与节假日，不提供按日期生效的法定节假日、调休、学期或寒暑假日历；weekdayHint 只是按星期给出的提示，不作为最终选择',
-  verifiedOn: '2026-12-02'
+    '官方时刻表分为工作日与节假日两套（太湖路园区按周一至周六与周日分表），法定节假日、调休或寒暑假安排请以校方公告为准；weekdayHint 仅作星期参考',
+  verifiedOn: '2026-12-03'
 });
 
 const SOURCE_HOSTS = [TRANSIT_SOURCE.host];
@@ -88,8 +81,23 @@ const CAMPUS_ALIASES = new Map([
   ['南区', '南区'],
   ['南校区', '南区'],
   ['北区', '北区'],
-  ['北校区', '北区']
+  ['北校区', '北区'],
+  ['中区', '中区'],
+  ['中校区', '中区'],
+  ['高新园区', '高新园区'],
+  ['高新校区', '高新园区'],
+  ['高新', '高新园区'],
+  ['先研院', '先研院'],
+  ['先进技术研究院', '先研院'],
+  ['太湖路园区', '太湖路园区'],
+  ['太湖路校区', '太湖路园区'],
+  ['太湖路', '太湖路园区']
 ]);
+
+const GAOXIN_LINE_STOPS = new Set(['高新园区', '先研院']);
+const TAIHU_LINE_STOP = '太湖路园区';
+const CORE_CAMPUSES = new Set(['东区', '西区', '南区', '北区']);
+const MIDDLE_CAMPUS_NOTE = '中校区校内无独立班车站点（东侧经下穿隧道连东区、西侧经肥西路连西区、北侧经黄山路连北区），已按就近东区/西区站点查询。';
 
 class SourceShapeError extends Error {
   constructor(message) {
@@ -157,6 +165,206 @@ function sourceUrl(dayType, fromCampus) {
   url.searchParams.append('week[]', dayType === 'holiday' ? '节假日' : '工作日');
   url.searchParams.set('startpoint', fromCampus);
   return url.href;
+}
+
+function normalizeStopHeader(raw) {
+  const cleaned = sanitizeText(raw, 40).replace(/[-–—>\s]/g, '');
+  return normalizeCampus(cleaned);
+}
+
+function extractScheduleDateFromText(text) {
+  const match = SCHEDULE_DATE_PATTERN.exec(text);
+  if (!match) {
+    throw new SourceShapeError('官方时刻表页面未给出可解析的运行日期');
+  }
+  const month = String(Number(match[2])).padStart(2, '0');
+  const day = String(Number(match[3])).padStart(2, '0');
+  const scheduleDate = `${match[1]}-${month}-${day}`;
+  if (!calendarDate(scheduleDate)) {
+    throw new SourceShapeError('官方时刻表页面给出了无效的运行日期');
+  }
+  return scheduleDate;
+}
+
+function extractTableMatrix($, $table, colCount) {
+  const rows = [];
+  const spans = new Array(colCount).fill(null);
+  $table.find('tr').each((_, tr) => {
+    const $tr = $(tr);
+    if ($tr.find('th').length > 0) return;
+    const cells = $tr.children('td').toArray();
+    if (cells.length === 0) return;
+    const row = new Array(colCount).fill('');
+    let cellIdx = 0;
+    for (let col = 0; col < colCount; col += 1) {
+      if (spans[col] && spans[col].remaining > 0) {
+        row[col] = spans[col].text;
+        spans[col].remaining -= 1;
+        if (spans[col].remaining === 0) spans[col] = null;
+        continue;
+      }
+      const td = cells[cellIdx++];
+      if (!td) continue;
+      const $td = $(td);
+      const text = sanitizeText($td.text(), 60);
+      row[col] = text;
+      const rowspan = Number($td.attr('rowspan') || 1);
+      if (Number.isInteger(rowspan) && rowspan > 1) {
+        spans[col] = { text, remaining: rowspan - 1 };
+      }
+    }
+    rows.push(row);
+  });
+  return rows;
+}
+
+const NOTE_TIME_PATTERN = /^(\d{1,2}):(\d{2})(?:\s*[（(]([^)）]+)[)）])?/;
+
+function parseCellTimeWithNote(raw) {
+  const text = sanitizeText(raw, 60).replace(/\s+/g, '');
+  if (!text) return null;
+  if (text.includes('即停即走')) return { kind: 'pass_through', text: '即停即走' };
+  const direct = normaliseTime(text);
+  if (direct) return { kind: 'time', ...direct, note: null };
+  const match = NOTE_TIME_PATTERN.exec(text);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return null;
+  return {
+    kind: 'time',
+    time: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    minutes: hour * 60 + minute,
+    publicBus: false,
+    note: match[3] || null
+  };
+}
+
+function parseGaoxinPage(html) {
+  if (typeof html !== 'string' || html.trim() === '') {
+    throw new SourceShapeError('高新园区时刻表返回了空页面');
+  }
+  const $ = load(html);
+  const tipText = sanitizeText($('.top_tip_div').first().text() || $('body').text(), MAX_SCHEDULE_TEXT);
+  if (!tipText.includes('高新校区班车运行时刻表')) {
+    throw new SourceShapeError('高新园区时刻表页面缺少标识');
+  }
+  const scheduleDate = extractScheduleDateFromText(tipText);
+  const outer = $('.bus_table').first();
+  if (outer.length === 0) {
+    throw new SourceShapeError('高新园区时刻表页面缺少表格');
+  }
+
+  const sections = { workday: [], holiday: [] };
+  const issues = [];
+  let currentClass = null;
+
+  outer.children('tbody').children('tr').each((_, tr) => {
+    const $tr = $(tr);
+    const nested = $tr.find('table');
+    if (nested.length === 0) {
+      const heading = sanitizeText($tr.text(), 80);
+      if (heading.includes('工作日')) currentClass = 'workday';
+      else if (heading.includes('节假日')) currentClass = 'holiday';
+      return;
+    }
+    if (!currentClass) return;
+    nested.each((__, tbl) => {
+      const $tbl = $(tbl);
+      const stops = $tbl.find('th').map((___, th) => normalizeStopHeader($(th).text())).get();
+      if (stops.length < 2 || stops.some((stop) => !stop)) {
+        issues.push('高新园区时刻表存在无法识别的站点表头');
+        return;
+      }
+      const matrix = extractTableMatrix($, $tbl, stops.length);
+      const parsedRows = [];
+      for (const rawRow of matrix) {
+        const parsedCells = rawRow.map(parseCellTimeWithNote);
+        if (!parsedCells.some((cell) => cell?.kind === 'time')) continue;
+        parsedRows.push(parsedCells);
+      }
+      sections[currentClass].push({ stops, rows: parsedRows });
+    });
+  });
+
+  if (sections.workday.length === 0 && sections.holiday.length === 0) {
+    throw new SourceShapeError('高新园区时刻表未解析出有效班次');
+  }
+
+  return {
+    category: '高新园区',
+    scheduleDate,
+    scheduleText: tipText || null,
+    sections,
+    issues
+  };
+}
+
+function parseTaihuPage(html) {
+  if (typeof html !== 'string' || html.trim() === '') {
+    throw new SourceShapeError('太湖路园区时刻表返回了空页面');
+  }
+  const $ = load(html);
+  const tipText = sanitizeText($('.top_tip_div').first().text() || $('body').text(), MAX_SCHEDULE_TEXT);
+  if (!tipText.includes('太湖路园区班车运行时刻表')) {
+    throw new SourceShapeError('太湖路园区时刻表页面缺少标识');
+  }
+  const scheduleDate = extractScheduleDateFromText(tipText);
+  const outer = $('.bus_table').first();
+  if (outer.length === 0) {
+    throw new SourceShapeError('太湖路园区时刻表页面缺少表格');
+  }
+
+  const sections = { mon_sat: [], sunday: [] };
+  const issues = [];
+  let currentSection = null;
+
+  outer.children('tbody').children('tr').each((_, tr) => {
+    const $tr = $(tr);
+    const nested = $tr.find('table');
+    if (nested.length === 0) {
+      const heading = sanitizeText($tr.text(), 80);
+      if (heading.includes('周一至周六')) currentSection = 'mon_sat';
+      else if (heading.includes('周日')) currentSection = 'sunday';
+      return;
+    }
+    if (!currentSection) return;
+    nested.each((__, tbl) => {
+      const $tbl = $(tbl);
+      const stops = $tbl.find('th').map((___, th) => normalizeStopHeader($(th).text())).get();
+      if (stops.length < 2 || stops.some((stop) => !stop)) {
+        issues.push('太湖路园区时刻表存在无法识别的站点表头');
+        return;
+      }
+      const matrix = extractTableMatrix($, $tbl, stops.length);
+      const parsedRows = [];
+      for (const rawRow of matrix) {
+        const parsedCells = rawRow.map(parseCellTimeWithNote);
+        if (!parsedCells.some((cell) => cell?.kind === 'time')) continue;
+        parsedRows.push(parsedCells);
+      }
+      sections[currentSection].push({ stops, rows: parsedRows });
+    });
+  });
+
+  if (sections.mon_sat.length === 0 && sections.sunday.length === 0) {
+    throw new SourceShapeError('太湖路园区时刻表未解析出有效班次');
+  }
+
+  if (
+    sections.sunday.length >= 2
+    && sections.sunday.every((tbl) => tbl.stops.join('>') === '太湖路园区>东区')
+  ) {
+    issues.push('官方太湖路园区周日时刻表第二张子表表头也写为「太湖路园区->东区」（疑似官网排版错标，未自动改写），请结合官网原文核对');
+  }
+
+  return {
+    category: '太湖路园区',
+    scheduleDate,
+    scheduleText: tipText || null,
+    sections,
+    issues
+  };
 }
 
 function normaliseTime(raw) {
@@ -285,12 +493,12 @@ function parsePage(html, dayType) {
   };
 }
 
-function emptySource(url, dayType, basis = 'class') {
+function emptySource(url, dayType, basis = 'class', category = TRANSIT_SOURCE.category) {
   return {
     id: TRANSIT_SOURCE.id,
     label: TRANSIT_SOURCE.label,
     url,
-    category: TRANSIT_SOURCE.category,
+    category,
     dayType,
     scheduleDate: null,
     scheduleDateText: null,
@@ -310,7 +518,7 @@ function sourceFromEntry(entry, basis = 'class') {
     id: TRANSIT_SOURCE.id,
     label: TRANSIT_SOURCE.label,
     url: entry.url,
-    category: TRANSIT_SOURCE.category,
+    category: entry.category ?? TRANSIT_SOURCE.category,
     dayType: entry.dayType,
     scheduleDate: entry.scheduleDate,
     scheduleDateText: entry.scheduleText,
@@ -372,6 +580,60 @@ function selectRoutes(routes, fromCampus, toCampus) {
   return selected;
 }
 
+function selectTableRoutes(tables, fromCampus, toCampus) {
+  const selected = [];
+  for (const table of tables) {
+    const fromIdx = table.stops.indexOf(fromCampus);
+    if (fromIdx < 0) continue;
+    const toIdx = table.stops.indexOf(toCampus, fromIdx + 1);
+    if (toIdx <= fromIdx) continue;
+    let hasPassThroughOrigin = false;
+    const departures = [];
+    for (const row of table.rows) {
+      const originCell = row[fromIdx];
+      const firstTimed = row.find((cell) => cell?.kind === 'time');
+      const stopTimes = {};
+      for (let i = 0; i < table.stops.length; i += 1) {
+        const c = row[i];
+        if (!c) continue;
+        stopTimes[table.stops[i]] = c.kind === 'pass_through'
+          ? '即停即走'
+          : (c.note ? `${c.time}(${c.note})` : c.time);
+      }
+      if (originCell?.kind === 'time') {
+        departures.push({
+          time: originCell.time,
+          minutes: originCell.minutes,
+          publicBus: false,
+          ...(originCell.note ? { note: originCell.note } : {}),
+          ...(originCell.note && /仅周六/.test(originCell.note) ? { saturdayOnly: true } : {}),
+          stopTimes
+        });
+      } else if (originCell?.kind === 'pass_through' && firstTimed) {
+        hasPassThroughOrigin = true;
+        departures.push({
+          time: firstTimed.time,
+          minutes: firstTimed.minutes,
+          publicBus: false,
+          passThrough: true,
+          note: `${fromCampus}为即停即走，时刻为始发站(${table.stops[0]})发车时间 ${firstTimed.time}`,
+          stopTimes
+        });
+      }
+    }
+    departures.sort((left, right) => left.minutes - right.minutes);
+    if (departures.length === 0) continue;
+    selected.push({
+      id: table.stops.join('-'),
+      stops: table.stops.slice(),
+      destinationIsIntermediate: toIdx < table.stops.length - 1,
+      ...(hasPassThroughOrigin ? { originIsPassThrough: true } : {}),
+      departures
+    });
+  }
+  return selected;
+}
+
 function flattenDepartures(routes) {
   const departures = [];
   let truncated = false;
@@ -385,6 +647,10 @@ function flattenDepartures(routes) {
         time: departure.time,
         minutes: departure.minutes,
         publicBus: departure.publicBus,
+        ...(departure.passThrough ? { passThrough: true } : {}),
+        ...(departure.note ? { note: departure.note } : {}),
+        ...(departure.saturdayOnly ? { saturdayOnly: true } : {}),
+        ...(departure.stopTimes ? { stopTimes: departure.stopTimes } : {}),
         route: route.stops.join(' → '),
         stops: route.stops.slice(),
         destinationIsIntermediate: route.destinationIsIntermediate
@@ -436,16 +702,43 @@ export function createCampusTransit(options = {}) {
     cache.set(key, entry);
   }
 
-  async function fetchSchedule(url, dayType) {
+  async function fetchSchedule(url, dayType, parser = 'campus') {
     const html = await fetchText(url, {
       fetch: fetchImpl,
       allowHosts: SOURCE_HOSTS,
       timeoutMs: FETCH_TIMEOUT_MS,
       maxBytes: MAX_BYTES
     });
+    if (parser === 'gaoxin') {
+      const parsed = parseGaoxinPage(html);
+      return {
+        url,
+        category: parsed.category,
+        dayType,
+        scheduleDate: parsed.scheduleDate,
+        scheduleText: parsed.scheduleText,
+        sections: parsed.sections,
+        issues: parsed.issues,
+        fetchedAt: nowValue(now)
+      };
+    }
+    if (parser === 'taihu') {
+      const parsed = parseTaihuPage(html);
+      return {
+        url,
+        category: parsed.category,
+        dayType,
+        scheduleDate: parsed.scheduleDate,
+        scheduleText: parsed.scheduleText,
+        sections: parsed.sections,
+        issues: parsed.issues,
+        fetchedAt: nowValue(now)
+      };
+    }
     const parsed = parsePage(html, dayType);
     return {
       url,
+      category: TRANSIT_SOURCE.category,
       dayType,
       scheduleDate: parsed.scheduleDate,
       scheduleText: parsed.scheduleText,
@@ -455,7 +748,7 @@ export function createCampusTransit(options = {}) {
     };
   }
 
-  async function load(url, dayType, key) {
+  async function load(url, dayType, key, parser = 'campus') {
     const cached = cache.get(key);
     if (cached && nowValue(now) - cached.fetchedAt < FRESH_MS) {
       return { entry: cached, cached: true, stale: false, error: null };
@@ -463,7 +756,7 @@ export function createCampusTransit(options = {}) {
     const pending = inflight.get(key);
     if (pending) return pending;
 
-    const request = fetchSchedule(url, dayType)
+    const request = fetchSchedule(url, dayType, parser)
       .then((entry) => {
         remember(key, entry);
         return { entry, cached: false, stale: false, error: null };
@@ -489,13 +782,19 @@ export function createCampusTransit(options = {}) {
     parsedDate,
     fromCampus,
     toCampus,
-    explicit
+    explicit,
+    selectedOverride = null,
+    transferNotice = null,
+    extraWarnings = []
   }) {
     const { date, weekday, weekdayLabel, weekdayRuleDayType } = parsedDate;
     const basis = explicit ? 'explicit' : 'class';
     const warnings = [];
     for (const issue of entry.issues) {
       warnings.push({ code: 'partial_parse', message: issue });
+    }
+    for (const w of extraWarnings) {
+      warnings.push(w);
     }
     if (stale) {
       warnings.push({
@@ -529,7 +828,8 @@ export function createCampusTransit(options = {}) {
       stale,
       errorCode: stale ? (error?.code ?? 'REFRESH_FAILED') : null,
       error: stale ? errorText(error) : null,
-      warnings
+      warnings,
+      ...(transferNotice ? { transferNotice } : {})
     };
 
     if (date < entry.scheduleDate) {
@@ -541,9 +841,10 @@ export function createCampusTransit(options = {}) {
       });
     }
 
-    const selected = selectRoutes(entry.routes, fromCampus, toCampus);
+    const selected = selectedOverride ?? selectRoutes(entry.routes, fromCampus, toCampus);
     if (selected.length === 0) {
-      const originRoutes = entry.routes.filter((route) => route.stops[0] === fromCampus);
+      const routes = entry.routes ?? [];
+      const originRoutes = routes.filter((route) => route.stops[0] === fromCampus);
       const reason = originRoutes.length === 0 ? 'no_origin_service' : 'no_route';
       return result({
         ...base,
@@ -551,7 +852,7 @@ export function createCampusTransit(options = {}) {
         reason,
         message:
           reason === 'no_origin_service'
-            ? `官方时刻表没有以「${fromCampus}」为始发站的班次；本模块不推断中途站发车时间`
+            ? `官方时刻表没有以「${fromCampus}」为始发站的班次，中途站发车时刻未公布`
             : `官方时刻表中没有从「${fromCampus}」到「${toCampus}」的班次`
       });
     }
@@ -561,6 +862,234 @@ export function createCampusTransit(options = {}) {
       state: 'ok',
       routes: selected,
       departures: flattenDepartures(selected)
+    });
+  }
+
+  function resolvePairStrategy(fromCampus, toCampus) {
+    if (fromCampus === TAIHU_LINE_STOP || toCampus === TAIHU_LINE_STOP) {
+      const other = fromCampus === TAIHU_LINE_STOP ? toCampus : fromCampus;
+      if (other === '东区') {
+        return { kind: 'taihu', legs: [[fromCampus, toCampus]], transferNotice: null };
+      }
+      if (other === '中区') {
+        return {
+          kind: 'taihu',
+          legs: [fromCampus === '中区' ? ['东区', TAIHU_LINE_STOP] : [TAIHU_LINE_STOP, '东区']],
+          transferNotice: MIDDLE_CAMPUS_NOTE
+        };
+      }
+      return {
+        kind: 'taihu',
+        legs: [fromCampus === TAIHU_LINE_STOP ? [TAIHU_LINE_STOP, '东区'] : ['东区', TAIHU_LINE_STOP]],
+        transferNotice: `太湖路园区班车仅往返「东区」；前往/离开「${other}」需在「东区」换乘其他线路（下面列出东区↔太湖路园区时刻）。`
+      };
+    }
+
+    if (GAOXIN_LINE_STOPS.has(fromCampus) || GAOXIN_LINE_STOPS.has(toCampus)) {
+      if ((fromCampus === '东区' || fromCampus === '西区' || GAOXIN_LINE_STOPS.has(fromCampus))
+        && (toCampus === '东区' || toCampus === '西区' || GAOXIN_LINE_STOPS.has(toCampus))) {
+        return { kind: 'gaoxin', legs: [[fromCampus, toCampus]], transferNotice: null };
+      }
+      if (fromCampus === '中区' || toCampus === '中区') {
+        const target = fromCampus === '中区' ? toCampus : fromCampus;
+        const legs = fromCampus === '中区'
+          ? [['东区', target], ['西区', target]]
+          : [[target, '东区'], [target, '西区']];
+        return { kind: 'gaoxin', legs, transferNotice: MIDDLE_CAMPUS_NOTE };
+      }
+      const other = GAOXIN_LINE_STOPS.has(fromCampus) ? toCampus : fromCampus;
+      const target = GAOXIN_LINE_STOPS.has(fromCampus) ? fromCampus : toCampus;
+      const legs = GAOXIN_LINE_STOPS.has(fromCampus)
+        ? [[target, '西区'], [target, '东区']]
+        : [['东区', target], ['西区', target]];
+      return {
+        kind: 'gaoxin',
+        legs,
+        transferNotice: `高新园区班车仅往返东区、西区、先研院与高新园区；「${other}」需经东区或西区换乘（下面列出东区/西区↔${target}班次）。`
+      };
+    }
+
+    if (fromCampus === '中区' || toCampus === '中区') {
+      const other = fromCampus === '中区' ? toCampus : fromCampus;
+      if (other === '东区' || other === '西区' || other === '北区') {
+        return { kind: 'adjacent_walk', transferNotice: MIDDLE_CAMPUS_NOTE };
+      }
+      const legs = fromCampus === '中区'
+        ? [['东区', other], ['西区', other]]
+        : [[other, '东区'], [other, '西区']];
+      return { kind: 'campus_multi', legs, transferNotice: MIDDLE_CAMPUS_NOTE };
+    }
+
+    return { kind: 'campus', legs: [[fromCampus, toCampus]], transferNotice: null };
+  }
+
+  async function evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, explicit) {
+    const basis = explicit ? 'explicit' : 'class';
+    if (strategy.kind === 'gaoxin') {
+      const url = TRANSIT_SOURCE.gaoxinUrl;
+      const key = `gaoxin`;
+      let loaded;
+      try {
+        loaded = await load(url, dayType, key, 'gaoxin');
+      } catch (error) {
+        return result({
+          state: 'unavailable',
+          date: parsedDate.date,
+          weekday: parsedDate.weekday,
+          weekdayLabel: parsedDate.weekdayLabel,
+          dayType,
+          weekdayRuleDayType: parsedDate.weekdayRuleDayType,
+          weekdayHint: { dayType: parsedDate.weekdayRuleDayType, basis: 'weekday-rule', exact: false },
+          scheduleTypeBasis: basis,
+          fromCampus,
+          toCampus,
+          source: emptySource(url, dayType, basis, '高新园区'),
+          reason: 'source_unavailable',
+          errorCode: error?.code ?? 'UNKNOWN',
+          error: errorText(error),
+          message: '官方高新园区班车时刻表暂时不可用，且没有可用的上次成功缓存'
+        });
+      }
+      const tables = loaded.entry.sections[dayType] || [];
+      const selected = [];
+      for (const [legFrom, legTo] of strategy.legs) {
+        selected.push(...selectTableRoutes(tables, legFrom, legTo));
+      }
+      return buildSchedule({
+        ...loaded,
+        entry: { ...loaded.entry, dayType },
+        parsedDate,
+        fromCampus,
+        toCampus,
+        explicit,
+        selectedOverride: selected,
+        transferNotice: strategy.transferNotice
+      });
+    }
+
+    if (strategy.kind === 'taihu') {
+      const url = TRANSIT_SOURCE.taihuUrl;
+      const key = `taihu`;
+      let loaded;
+      try {
+        loaded = await load(url, dayType, key, 'taihu');
+      } catch (error) {
+        return result({
+          state: 'unavailable',
+          date: parsedDate.date,
+          weekday: parsedDate.weekday,
+          weekdayLabel: parsedDate.weekdayLabel,
+          dayType,
+          weekdayRuleDayType: parsedDate.weekdayRuleDayType,
+          weekdayHint: { dayType: parsedDate.weekdayRuleDayType, basis: 'weekday-rule', exact: false },
+          scheduleTypeBasis: basis,
+          fromCampus,
+          toCampus,
+          source: emptySource(url, dayType, basis, '太湖路园区'),
+          reason: 'source_unavailable',
+          errorCode: error?.code ?? 'UNKNOWN',
+          error: errorText(error),
+          message: '官方太湖路园区班车时刻表暂时不可用，且没有可用的上次成功缓存'
+        });
+      }
+      const sectionKey = dayType === 'holiday' ? 'sunday' : 'mon_sat';
+      const tables = loaded.entry.sections[sectionKey] || [];
+      const selected = [];
+      for (const [legFrom, legTo] of strategy.legs) {
+        selected.push(...selectTableRoutes(tables, legFrom, legTo));
+      }
+      const extraWarnings = [{
+        code: 'taihu_section_mapping',
+        message: dayType === 'holiday'
+          ? '太湖路园区官网按「周一至周六」与「周日」分表；节假日类返回周日表，若为周六请同时核对周一至周六表中的「仅周六」班次'
+          : '太湖路园区官网按「周一至周六」与「周日」分表；工作日类返回「周一至周六」表（含标注「仅周六」班次）'
+      }];
+      return buildSchedule({
+        ...loaded,
+        entry: { ...loaded.entry, dayType },
+        parsedDate,
+        fromCampus,
+        toCampus,
+        explicit,
+        selectedOverride: selected,
+        transferNotice: strategy.transferNotice,
+        extraWarnings
+      });
+    }
+
+    if (strategy.kind === 'campus_multi') {
+      const legResults = await Promise.all(strategy.legs.map(async ([legFrom, legTo]) => {
+        const url = sourceUrl(dayType, legFrom);
+        const key = `${dayType}|${legFrom}`;
+        try {
+          const loaded = await load(url, dayType, key, 'campus');
+          return buildSchedule({ ...loaded, parsedDate, fromCampus: legFrom, toCampus: legTo, explicit });
+        } catch (error) {
+          return result({
+            state: 'unavailable',
+            date: parsedDate.date,
+            weekday: parsedDate.weekday,
+            weekdayLabel: parsedDate.weekdayLabel,
+            dayType,
+            weekdayRuleDayType: parsedDate.weekdayRuleDayType,
+            weekdayHint: { dayType: parsedDate.weekdayRuleDayType, basis: 'weekday-rule', exact: false },
+            scheduleTypeBasis: basis,
+            fromCampus: legFrom,
+            toCampus: legTo,
+            source: emptySource(url, dayType, basis),
+            reason: 'source_unavailable',
+            errorCode: error?.code ?? 'UNKNOWN',
+            error: errorText(error)
+          });
+        }
+      }));
+      const okLegs = legResults.filter((r) => r.state === 'ok');
+      if (okLegs.length === 0) {
+        const first = legResults[0];
+        return result({ ...first, fromCampus, toCampus, transferNotice: strategy.transferNotice });
+      }
+      const routes = okLegs.flatMap((r) => r.routes);
+      return result({
+        ...okLegs[0],
+        fromCampus,
+        toCampus,
+        routes,
+        departures: flattenDepartures(routes),
+        transferNotice: strategy.transferNotice
+      });
+    }
+
+    const [legFrom, legTo] = strategy.legs[0];
+    const url = sourceUrl(dayType, legFrom);
+    const key = `${dayType}|${legFrom}`;
+    let loaded;
+    try {
+      loaded = await load(url, dayType, key, 'campus');
+    } catch (error) {
+      return result({
+        state: 'unavailable',
+        date: parsedDate.date,
+        weekday: parsedDate.weekday,
+        weekdayLabel: parsedDate.weekdayLabel,
+        dayType,
+        weekdayRuleDayType: parsedDate.weekdayRuleDayType,
+        weekdayHint: { dayType: parsedDate.weekdayRuleDayType, basis: 'weekday-rule', exact: false },
+        scheduleTypeBasis: basis,
+        fromCampus,
+        toCampus,
+        source: emptySource(url, dayType, basis),
+        reason: 'source_unavailable',
+        errorCode: error?.code ?? 'UNKNOWN',
+        error: errorText(error),
+        message: '官方班车时刻表暂时不可用，且没有可用的上次成功缓存'
+      });
+    }
+    return buildSchedule({
+      ...loaded,
+      parsedDate,
+      fromCampus: legFrom,
+      toCampus: legTo,
+      explicit
     });
   }
 
@@ -580,7 +1109,7 @@ export function createCampusTransit(options = {}) {
     if (!fromCampus || !toCampus) {
       return invalid(
         'invalid_campus',
-        '校区必须是东区、西区、南区或北区（也接受对应的“校区”写法）',
+        '校区必须是东区、西区、南区、北区、中区、高新园区、先研院或太湖路园区',
         {
           date,
           weekday,
@@ -620,85 +1149,41 @@ export function createCampusTransit(options = {}) {
       );
     }
 
-    if (requested) {
-      const url = sourceUrl(requested, fromCampus);
-      const key = `${requested}|${fromCampus}`;
-      let loaded;
-      try {
-        loaded = await load(url, requested, key);
-      } catch (error) {
-        return result({
-          state: 'unavailable',
-          date,
-          weekday,
-          weekdayLabel,
-          dayType: requested,
-          weekdayRuleDayType,
-          weekdayHint,
-          scheduleTypeBasis: 'explicit',
-          fromCampus,
-          toCampus,
-          source: emptySource(url, requested, 'explicit'),
-          reason: 'source_unavailable',
-          errorCode: error?.code ?? 'UNKNOWN',
-          error: errorText(error),
-          message: '官方班车时刻表暂时不可用，且没有可用的上次成功缓存'
-        });
-      }
-      return buildSchedule({
-        ...loaded,
-        parsedDate,
+    const strategy = resolvePairStrategy(fromCampus, toCampus);
+    if (strategy.kind === 'adjacent_walk') {
+      return result({
+        state: 'empty',
+        date,
+        weekday,
+        weekdayLabel,
+        dayType: requested ?? null,
+        weekdayRuleDayType,
+        weekdayHint,
+        scheduleTypeBasis: requested ? 'explicit' : 'unspecified',
         fromCampus,
         toCampus,
-        explicit: true
+        source: emptySource(TRANSIT_SOURCE.baseUrl, requested ?? null, requested ? 'explicit' : 'unspecified'),
+        reason: 'adjacent_campus_walk',
+        transferNotice: strategy.transferNotice,
+        message: '中校区与东区/西区/北区相邻，可步行经通道直达，无需校车。'
       });
     }
 
+    if (requested) {
+      return evaluateStrategy(strategy, requested, parsedDate, fromCampus, toCampus, true);
+    }
+
     const dayTypes = ['workday', 'holiday'];
-    const entries = await Promise.all(
-      dayTypes.map(async (dayType) => {
-        const url = sourceUrl(dayType, fromCampus);
-        const key = `${dayType}|${fromCampus}`;
-        try {
-          const loaded = await load(url, dayType, key);
-          return { dayType, url, loaded };
-        } catch (error) {
-          return { dayType, url, error };
-        }
-      })
+    const evaluated = await Promise.all(
+      dayTypes.map(async (dayType) => ({
+        dayType,
+        out: await evaluateStrategy(strategy, dayType, parsedDate, fromCampus, toCampus, false)
+      }))
     );
 
     const schedules = {};
-    let lastError = null;
-    for (const item of entries) {
-      if (item.error) {
-        lastError = item.error;
-        schedules[item.dayType] = result({
-          state: 'unavailable',
-          date,
-          weekday,
-          weekdayLabel,
-          dayType: item.dayType,
-          weekdayRuleDayType,
-          weekdayHint,
-          scheduleTypeBasis: 'class',
-          fromCampus,
-          toCampus,
-          source: emptySource(item.url, item.dayType, 'class'),
-          reason: 'source_unavailable',
-          errorCode: item.error?.code ?? 'UNKNOWN',
-          error: errorText(item.error),
-          message: `官方${item.dayType === 'workday' ? '工作日' : '节假日'}时刻表暂时不可用`
-        });
-      } else {
-        schedules[item.dayType] = buildSchedule({
-          ...item.loaded,
-          parsedDate,
-          fromCampus,
-          toCampus,
-          explicit: false
-        });
-      }
+    for (const item of evaluated) {
+      schedules[item.dayType] = item.out;
     }
 
     const states = dayTypes.map((dayType) => schedules[dayType].state);
@@ -711,16 +1196,18 @@ export function createCampusTransit(options = {}) {
       scheduleTypeBasis: 'unspecified',
       fromCampus,
       toCampus,
-      schedules
+      schedules,
+      ...(strategy.transferNotice ? { transferNotice: strategy.transferNotice } : {})
     };
 
     if (states.every((state) => state === 'unavailable')) {
+      const sample = schedules.holiday?.error ? schedules.holiday : schedules.workday;
       return result({
         ...common,
         state: 'unavailable',
         reason: 'source_unavailable',
-        errorCode: lastError?.code ?? 'SOURCE_UNAVAILABLE',
-        error: lastError ? errorText(lastError) : null,
+        errorCode: sample?.errorCode ?? 'SOURCE_UNAVAILABLE',
+        error: sample?.error ?? null,
         message: '官方工作日和节假日时刻表均不可用，且没有可用的上次成功缓存'
       });
     }
@@ -746,11 +1233,11 @@ export function createCampusTransit(options = {}) {
       state: 'needs_schedule_type',
       reason: 'schedule_type_required',
       message:
-        '官方页面只提供工作日与节假日两套时刻表，且没有按日期生效的节假日/调休日历；请指定 scheduleType（workday/工作日 或 holiday/节假日），下面同时给出两类候选',
+        '官方页面提供工作日与节假日两套时刻表，请传入 scheduleType（workday/工作日 或 holiday/节假日）选择其中一类；下方同时返回两类候选时刻',
       warnings: [
         {
           code: 'schedule_type_required',
-          message: '星期只能作为提示，不能确定法定节假日、调休、学期或寒暑假安排'
+          message: '工作日与节假日需结合法定节假日、调休和寒暑假安排选择，星期仅供参考'
         }
       ]
     });

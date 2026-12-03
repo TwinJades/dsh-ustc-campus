@@ -50,10 +50,13 @@ export function calendarReceiptLink(value, date) {
 }
 
 export const LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开西区图书馆预约系统，查看本人记录', url: 'https://ic.lib.ustc.edu.cn/' });
+export const HS_LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开高新园区图书馆预约系统，查看本人记录', url: 'https://hs.lib.ustc.edu.cn/' });
+export const YOUTH_PORTAL_LINK = Object.freeze({ kind: 'official_portal', label: '打开青春科大二课平台', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' });
+export const YOUTH_ENROLLED_LINK = Object.freeze({ kind: 'official_record_page', label: '在青春科大「已参与项目」核对报名状态', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/myproject/HaveSign' });
 
 export function bbResultLink(value) {
   const fallback={kind:'official_portal',label:'打开 Blackboard 课程入口',url:'https://www.bb.ustc.edu.cn/'};
-  const href=value?.assignment?.reviewUrl;
+  const href=value?.assignment?.reviewUrl ?? value?.reviewUrl;
   if(typeof href!=='string' || !/^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\/webapps\/assignment\/uploadAssignment\?/.test(href)) return fallback;
   const url=new URL(href), params=url.searchParams;
   if(url.hash || [...params.keys()].some(k=>!['course_id','content_id','mode','group_id'].includes(k))
