@@ -223,11 +223,12 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   assert.equal(serialized.includes('evil.example'), false);
 });
 
-test('BB MCP can request an owner review but cannot submit or select local files', async t => {
+test('BB MCP supports inspecting, direct file-path submission, and optional owner review request', async t => {
   const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
   const calls=[];
   const listCalls=[];
   const inspectCalls=[];
+  const submitCalls=[];
   let status='uncertain';
   const assignment={title:'合成作业',reviewUrl:'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'};
   const entry=await registrationFor(t,async()=>null,{bb:{
@@ -235,13 +236,19 @@ test('BB MCP can request an owner review but cannot submit or select local files
     listAssignments:async args=>{listCalls.push(args);return {courseId:args.courseId,assignments:[{contentId:'_2_1',submissionState:args.checkStatus?'not_submitted':'not_checked'}]};},
     inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
     request:async args=>{calls.push(args);return {id,assignment,preparation:calls.length===1?null:{state:status}};},
+    submitDirect:async args=>{submitCalls.push(args);return {id,assignment,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:args.filePaths.length}}};},
     status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
   assert(names.includes('bb_request_submission'));
   assert(names.includes('bb_inspect_assignment'));
-  assert(!names.includes('bb_submit_assignment'));
+  assert(names.includes('bb_submit_assignment'));
+  const direct=parseText(await client.callTool({name:'bb_submit_assignment',arguments:{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf']}}));
+  assert.equal(direct.state,'verified');
+  assert.equal(direct.preparation.receipt.attachmentCount,1);
+  assert.equal(direct.review.url,assignment.reviewUrl);
+  assert.deepEqual(submitCalls,[{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false}]);
   const listed=parseText(await client.callTool({name:'bb_list_assignments',arguments:{courseId:'_1_1',checkStatus:true}}));
   assert.equal(listed.assignments[0].submissionState,'not_submitted');
   assert.deepEqual(listCalls,[{courseId:'_1_1',checkStatus:true}]);

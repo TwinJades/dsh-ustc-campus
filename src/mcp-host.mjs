@@ -36,8 +36,9 @@ import { libraryPlanLink } from './result-links.mjs';
 
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
-const IPC_TIMEOUT_MS = 20_000;
+const IPC_TIMEOUT_MS = 65_000;
 const SUMMARY_TIMEOUT_MS = 18_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_COUNT = 1_000_000;
 const RANGE_LIMIT_DAYS = 31;
 const MAX_TIMETABLE_ENTRIES = 1_000;
@@ -620,6 +621,10 @@ export function createHostHandlers(ctx) {
       handlers['bb-inspect']=({courseId,contentId,includeAttachmentNames=false})=>bb.inspectAssignment({courseId,contentId,includeAttachmentNames:includeAttachmentNames===true});
     }
     handlers['bb-request']=async ({courseId,contentId})=>bbFeedback(await bb.request({courseId,contentId}));
+    if(typeof bb.submitDirect==='function') {
+      handlers['bb-submit']=async ({courseId,contentId,filePaths,comment='',resubmit=false,allowLate=false})=>
+        bbFeedback(await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate}));
+    }
     handlers['bb-status']=async ({id})=>bbFeedback(await bb.status(id));
   }
   if (ctx?.ustcGrades) {
@@ -773,9 +778,10 @@ export async function createCampusPipe({ handlers } = {}) {
 
       let value;
       try {
+        const opTimeout = request.op === 'bb-submit' ? UPLOAD_TIMEOUT_MS : SUMMARY_TIMEOUT_MS;
         value = await withTimeout(
           Promise.resolve().then(() => table.get(request.op)({ ...args })),
-          SUMMARY_TIMEOUT_MS
+          opTimeout
         );
       } catch (error) {
         if (request.op === 'school-status') {

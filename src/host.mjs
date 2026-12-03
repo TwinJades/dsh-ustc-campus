@@ -234,7 +234,8 @@ export function apply(ctx) {
   ctx.provide('ustcCampus', campus);
   ctx.provide('ustcSchool', school);
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
-    confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal]))});
+    confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal])),
+    submitDirect:(data,signal)=>bbActions.submitDirect(data,signal?AbortSignal.any([signal,accountSignal.signal]):accountSignal.signal)});
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking',{prepare:prepareBooking,status:bookingStatus,reservations,confirm:confirmBooking});

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { BB_ORIGIN, BbError } from './bb.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 
@@ -9,6 +11,46 @@ callback.searchParams.set('authProviderId', '_103_1');
 officialLogin.searchParams.set('service', callback.href);
 const ALLOWED = new Set(['www.bb.ustc.edu.cn','bb.ustc.edu.cn','passport.ustc.edu.cn','id.ustc.edu.cn']);
 const TTL = 30 * 60_000;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+function readLocalFiles(filePaths) {
+  if (!Array.isArray(filePaths) || filePaths.length < 1 || filePaths.length > 10) {
+    throw new BbError('请提供 1–10 个本机文件路径。');
+  }
+  const files = [];
+  const names = new Set();
+  let totalBytes = 0;
+  for (const raw of filePaths) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.trim().length > 500) {
+      throw new BbError('文件路径格式无效。');
+    }
+    const full = resolve(raw.trim());
+    let st;
+    try {
+      st = statSync(full);
+    } catch {
+      throw new BbError(`找不到本机文件：${raw.trim()}`);
+    }
+    if (!st.isFile()) {
+      throw new BbError(`不是有效文件：${raw.trim()}`);
+    }
+    const name = basename(full);
+    if (st.size <= 0) {
+      throw new BbError(`文件为空，无法提交：${name}`);
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_UPLOAD_BYTES) {
+      throw new BbError('附件总大小不能超过 50 MiB。');
+    }
+    const key = name.toLowerCase();
+    if (names.has(key)) {
+      throw new BbError(`附件文件名重复，请重命名后再交：${name}`);
+    }
+    names.add(key);
+    files.push({ filename: name, data: readFileSync(full) });
+  }
+  return files;
+}
 
 export async function openBbSession(context) {
   const page=await context.newPage();
@@ -81,6 +123,29 @@ export function createBbActions({bb}) {
       return view(row);
     } finally { row.busy=false; }
   }
+  async function submitDirect({ courseId, contentId, filePaths, comment = '', resubmit = false, allowLate = false } = {}, signal) {
+    prune();
+    const files = readLocalFiles(filePaths);
+    const epoch = generation;
+    const info = await bb.inspectAssignment({ courseId, contentId });
+    if (epoch !== generation) throw new BbError('学校账号已切换，请重新查找作业。');
+    if (drafts.size >= 16) throw new BbError('BB 请求过多，请先处理已有请求');
+    const row = { id: randomUUID(), assignment: { courseId, contentId, title: info.title, reviewUrl: info.reviewUrl }, created: Date.now(), busy: true };
+    drafts.set(row.id, row);
+    try {
+      const prep = await bb.prepareSubmission({ courseId, contentId, files, comment, resubmit, allowLate });
+      row.preparation = prep;
+      if (epoch !== generation) throw new BbError('学校账号已切换，请重新提交。');
+      row.preparation = await bb.submitAssignment(
+        { preparationId: prep.preparationId, expectedSha256: prep.contentSha256 },
+        async () => true,
+        signal
+      );
+      return view(row);
+    } finally {
+      row.busy = false;
+    }
+  }
   async function status(id) {
     const row=item(id);
     if(row.preparation?.state==='uncertain' && !row.busy) {
@@ -91,7 +156,7 @@ export function createBbActions({bb}) {
     return view(row);
   }
   return {
-    request,prepare,confirm,status,
+    request,prepare,confirm,submitDirect,status,
     list:()=>{prune();return [...drafts.values()].map(view);},
     clear:()=>{generation++;drafts.clear();}
   };

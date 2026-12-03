@@ -213,7 +213,8 @@ function requestHost(op, args = {}) {
     }
 
     socket.setEncoding('utf8');
-    timer = setTimeout(() => finish({ ok: false, code: 'unavailable' }), IPC_TIMEOUT_MS);
+    const timeoutMs = op === 'bb-submit' ? 62_000 : IPC_TIMEOUT_MS;
+    timer = setTimeout(() => finish({ ok: false, code: 'unavailable' }), timeoutMs);
     timer.unref?.();
 
     socket.on('connect', () => {
@@ -680,7 +681,7 @@ function registerTools(server) {
     'youth-activities':value=>value?.mode==='enrolled'?YOUTH_ENROLLED_LINK:YOUTH_PORTAL_LINK,
     'youth-detail':YOUTH_PORTAL_LINK,'youth-credits':YOUTH_ENROLLED_LINK,
     'youth-enroll-prepare':YOUTH_ENROLLED_LINK,'youth-cancel-prepare':YOUTH_ENROLLED_LINK,'youth-action-status':YOUTH_ENROLLED_LINK,
-    'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>value.state==='awaiting_materials'?bbMaterialsLink(value.id):bbResultLink(value),'bb-status':bbResultLink };
+    'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>value.state==='awaiting_materials'?bbMaterialsLink(value.id):bbResultLink(value),'bb-submit':bbResultLink,'bb-status':bbResultLink };
   const addHostTool=(name,op,description,inputSchema,readOnlyHint=true)=>server.registerTool(name,{
     description,inputSchema,annotations:{readOnlyHint,openWorldHint:true},
   },async args=>{
@@ -771,8 +772,16 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_request_submission','bb-request','创建 Blackboard 作业提交准备单；本人在返回链接选好附件后，在对话中调用 campus_submit_bb 确认并提交。',{courseId:schoolId,contentId:schoolId},false);
-    addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交准备单的官方回执状态；状态待核实时只读复查，勿重复提交。',{id:z.string().uuid()});
+    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执。若该作业已交过需传 resubmit: true；已过截止时间需传 allowLate: true。',{
+      courseId:schoolId,
+      contentId:schoolId,
+      filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
+      comment:z.string().max(10_000).optional().describe('可选作业附言'),
+      resubmit:z.boolean().optional().describe('已有提交时重交设为 true'),
+      allowLate:z.boolean().optional().describe('已过截止时间仍要迟交时设为 true')
+    },false);
+    addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
+    addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交单的官方回执状态；状态待核实时只读复查，勿重复提交。',{id:z.string().uuid()});
   }
 
   server.registerTool(
@@ -838,7 +847,7 @@ async function main() {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询与本地日程修改可直接执行；向学校提交作业、预约或二课操作须先用 MCP 准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交，提交后以官方记录为准；若状态待核实，仅做只读复查，勿重复提交。'
+        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询、本地日程修改及已指定文件路径的 BB 交作业可直接执行；预约图书馆或二课报名/取消须先用 MCP 准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交，提交后以官方记录为准；若状态待核实，仅做只读复查，勿重复提交。'
     }
   );
   registerTools(server);

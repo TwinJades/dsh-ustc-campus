@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -526,4 +525,35 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
   assert.equal(result.assignments[1].dueTextAvailable, true);
   assert.equal(result.assignments[2].submissionState, 'unknown');
   assert.match(result.assignments[2].statusNote, /小组作业/);
+});
+
+test('submitDirect reads local file paths and submits directly with official receipt without confirmation', async (t) => {
+  const { fake, bb } = makeBb(t);
+  const actions = createBbActions({ bb });
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-bb-direct-'));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const reportPath = join(tempDir, 'synthetic.pdf');
+  const emptyPath = join(tempDir, 'empty.txt');
+  writeFileSync(reportPath, Buffer.from('synthetic-submission'));
+  writeFileSync(emptyPath, Buffer.alloc(0));
+
+  await assert.rejects(
+    actions.submitDirect({ courseId: COURSE, contentId: CONTENT, filePaths: [join(tempDir, 'missing.pdf')] }),
+    /找不到本机文件/
+  );
+  await assert.rejects(
+    actions.submitDirect({ courseId: COURSE, contentId: CONTENT, filePaths: [emptyPath] }),
+    /文件为空/
+  );
+
+  const submitted = await actions.submitDirect({
+    courseId: COURSE,
+    contentId: CONTENT,
+    filePaths: [reportPath],
+    comment: '直交测试'
+  });
+  assert.equal(submitted.preparation.state, 'verified');
+  assert.equal(submitted.preparation.result.newAttemptId, NEW_ATTEMPT);
+  assert.equal(fake.sim.posts, 1);
+  assert.equal(fake.sim.files[0].name, 'synthetic.pdf');
 });

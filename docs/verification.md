@@ -5,7 +5,7 @@
 - **高新园区图书馆（`hs.lib.ustc.edu.cn`）**：完成静默 CAS 登录、空间分组与分区查询、房间占用与预约规则摘要（`ruleSummary`）、本人历史记录查询，以及对话内确认式预约/取消与历史记录读回；需要平面图选座或团队审核文档的分区直接引导至官网。
 - **第二课堂**：实现活动列表（报名中/已结束/已报名，含 `报名人数/人数上限` 与剩余名额 `remainingSlots`）、详情（含取消规则、现场签到提示与系列子活动）、德智体美劳学时与志愿签到记录查询，以及对话确认报名/取消与异步落库读回。
 - **西区图书馆**：修复 `earliestResvTime` 与 `latestResvTime` 提前窗口判定反转问题，补充 48 小时提前窗口（`earliestResvTime=2880`）回归测试，并在空间查询结果中增加开放状态与规则摘要。
-- **Blackboard 未交核对**：`bb_list_assignments` 支持 `checkStatus: true` 逐项核对提交状态，新增 `bb_inspect_assignment` 识别空白表单（`not_submitted`）、草稿（`draft_present`）与历史提交，全程只读不触发新尝试。
+- **Blackboard 未交核对与直接交作业**：`bb_list_assignments` 支持 `checkStatus: true` 逐项核对提交状态，新增 `bb_inspect_assignment` 识别空白表单（`not_submitted`）、草稿（`draft_present`）与历史提交，全程只读不触发新尝试；新增 `bb_submit_assignment` 支持传入本机文件路径直接上传提交并核对官方回执，无需去校园页选文件或二次确认。
 - **校园班车**：接入高新园区（`/xyy`）与太湖路园区（`/thl`），补充中区就近东/西区站点换乘建议，并实网解析核对官方页面（保留官网太湖路周日表头重复的原始提示）。
 - **文案与工具去防御化**：精简重写全部 MCP / DSH 工具描述、运行时提示及项目文档。
 - **构建与测试**：`npm run build` 通过；`npm run test:campus` 共 306 项测试，305 项通过、0 项失败（1 项非 Windows 跳过）；`npm run smoke:upstreams` 全部 9 个公开资讯源与也西书架索引正常返回；`npm pack` 生成 `delivery/dsh-ustc-campus-0.2.9.tgz`。真实 DSH 宿主端对话确认闭环待安装复测。
