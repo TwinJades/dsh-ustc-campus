@@ -344,6 +344,18 @@ test('pagination completes and de-duplicates a repeated row', async () => {
   assert.equal(duplicateOutput.entries.length, 2);
 });
 
+test('overlaps and a changing total never skip the final advertised activity page', async () => {
+  const rows = ['a','b','c','d','e'].map(id=>({id,itemName:`活动 ${id}`,st:'2025-12-21 19:00:00',et:'2025-12-21 20:00:00',booleanRegistration:1}));
+  const pages = [[rows[0],rows[1]],[rows[1],rows[2]],[rows[3],rows[4]]];
+  const {context,calls} = contextWith(connectedHandler({onPage:({pageNo},call)=>reply(call.url,{
+    body:{success:true,result:{records:pages[pageNo-1],total:pageNo===1?3:6}}
+  })}));
+  const output = await readEnrolled({context,now:()=>NOW,pageSize:2});
+  assert.equal(output.complete,false);
+  assert.deepEqual(output.entries.map(({id})=>id),rows.map(({id})=>`youth_${id}`));
+  assert.equal(calls.filter(call=>call.url.includes('/scParticipateItem/list')).length,3);
+});
+
 test('rows with missing or ambiguous times, titles or registration are dropped', async () => {
   const records = [
     {

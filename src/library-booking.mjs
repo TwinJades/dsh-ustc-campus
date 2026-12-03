@@ -102,6 +102,7 @@ import {
   scalar,
   statusOf
 } from './library-spaces.mjs';
+import { LIBRARY_RESULT_LINK } from './result-links.mjs';
 
 const CAMPUS = '西区图书馆';
 const TIME_ZONE = 'Asia/Shanghai';
@@ -915,6 +916,7 @@ function baseResult(state, fields = {}) {
   if (fields.message) result.message = fields.message;
   if (fields.plan) result.plan = fields.plan;
   if (fields.reservation) result.reservation = fields.reservation;
+  if (fields.reservation || result.requestSent || state === 'manual_verification_required') result.review = LIBRARY_RESULT_LINK;
   return result;
 }
 
@@ -1404,7 +1406,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         const mine=await readMineAll(context,date);
         if(mine.kind!=='ok') return unresolvedResult(upstreamState(mine.kind),[],{reason:mine.kind,message:MESSAGES.recordsUnreadable});
         const items=mine.rows.map(publicReservation);
-        return {...unresolvedResult(items.length?'ok':'empty',items,{complete:true}),date};
+        return {...unresolvedResult(items.length?'ok':'empty',items,{complete:true}),date,review:LIBRARY_RESULT_LINK};
       },state=>unresolvedResult(state,[],{message:state==='not_connected'?MESSAGES.notConnected:MESSAGES.failure}),isUnresolvedResult);
     },
 
@@ -1502,7 +1504,15 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         });
       }
       if (row.busy) return minimalStatus(row, 'busy', 'busy', MESSAGES.busy);
-      if (row.state !== 'uncertain') return view(row);
+      if(row.state==='ready') return view(row);
+      if(row.state!=='uncertain') {
+        const unavailable=state=>minimalStatus(row,state,state,MESSAGES.session);
+        return scoped(async context=>{
+          const session=await openBookingSession(context);
+          return session.kind==='ok' && String(session.user.accNo)===String(row.content.appAccNo)
+            ? view(row) : unavailable(session.kind==='failure'?'failure':'not_connected');
+        },unavailable);
+      }
       row.busy = true;
       try {
         return await scoped(

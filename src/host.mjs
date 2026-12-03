@@ -11,7 +11,7 @@ import { createLibrarySpaces } from './library-spaces.mjs';
 import { createLibraryBooking } from './library-booking.mjs';
 import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
-import { approvalFailure, approvalText, createNativeApproval } from './native-approval.mjs';
+import { approvalFailure, approvalText } from './approval.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
 
@@ -52,8 +52,7 @@ export function apply(ctx) {
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir) });
   const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
-  const approve = createNativeApproval();
-  const bbActions=createBbActions({bb,approve});
+  const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const grades = createGrades({withSchoolContext:school.withSchoolContext});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
@@ -116,14 +115,73 @@ export function apply(ctx) {
     });
     schoolWeeks.set(key,{at:Date.now(),request}); return request;
   }
-  async function dispatchOwner(op,data,signal) {
+  async function readBooking(read) {
+    const epoch=accountEpoch;
+    const result=await read();
+    if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
+    return result;
+  }
+  async function prepareBooking(data) {
+    const result=await readBooking(()=>libraryBooking.prepare(data));
+    if(result.state!=='ready') return result;
+    for(const [id,item] of libraryApprovals) if(item.expiry<=Date.now()) libraryApprovals.delete(id);
+    const message='等待本人确认，尚未提交。';
+    libraryApprovals.set(result.planId,{plan:result.plan,digest:result.digest,expiry:Date.parse(result.plan.expiresAt),busy:false,message});
+    return {...result,message};
+  }
+  async function bookingStatus({planId}) {
+    const approval=libraryApprovals.get(planId);
+    if(approval?.busy) return {state:'busy',planId,message:'正在处理此预约，请勿重复提交。'};
+    const result=await readBooking(()=>libraryBooking.status({planId}));
+    if(result.state!=='ready') return result;
+    if(!approval || libraryApprovals.get(planId)!==approval || approval.expiry<=Date.now()) {
+      return {state:'expired',planId,message:'预约草稿已失效，没有提交。请重新核对时段。'};
+    }
+    return {...result,message:approval.message};
+  }
+  const reservations=({date})=>readBooking(()=>libraryBooking.reservations({date}));
+
+  async function confirmBooking({planId},approve,signal) {
+    const draft=await bookingStatus({planId});
+    if(draft.state!=='ready') return draft;
+    const approval=libraryApprovals.get(planId);
+    if(!approval || approval.expiry<=Date.now()) return bookingStatus({planId});
+    if(approval.busy) return {state:'busy',planId,message:'正在处理此预约，请勿重复提交。'};
+    const approvalSignal=AbortSignal.any([signal,accountSignal.signal]);
+    const p=approval.plan;
+    approval.busy=true;
+    try {
+      const decision=await approve('library',[
+        `场地：西区图书馆 · ${approvalText(p.resource.devName)}`,
+        `位置：${approvalText(p.resource.labName||'未提供')}`,
+        `时段：${p.begin} 至 ${p.end}（北京时间）`,
+        `人数：${p.people}（含本人）`,
+        `其他参加者：${p.participants.map(approvalText).join('、')||'无'}`,
+        `用途：${approvalText(p.purpose)}`
+      ].join('\n'),approvalSignal);
+      if(approvalSignal.aborted || libraryApprovals.get(planId)!==approval || approval.expiry<=Date.now()) {
+        return {state:'expired',planId,message:'确认已失效，没有提交。'};
+      }
+      if(decision!=='approved') {
+        approval.message=approvalFailure(decision);
+        return {state:decision,planId,requestSent:false,message:approval.message};
+      }
+      try {
+        return await libraryBooking.confirm({planId,digest:approval.digest,authorized:true},approvalSignal);
+      } finally { libraryApprovals.delete(planId); }
+    } finally { approval.busy=false; }
+  }
+
+  async function dispatchOwner(op,data) {
+    if(op==='agenda-local') return campus.agenda(data);
     if(op==='agenda') {
       const epoch = accountEpoch;
       const local=campus.agenda(data);
-      const schoolData=await schoolWeek(data.from,data.through,data.refreshSchool===true);
-      const secondary = {state:schoolData.state==='ok'?'pending':'not_connected',complete:false,entries:[]};
-      const [enrollment, examData] = data.includeYouth === true && schoolData.state==='ok'
-        ? await Promise.all([youthAgenda(data.from,data.through,data.refreshYouth===true),examWeek(data.from,data.through,data.refreshYouth===true)])
+      const refresh = data.refresh === true;
+      const schoolData=await schoolWeek(data.from,data.through,refresh);
+      const secondary = {state:'not_connected',complete:false,entries:[]};
+      const [enrollment, examData] = schoolData.state==='ok'
+        ? await Promise.all([youthAgenda(data.from,data.through,refresh),examWeek(data.from,data.through,refresh)])
         : [secondary,secondary];
       if (epoch !== accountEpoch) {
         const unavailable={state:'not_connected',complete:false};
@@ -155,7 +213,6 @@ export function apply(ctx) {
       return result;
     }
     if(op==='bb-requests') return bbActions.list();
-    if(op==='bb-request-approval') return bbActions.confirm(data,AbortSignal.any([signal,accountSignal.signal]));
     if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
@@ -163,42 +220,19 @@ export function apply(ctx) {
     if(op==='campus-shuttle') return transit.read(data);
     if(op==='library-space-categories') return librarySpaces.categories();
     if(op==='library-space-availability') return librarySpaces.availability(data);
-    if(op==='library-booking-prepare') {
-      const epoch=accountEpoch;
-      const result=await libraryBooking.prepare(data);
-      if (epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新准备预约');
-      if (result.state!=='ready') return result;
-      for (const [id,item] of libraryApprovals) if(item.expiry<=Date.now()) libraryApprovals.delete(id);
-      libraryApprovals.set(result.planId,{plan:result.plan,digest:result.digest,expiry:Date.parse(result.plan.expiresAt),busy:false});
-      return result;
-    }
-    if(op==='library-booking-request-approval') {
-      const approval=libraryApprovals.get(data.planId);
-      if(!approval || approval.busy || approval.expiry<=Date.now() || approval.digest!==data.digest) throw new CampusInputError('预约草稿不可确认，请重新核对时段和材料');
-      const approvalSignal=AbortSignal.any([signal,accountSignal.signal]);
-      const p=approval.plan;
-      approval.busy=true;
-      try {
-        const decision=await approve('library', [
-          `场地：西区图书馆 · ${approvalText(p.resource.devName)}`, `位置：${approvalText(p.resource.labName||'未提供')}`, `时段：${p.begin} 至 ${p.end}（北京时间）`,
-          `人数：${p.people}（含本人）`, `其他参加者：${p.participants.map(approvalText).join('、')||'无'}`, `用途：${approvalText(p.purpose)}`
-        ].join('\n'), approvalSignal);
-        if(decision!=='approved') throw new CampusInputError(approvalFailure(decision));
-        if(approvalSignal.aborted || libraryApprovals.get(data.planId)!==approval || approval.expiry<=Date.now()) throw new CampusInputError('确认已失效，没有提交');
-        libraryApprovals.delete(data.planId);
-        return await libraryBooking.confirm({planId:data.planId,digest:approval.digest,authorized:true},approvalSignal);
-      } finally { approval.busy=false; }
-    }
-    if(op==='library-booking-status') return libraryBooking.status({planId:data.planId});
-    if(op==='library-booking-reservations') return libraryBooking.reservations({date:data.date});
-    if(op==='library-booking-unresolved') return libraryBooking.unresolved();
+    if(op==='library-booking-prepare') return prepareBooking(data);
+    if(op==='library-booking-status') return bookingStatus(data);
+    if(op==='library-booking-reservations') return reservations(data);
+    if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
     return dispatch(campus,school,op,data);
   }
   ctx.provide('ustcCampus', campus);
   ctx.provide('ustcSchool', school);
-  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,request:bbActions.request,status:bbActions.status});
+  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,request:bbActions.request,status:bbActions.status,
+    confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal]))});
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
+  ctx.provide('ustcLibraryBooking',{prepare:prepareBooking,status:bookingStatus,reservations,confirm:confirmBooking});
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => { accountSignal.abort(); campus.close(); await school.close(); });
@@ -220,7 +254,7 @@ export function apply(ctx) {
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); }
         catch { throw new CampusInputError('无法解析 JSON 请求'); }
         if (!body || typeof body !== 'object' || (body.data != null && typeof body.data !== 'object')) throw new CampusInputError('请求格式无效');
-        const value = await dispatchOwner(body.op, body.data ?? {}, request.signal);
+        const value = await dispatchOwner(body.op, body.data ?? {});
         return Response.json({ value }, { headers });
       } catch (error) {
         if (error instanceof CampusInputError || error instanceof BbError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });

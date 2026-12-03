@@ -452,6 +452,8 @@ test('confirm submits once, then verifies only through the official personal rec
   assert.equal(output.reservation.status, 1);
   assert.equal(output.reservation.resources[0].devId, 101);
   assert.match(output.message, /本人预约记录/);
+  assert.equal(output.review.kind,'official_portal');
+  assert.equal(output.review.url,'https://ic.lib.ustc.edu.cn/');
 
   const sent = posts(calls);
   assert.equal(sent.length, 1);
@@ -487,6 +489,12 @@ test('confirm submits once, then verifies only through the official personal rec
   const status = await booking.status({ planId: plan.planId });
   assert.equal(status.state, 'verified');
   assert.equal(posts(calls).length, 1);
+  state.user={code:0,data:{accNo:'different-student',logonName:'different'}};
+  const foreign=await booking.status({planId:plan.planId});
+  assert.equal(foreign.state,'not_connected');
+  assert.equal(foreign.reservation,undefined);
+  assert.equal(foreign.plan,undefined);
+  assert.equal(posts(calls).length,1);
 });
 
 test('a reservation verification code is a distinct stop and never submits', async () => {
@@ -502,10 +510,12 @@ test('a reservation verification code is a distinct stop and never submits', asy
   assert.equal(output.accepted, null);
   assert.equal(output.reason, 'captcha_required');
   assert.match(output.message, /验证码/);
+  assert.equal(output.review.url,ENTRY);
   assert.equal(posts(calls).length, 0);
 
   const again = await booking.confirm({ planId: plan.planId, digest: plan.digest, authorized: true });
   assert.equal(again.state, 'manual_verification_required');
+  assert.equal(again.review.url,ENTRY);
   assert.equal(posts(calls).length, 0);
 });
 

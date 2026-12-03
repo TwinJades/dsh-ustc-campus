@@ -1,8 +1,9 @@
 import { createElement, useEffect, useRef } from 'react';
 import { material } from './material.mjs';
 import { layoutWeek } from './week-layout.mjs';
+import { parseLocalResultLink } from './result-links.mjs';
 
-export const inject = ['slots'];
+export const inject = ['slots', 'layout'];
 const PANEL = 'ustc-campus';
 const DAY = 86_400_000;
 const tz = 'Asia/Shanghai';
@@ -50,7 +51,7 @@ function mount(root) {
   const avatar = button(null, () => { school.showModal(); void refreshCredentials(); }); avatar.className = 'campus-avatar'; avatar.setAttribute('aria-label','学校账号'); avatar.title = '学校账号';
   const avatarIcon = document.createElementNS('http://www.w3.org/2000/svg','svg'); avatarIcon.setAttribute('viewBox','0 0 24 24'); avatarIcon.setAttribute('aria-hidden','true');
   const avatarPath = document.createElementNS(avatarIcon.namespaceURI,'path'); avatarPath.setAttribute('d','M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-4 0-7 2-7 5v1h14v-1c0-3-3-5-7-5Z'); avatarIcon.append(avatarPath); avatar.append(avatarIcon);
-  const calendarNav = button('时间安排', () => showPage(false)), newsNav = button('资讯', () => showPage(true));
+  const calendarNav = button('时间安排', () => { const wasHidden=calendarPage.hidden; showPage(false); if(wasHidden) refreshVisibleAgenda(); }), newsNav = button('资讯', () => showPage(true));
   function showPage(news) {
     calendarPage.hidden = news; newsPage.hidden = !news;
     (news ? newsNav : calendarNav).setAttribute('aria-current','page');
@@ -179,14 +180,14 @@ function mount(root) {
   }
   function showItem(item, date) {
     const title = el('h2',item.title), info = el('div');
-    const when = item.allDay ? '全天' : item.start == null ? item.time : `${hour(item.start)}${item.end > item.start ? '–'+hour(item.end) : ''}`;
+    const when = item.allDay ? '全天' : item.start == null ? item.time ?? (item.startTime && [item.startTime,item.endTime].filter(Boolean).join('–')) : `${hour(item.start)}${item.end > item.start ? '–'+hour(item.end) : ''}`;
     for(const value of [date,when,item.location,item.source,item.notes]) if(value) info.append(el('p',value));
     if(item.url) info.append(link('查看来源 ↗',item.url));
     const close = button('关闭',()=>editor.close()); close.autofocus = true;
     const actions = [close];
     if(item.personal) actions.push(button('编辑',()=>{editor.close();editItem(item);}));
     actions.push(button(item.school?'隐藏这一次':'移除',()=>{editor.close();removeItem(item,date);}));
-    editor.replaceChildren(title,info,row(...actions)); editor.showModal();
+    editor.replaceChildren(title,info,row(...actions)); if (!editor.open) editor.showModal();
   }
   function renderWeek(start, entries) {
     const {start:first,end:last,days:columns} = layoutWeek(start,entries);
@@ -227,11 +228,18 @@ function mount(root) {
     days.replaceChildren(datesHeader,timeline);
   }
   const showDemo = el('input'); showDemo.type = 'checkbox';
-  let week = monday(), agendaSeq = 0, feedSeq = 0;
-  async function loadAgenda(refreshSchool = false, includeYouth = false, refreshYouth = false, currentId = null) {
-    const id = currentId ?? ++agendaSeq, start = week;
-    const data = await call('agenda', { from: dates(start), through: dates(start + 6 * DAY), includeDemo: showDemo.checked, refreshSchool, includeYouth, refreshYouth });
-    if (id !== agendaSeq) return;
+  let week = monday(), agendaSeq = 0, feedSeq = 0, agendaFlight;
+  function loadAgenda(refresh = false) {
+    const start = week, demo = showDemo.checked, key = `${start}/${demo}`;
+    if (agendaFlight?.key === key && (!refresh || agendaFlight.refresh)) return agendaFlight.request;
+    const id = ++agendaSeq;
+    const request = call('agenda', { from:dates(start), through:dates(start+6*DAY), includeDemo:demo, refresh }).then(data=>{
+      if(id===agendaSeq) renderAgenda(start,data);
+    }).finally(()=>{if(agendaFlight?.request===request) agendaFlight=undefined;});
+    agendaFlight={key,refresh,request};
+    return request;
+  }
+  function renderAgenda(start,data) {
     const openTasks=[], openNotes=[];
     for(const item of data.unscheduled ?? []) {
       const li=el('li',null,item.kind==='task'?'campus-task':'campus-note');
@@ -265,12 +273,6 @@ function mount(root) {
       const inWeek=data.entries.filter(item=>item.id.startsWith('youth_')).length;
       agendaStatus.append(` · 本周二课：核对 ${data.youth.verifiedCount} 项，显示 ${inWeek} 项${data.youth.complete?'':'（同步不完整）'}`);
     }
-    if(data.youth?.state==='pending' && !includeYouth) {
-      agendaStatus.append(' · 正在同步本人二课');
-      void loadAgenda(false,true,refreshSchool,id).catch(()=>{
-        if (id === agendaSeq && !lifetime.signal.aborted) agendaStatus.append(' · 二课同步未完成');
-      });
-    }
     importedSources.replaceChildren(...data.imported.map(item => {
       const li = el('li', `${labels[item.kind]} · ${item.label}${item.truncated ? '（未完整展开）' : ''} `);
       const remove = button('移除此来源', () => { remove.replaceWith(button('确认移除此来源', () => task(importStatus, async () => {
@@ -282,21 +284,19 @@ function mount(root) {
     if (!data.entries.length && data.truncated) agendaStatus.append(' · 本周结果不完整');
     renderWeek(start,data.entries);
   }
-  const refreshYouthButton=button('同步本人二课',()=>task(agendaStatus,async()=>{
-    refreshYouthButton.disabled=true;
-    agendaStatus.textContent='正在核对本周已报名二课…';
-    try { await loadAgenda(false,true,true); }
-    finally { refreshYouthButton.disabled=false; }
-  }));
-  agenda.append(row(refreshYouthButton,link('青春科大：查看本人报名 ↗','https://young.ustc.edu.cn/login')));
+  agenda.append(link('查看青春科大本人报名 ↗','https://young.ustc.edu.cn/login'));
   const bbDialog=el('dialog'); bbDialog.setAttribute('aria-label','BB 提交确认'); shell.append(bbDialog);
   const bbStatus=live(), bbList=el('div');
-  bbDialog.append(el('h2','BB 提交确认'),el('p','核对作业与材料后，在 Windows 确认窗批准才会提交。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));
+  let selectedBbId;
+  bbDialog.append(el('h2','BB 提交确认'),el('p','在此选好附件，回到对话让 AI 提交。最终确认和结果都在对话里。'),bbStatus,bbList,button('关闭',()=>bbDialog.close()));
   async function loadBbRequests() {
-    const rows=await call('bb-requests');bbList.replaceChildren();
-    if(!rows.length) bbList.append(el('p','没有待确认的请求。可先在聊天中要求提交一项具体 BB 作业。'));
+    const all=await call('bb-requests');
+    const rows=selectedBbId?all.filter(item=>item.id===selectedBbId):all;
+    bbList.replaceChildren();
+    if(!rows.length) bbList.append(el('p',selectedBbId?'此作业请求已过期或不存在。':'没有作业请求。可在聊天中指定一份 BB 作业。'));
     for(const item of rows) {
       const panel=el('section',null,'campus-card');panel.append(el('h3',item.assignment.title));bbList.append(panel);
+      if(item.assignment.reviewUrl) panel.append(link('在 Blackboard 查看该作业和提交记录 ↗',item.assignment.reviewUrl));
       const prepared=item.preparation;
       if(item.busy) { panel.append(el('p','正在核对作业或回执，不要重复操作。')); continue; }
       if(!prepared) {
@@ -313,7 +313,7 @@ function mount(root) {
           try{
             const response=await fetch(form.action,{method:'POST',body,signal:lifetime.signal});
             const result=await response.json();if(!response.ok) throw Error(result.error);
-            await loadBbRequests();
+            await loadBbRequests(); bbStatus.textContent='附件已准备。回到原对话，说「提交刚准备的 BB 作业」。';
           }finally{prepare.disabled=false;}
         });};
         panel.append(form);continue;
@@ -330,28 +330,25 @@ function mount(root) {
       } else if(prepared.state==='ready' && !prepared.canExecute) {
         panel.append(el('p',prepared.deadlineKnown?'已过截止时间，当前未允许迟交。':'无法核实截止时间，不会提交。'));
       }
-      if(prepared.state==='ready'&&prepared.canExecute) {
-        const confirm=button('打开 Windows 提交确认',()=>task(bbStatus,async()=>{
-          confirm.disabled=true;
-          try {
-            const result=await call('bb-request-approval',{id:item.id,sha256:prepared.contentSha256});
-            await loadBbRequests();
-            bbStatus.textContent=states[result.preparation.state]??'状态未知';
-          } finally {confirm.disabled=false;}
-        }));panel.append(confirm);
-      }
       if(prepared.state==='uncertain') panel.append(button('只读核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
     }
   }
-  agenda.append(button('BB 提交确认',()=>{bbDialog.showModal();void task(bbStatus,loadBbRequests);}));
-  const libraryDialog=el('dialog');libraryDialog.setAttribute('aria-label','西区学习空间');shell.append(libraryDialog);
+  function openBb(id) {
+    selectedBbId=id; bbStatus.textContent=''; bbList.replaceChildren();
+    if(!bbDialog.open) bbDialog.showModal();
+    void task(bbStatus,loadBbRequests);
+  }
+  agenda.append(button('BB 提交确认',()=>openBb()));
+  const libraryDialog=el('dialog');libraryDialog.setAttribute('aria-labelledby','campus-library-title');shell.append(libraryDialog);
   const libraryStatus=live(), libraryRooms=el('div'), libraryReview=el('div'), libraryHistory=el('div');
   const libraryDate=el('input');libraryDate.type='date';libraryDate.name='date';libraryDate.required=true;
   const libraryKind=select([]);libraryKind.name='kind';libraryKind.required=true;
   const librarySearch=el('form',null,'campus-fields');
   const searchRooms=el('button','查开放与占用');searchRooms.type='submit';
   librarySearch.append(label('日期',libraryDate),label('分类',libraryKind),searchRooms);
-  libraryDialog.append(el('h2','西区图书馆学习空间'),link('官方预约系统 ↗','https://ic.lib.ustc.edu.cn/'),libraryStatus,librarySearch,libraryRooms,libraryReview,libraryHistory,button('关闭',()=>libraryDialog.close()));
+  const libraryTitle=el('h2','西区图书馆学习空间'); libraryTitle.id='campus-library-title';
+  const libraryClose=button('关闭',()=>libraryDialog.close()); libraryClose.autofocus=true;
+  libraryDialog.append(libraryTitle,link('官方预约系统 ↗','https://ic.lib.ustc.edu.cn/'),libraryStatus,librarySearch,libraryRooms,libraryReview,libraryHistory,libraryClose);
   function showBooking(result) {
     libraryReview.replaceChildren(el('p',result.message??'请核对预约状态。'));
     if(result.plan) {
@@ -359,21 +356,14 @@ function mount(root) {
       libraryReview.append(el('p',`${p.resource.devName} · ${p.begin} 至 ${p.end}`),el('p',`用途：${p.purpose} · ${p.people} 人`));
       if(p.participants.length) libraryReview.append(el('p',`参与人账号：${p.participants.join('、')}`));
     }
-    if(result.reservation) libraryReview.append(el('p',`已在本人预约列表读到记录：${result.reservation.id}。审核或生效状态以校方为准。`));
-    if(result.state==='ready' && result.planId && result.digest) {
-      const confirm=button('打开 Windows 预约确认',()=>{
-        confirm.disabled=true;
-        void task(libraryStatus,async()=>{
-          try { showBooking(await call('library-booking-request-approval',{planId:result.planId,digest:result.digest})); }
-          catch(error) {
-            if(lifetime.signal.aborted)return;
-            confirm.disabled=false;
-            throw error;
-          }
-        });
-      });
-      libraryReview.append(confirm);
-    } else if(result.state==='uncertain' || result.state==='busy') {
+    if(result.reservation) {
+      const r=result.reservation;
+      const status=typeof r.status==='number'?`校方状态码 ${r.status}`:(r.status??'状态未公布');
+      libraryReview.append(el('p',`官方记录编号：${r.id} · ${status}。审核或生效状态以校方为准。`));
+    }
+    if(result.review) libraryReview.append(link(result.review.label+' ↗',result.review.url));
+    if(result.state==='ready') libraryReview.append(el('p',`到 DSH 对话中说「提交西区研讨室预约 ${result.planId}」，然后在对话里确认。`));
+    else if(result.state==='uncertain' || result.state==='busy') {
       libraryReview.append(button('只读核对预约',()=>checkBooking(result.planId)));
     }
   }
@@ -409,12 +399,18 @@ function mount(root) {
     if(result.nextPage) libraryRooms.append(button('下一页',()=>task(libraryStatus,()=>queryRooms(date,kindId,result.nextPage))));
   }
   librarySearch.onsubmit=event=>{event.preventDefault();libraryReview.replaceChildren();void task(libraryStatus,()=>queryRooms(libraryDate.value,Number(libraryKind.value)));};
-  agenda.append(button('西区学习空间',()=>{
-    libraryDialog.showModal();libraryDate.value=iso(Date.now());libraryRooms.replaceChildren();libraryReview.replaceChildren();libraryHistory.replaceChildren();
+  function openLibrary(planId) {
+    if(!libraryDialog.open) libraryDialog.showModal();
+    libraryDate.value=iso(Date.now()); libraryStatus.textContent=''; libraryRooms.replaceChildren(); libraryReview.replaceChildren(); libraryHistory.replaceChildren();
+    if(planId) void task(libraryStatus,async()=>{
+      const result=await call('library-booking-status',{planId});
+      if(result.plan?.date) libraryDate.value=result.plan.date;
+      showBooking(result);
+    });
     void task(libraryStatus,async()=>{
       searchRooms.disabled=true;
       const result=await call('library-space-categories');
-      libraryStatus.textContent=result.message??'选择日期和分类。';
+      if(!libraryStatus.textContent) libraryStatus.textContent=result.message??(planId?'':'选择日期和分类。');
       libraryKind.replaceChildren(...result.items.map(x=>new Option(x.kindName,String(x.kindId))));
       searchRooms.disabled=!result.items.length;
     });
@@ -422,6 +418,7 @@ function mount(root) {
     libraryHistory.append(button('查询该日本人官方预约',()=>task(libraryStatus,async()=>{
       const result=await call('library-booking-reservations',{date:libraryDate.value});
       officialList.replaceChildren(el('p',result.message??(result.items.length?`${result.date} · 图书馆官方预约记录`:`${result.date} · 校方未返回预约记录`)));
+      if(result.review) officialList.append(link(result.review.label+' ↗',result.review.url));
       for(const x of result.items) {
         const spaces=x.resources.map(r=>[r.labName,r.devName||r.roomName].filter(Boolean).join(' ')).filter(Boolean).join('、');
         const status=typeof x.status==='number'?`校方状态码 ${x.status}`:(x.status??'状态未公布');
@@ -434,8 +431,12 @@ function mount(root) {
       unresolvedList.replaceChildren(el('p',result.message??(result.items.length?'待核实预约':'没有待核实预约')));
       for(const x of result.items) unresolvedList.append(button(`${x.resource.devName||'学习空间'} · ${x.begin} · 核对`,()=>checkBooking(x.planId)));
     })),unresolvedList);
-  }));
-  const refreshAgenda = () => task(agendaStatus, loadAgenda);
+  }
+  agenda.append(button('西区学习空间',()=>openLibrary()));
+  const refreshAgenda = () => task(agendaStatus,()=>loadAgenda());
+  function refreshVisibleAgenda() {
+    if (!calendarPage.hidden && !document.hidden && !agendaFlight) void refreshAgenda();
+  }
   const currentWeek = button('回到本周', () => { week = monday(); refreshAgenda(); });
   const demoLabel = label('显示示例', showDemo); demoLabel.className = 'campus-inline';
   const create=el('details',null,'campus-create'); create.append(el('summary','＋ 新建'));
@@ -446,7 +447,7 @@ function mount(root) {
   create.append(createMenu);
   agenda.append(row(create,button('上周', () => { week -= 7 * DAY; refreshAgenda(); }),
     currentWeek, button('下周', () => { week += 7 * DAY; refreshAgenda(); }),
-    button('刷新安排', () => task(agendaStatus,()=>loadAgenda(true))), demoLabel), agendaStatus, days);
+    button('刷新日程', () => task(agendaStatus,()=>loadAgenda(true))), demoLabel), agendaStatus, days);
   const tasks=section(calendarPage,'待办'),notes=section(calendarPage,'便笺');
   tasks.append(taskList);notes.append(noteList);
   const recycle = el('details'); recycle.append(el('summary','已移除事项'),trash);
@@ -554,12 +555,52 @@ function mount(root) {
     } finally { search.disabled = false; }
   }
   bookForm.onsubmit = event => { event.preventDefault(); void task(bookStatus, lookup); };
-  const onFocus = () => { if(!calendarPage.hidden) refreshAgenda(); };
-  window.addEventListener('focus', onFocus);
-  const feedTimer = setInterval(()=>{ if(!newsPage.hidden) void sync(false); }, 10 * 60_000);
-  void refreshAgenda(); void doFilter().then(()=>sync(false)).then(()=>{if(!calendarPage.hidden) refreshAgenda();});
-  return () => { window.removeEventListener('focus',onFocus); clearInterval(feedTimer); clearInterval(schoolTimer); lifetime.abort(); root.replaceChildren(); };
+  function showResult(target) {
+    return task(agendaStatus,async()=>{
+      showPage(false);
+      if(target.bbId) { openBb(target.bbId); return; }
+      if(target.planId) { openLibrary(target.planId); return; }
+      let date=target.date;
+      let item;
+      if(target.id) {
+        if(target.removed || target.id.startsWith('per_')) {
+          const result=await call('item-find',{id:target.id});
+          item=(target.removed?result.hidden:result.items)[0];
+        } else if(date) {
+          const result=await call('agenda-local',{from:date,through:date,includeDemo:showDemo.checked});
+          item=result.entries.find(item=>item.id===target.id);
+        }
+        if(lifetime.signal.aborted) return;
+        if(item) date=item.date;
+      }
+      if(date) {
+        const day=Date.parse(`${date}T00:00:00Z`);
+        week=day-((new Date(day).getUTCDay()+6)%7)*DAY;
+      }
+      if(item && target.removed) {
+        const close=button('关闭',()=>editor.close()); close.autofocus=true;
+        editor.replaceChildren(el('h2',item.title),el('p','已从本地日历移除。学校或原始文件未更改。'),close);
+        if(!editor.open) editor.showModal();
+      } else if(item) {
+        showItem(item.id.startsWith('per_')?{...item,personal:true}:item,date);
+      }
+      await loadAgenda();
+      if(target.id && !item) agendaStatus.append(target.removed?' · 此事项已恢复或不存在':' · 此本地事项已移除或不存在');
+    });
+  }
+  openMountedResult=showResult;
+  const pendingResult=takeCampusResult();
+  if(pendingResult) void showResult(pendingResult);
+  window.addEventListener('focus',refreshVisibleAgenda);
+  document.addEventListener('visibilitychange',refreshVisibleAgenda);
+  const agendaTimer=setInterval(refreshVisibleAgenda,5*60_000);
+  const feedTimer = setInterval(()=>{ if(!newsPage.hidden && !document.hidden) void sync(false); }, 10 * 60_000);
+  refreshVisibleAgenda(); void doFilter().then(()=>sync(false));
+  return () => { if(openMountedResult===showResult) openMountedResult=undefined; window.removeEventListener('focus',refreshVisibleAgenda); document.removeEventListener('visibilitychange',refreshVisibleAgenda); clearInterval(agendaTimer); clearInterval(feedTimer); clearInterval(schoolTimer); lifetime.abort(); root.replaceChildren(); };
 }
+
+let campusResult, openMountedResult;
+function takeCampusResult() { const value=campusResult; campusResult=undefined; return value; }
 
 function CampusPage() {
   const root = useRef(null);
@@ -571,6 +612,21 @@ function CampusIcon({ size }) {
     createElement('path', { d: 'M3 9l9-5 9 5-9 5-9-5zm3 2v6c3 3 9 3 12 0v-6m3-2v8' }));
 }
 export function apply(ctx) {
+  ctx.effect(()=>{
+    const open=event=>{
+      const anchor=event.target instanceof Element ? event.target.closest('a[href]') : null;
+      const result=anchor&&parseLocalResultLink(anchor.href);
+      if(!result) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if(event.type==='auxclick' && event.button!==1) return;
+      campusResult=result;
+      ctx.layout.selectPanel(PANEL);
+      if(openMountedResult && campusResult) void openMountedResult(takeCampusResult());
+    };
+    document.addEventListener('click',open,true);
+    document.addEventListener('auxclick',open,true);
+    return ()=>{document.removeEventListener('click',open,true);document.removeEventListener('auxclick',open,true);takeCampusResult();};
+  });
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL }, CampusPage));
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL,
     order: 25, label: () => '校园' }, CampusIcon));

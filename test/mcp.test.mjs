@@ -110,6 +110,7 @@ function fakeContext(dir, summary, extra = {}) {
       ustcBb: extra.bb,
       ustcGrades: extra.grades,
       ustcLibrarySpaces: extra.library,
+      ustcLibraryBooking: extra.libraryBooking,
       ustcExams: extra.exams,
       ustcTransit: extra.transit,
       effect(fn) {
@@ -222,11 +223,13 @@ test('school status exposes only fixed safe keys and never timetable fields', as
 test('BB MCP can request an owner review but cannot submit or select local files', async t => {
   const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
   const calls=[];
+  let status='uncertain';
+  const assignment={title:'合成作业',reviewUrl:'https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=_1_1&content_id=_2_1&mode=view'};
   const entry=await registrationFor(t,async()=>null,{bb:{
     listCourses:async()=>({courses:[{id:'_1_1',title:'合成课程'}]}),
     listAssignments:async()=>({assignments:[]}),
-    request:async args=>{calls.push(args);return {id,assignment:{title:'合成作业'},preparation:null};},
-    status:async()=>({id,assignment:{title:'合成作业'},preparation:{state:'verified',comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
+    request:async args=>{calls.push(args);return {id,assignment,preparation:calls.length===1?null:{state:status}};},
+    status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
@@ -234,9 +237,25 @@ test('BB MCP can request an owner review but cannot submit or select local files
   assert(!names.includes('bb_submit_assignment'));
   const reply=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
   assert.equal(reply.id,id);assert.equal(reply.preparation,null);
+  assert.equal(reply.state,'awaiting_materials');
+  assert.match(reply.message,/尚未提交/);
+  assert.equal(reply.review.url,`https://ustc-campus.invalid/bb/${id}`);
   assert.deepEqual(calls,[{courseId:'_1_1',contentId:'_2_1'}]);
+  const repeated=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
+  assert.equal(repeated.state,'uncertain');
+  assert.match(repeated.message,/不要重试/);
+  assert.equal(repeated.preparation.receipt,null);
+  const uncertain=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
+  assert.equal(uncertain.state,'uncertain');
+  assert.equal(uncertain.preparation.receipt,null);
+  assert.equal(uncertain.review.url,assignment.reviewUrl);
+  status='verified';
   const receipt=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
   assert.deepEqual(receipt.preparation,{state:'verified',receipt:{attemptId:'_3_1',submittedAt:'10:00',attachmentCount:1}});
+  assert.equal(receipt.state,'verified');
+  assert.match(receipt.message,/提交记录核实/);
+  assert.equal(receipt.review.kind,'official_record_page');
+  assert.equal(receipt.review.url,assignment.reviewUrl);
   assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE-COMMENT|private-name/);
 });
 
@@ -248,13 +267,57 @@ test('school grades default to summary and library occupancy does not imply book
   const client=await connect(t,entry);
   const terms=parseText(await client.callTool({name:'school_grade_terms',arguments:{}}));
   const summary=parseText(await client.callTool({name:'school_grades',arguments:{semesterId:terms.semesters[0].id}}));
-  assert.deepEqual(summary,{state:'ok',semesterId:10,overview:{passedCredits:4},grades:[],detailsOmitted:true});
+  assert.deepEqual(summary,{state:'ok',semesterId:10,overview:{passedCredits:4},grades:[],detailsOmitted:true,
+    review:{kind:'official_portal',label:'打开教务成绩单核对',url:'https://jw.ustc.edu.cn/for-std/grade/sheet'}});
   const details=parseText(await client.callTool({name:'school_grades',arguments:{semesterId:10,includeDetails:true}}));
   assert.equal(details.grades[0].courseName,'合成课程');
   const categories=parseText(await client.callTool({name:'library_space_categories',arguments:{}}));
   const resources=parseText(await client.callTool({name:'library_space_availability',arguments:{date:'2026-12-03',kindId:categories.items[0].kindId}}));
   assert.deepEqual(resources.items,[{devName:'合成空间',occupied:[],occupancyKnown:false}]);
   assert.equal((await client.callTool({name:'library_space_availability',arguments:{date:'2026-12-03',kindId:0}})).isError,true);
+});
+
+test('venue chat requests only prepare, and report official records separately from authorization', async t=>{
+  const planId='04558de0-9fa5-4287-a740-bf780073ee95';
+  const date='2026-12-04';
+  const input={kindId:1,devId:101,begin:`${date} 14:00`,end:`${date} 15:30`,title:'小组讨论',participants:['private-student']};
+  const portal={kind:'official_portal',label:'打开西区图书馆预约系统，查看本人记录',url:'https://ic.lib.ustc.edu.cn/'};
+  const plan={date,begin:input.begin,end:input.end,resource:{devName:'合成研讨间'},people:2,participants:input.participants};
+  const ready={state:'ready',planId,plan,digest:'private-digest',requestSent:false,message:'等待本人确认，尚未提交。'};
+  const calls=[];
+  let result=ready;
+  const entry=await registrationFor(t,async()=>null,{libraryBooking:{
+    prepare:async data=>{calls.push(data);return ready;},
+    status:async()=>result,
+    reservations:async data=>({state:'ok',date:data.date,items:[result.reservation],review:portal}),
+    confirm:async()=>assert.fail('MCP must never confirm')
+  }});
+  const client=await connect(t,entry);
+  const tools=(await client.listTools()).tools.map(x=>x.name);
+  assert.deepEqual(tools.filter(name=>/^library_/.test(name)).sort(),['library_booking_status','library_my_reservations','library_request_booking']);
+  const request=arguments_=>client.callTool({name:'library_request_booking',arguments:arguments_});
+  assert.equal((await request({...input,authorized:true})).isError,true);
+  assert.equal(calls.length,0);
+  const draft=parseText(await request(input));
+  assert.deepEqual(calls,[input]);
+  assert.equal(draft.requestSent,false);
+  assert.equal(draft.reservation,undefined);
+  assert.match(draft.message,/尚未提交/);
+  assert.equal(draft.review.url,`https://ustc-campus.invalid/library/${planId}`);
+  assert.doesNotMatch(JSON.stringify(draft),/private-digest|private-student/);
+  const check=async()=>parseText(await client.callTool({name:'library_booking_status',arguments:{planId}}));
+  result={...ready,state:'uncertain',requestSent:true,review:portal};
+  const uncertain=await check();
+  assert.equal(uncertain.reservation,undefined);
+  assert.match(uncertain.message,/不要重复提交/);
+  const reservation={id:'official-record-01',status:256};
+  result={...result,state:'verified',reservation,message:'已读到本人预约记录；审核状态以校方为准。'};
+  const verified=await check();
+  assert.deepEqual(verified.reservation,reservation);
+  assert.deepEqual(verified.review,portal);
+  const records=parseText(await client.callTool({name:'library_my_reservations',arguments:{date}}));
+  assert.deepEqual(records.items,[reservation]);
+  assert.equal(records.date,date);
 });
 
 test('exam and shuttle tools preserve source scope without private fields or a guessed service day', async t => {
@@ -692,6 +755,8 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   assert.equal(created.status, 'created');
   assert.match(created.item.id, /^per_/);
   const id = created.item.id;
+  assert.equal(created.review.kind,'local');
+  assert.equal(new URL(created.review.url).searchParams.get('id'),id);
 
   const listed = parseText(await client.callTool({
     name: 'calendar_list',
@@ -719,6 +784,7 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   assert.equal(removed.status, 'removed');
   assert.equal(removed.restorable, true);
   assert.equal(removed.item.id, id);
+  assert.equal(new URL(removed.review.url).searchParams.get('view'),'removed');
 
   const afterRemove = parseText(await client.callTool({
     name: 'calendar_list',
@@ -759,6 +825,9 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   }));
   assert.equal(restoredImported.status, 'restored');
   assert.equal(restoredImported.imported, true);
+  const restoredLink=new URL(restoredImported.review.url);
+  assert.equal(restoredLink.searchParams.get('id'),importedId);
+  assert.equal(restoredLink.searchParams.get('date'),'2026-12-04');
   const afterRestoreImported = parseText(await client.callTool({
     name: 'calendar_list',
     arguments: { from: '2026-12-01', through: '2026-12-07' }

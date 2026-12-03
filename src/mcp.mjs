@@ -26,6 +26,7 @@ import { DAY, localMidnight } from './calendar.mjs';
 import { openCampus } from './state.mjs';
 import { FEED_SOURCES } from './feed.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { bbMaterialsLink, bbResultLink, calendarReceiptLink, localResultLink, LIBRARY_RESULT_LINK } from './result-links.mjs';
 
 const SERVER_NAME = 'dsh-ustc-campus-mcp';
 const SERVER_VERSION = '0.3.0';
@@ -256,13 +257,20 @@ function requestHost(op, args = {}) {
   });
 }
 
-function textResult(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+function textResult(value, review) {
+  return { content: [{ type: 'text', text: JSON.stringify(review ? { ...value, review } : value, null, 2) }] };
 }
 
 function errorResult(message) {
   return { isError: true, content: [{ type: 'text', text: message }] };
 }
+
+const officialLink = (label, url, kind='official_portal') => ({label,url,kind});
+const timetableLink = officialLink('打开教务课表核对',SOURCE_URL);
+const gradeLink = officialLink('打开教务成绩单核对','https://jw.ustc.edu.cn/for-std/grade/sheet');
+const examLink = officialLink('打开教务考试安排核对','https://jw.ustc.edu.cn/for-std/exam-arrange');
+const bbPortal = bbResultLink();
+const shuttleLink = officialLink('打开学校班车时刻表','https://weixine.ustc.edu.cn/ustcqy/mobile/busTimetable');
 
 function feedItem(item) {
   return {
@@ -587,7 +595,7 @@ function registerTools(server) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
         return textResult(normalizeTimetable({ state: 'unavailable' }, range.from, range.through));
       }
-      return textResult(normalizeTimetable(reply.value, range.from, range.through));
+      return textResult(normalizeTimetable(reply.value, range.from, range.through),timetableLink);
     }
   );
 
@@ -616,7 +624,7 @@ function registerTools(server) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
         return textResult(normalizeCalendarList({ state: 'unavailable' }, range.from, range.through));
       }
-      return textResult(normalizeCalendarList(reply.value, range.from, range.through));
+      return textResult(normalizeCalendarList(reply.value, range.from, range.through),localResultLink({date:range.from}));
     }
   );
 
@@ -653,15 +661,19 @@ function registerTools(server) {
         }
         return errorResult('本地日程暂时无法修改，未做任何修改。');
       }
-      return textResult(editResult(reply.value));
+      return textResult(editResult(reply.value),calendarReceiptLink(reply.value,args.date));
     }
   );
 
+  const reviews={ 'grade-terms':gradeLink,'grade-read':gradeLink,'school-exams':examLink,'campus-shuttle':shuttleLink,
+    'library-space-categories':LIBRARY_RESULT_LINK,'library-space-availability':LIBRARY_RESULT_LINK,
+    'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-request':value=>value.state==='awaiting_materials'?bbMaterialsLink(value.id):bbResultLink(value),'bb-status':bbResultLink };
   const addHostTool=(name,op,description,inputSchema,readOnlyHint=true)=>server.registerTool(name,{
     description,inputSchema,annotations:{readOnlyHint,openWorldHint:true},
   },async args=>{
     const reply=await requestHost(op,args);
-    return reply.ok ? textResult(reply.value) : errorResult(reply.message || '校园请求未完成。请检查学校账号和网络；没有成功确认。');
+    const review=reviews[op];
+    return reply.ok ? textResult(reply.value,typeof review==='function'?review(reply.value):review) : errorResult(reply.message || '校园请求未完成。请检查学校账号和网络；没有成功确认。');
   });
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
@@ -671,6 +683,15 @@ function registerTools(server) {
   if(process.env.CAMPUS_MCP_LIBRARY==='1') {
     addHostTool('library_space_categories','library-space-categories','读取西区图书馆学习空间分类，不是体育场馆。',{});
     addHostTool('library_space_availability','library-space-availability','查西区图书馆指定日期、分类的开放和占用情况。空占用列表不代表一定可预约；不会下单。',{date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),kindId:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),page:z.number().int().min(1).max(100).optional(),limit:z.number().int().min(1).max(30).optional()});
+  }
+  if(process.env.CAMPUS_MCP_LIBRARY_BOOKING==='1') {
+    const slot=z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    const roomId=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+    addHostTool('library_request_booking','library-booking-prepare','按用户明确要求准备西区图书馆研讨室预约。使用查询返回的 kindId、devId，用户给出的北京时间、用途和其他参加者学校账号；本人自动加入。准备不会下单；在 DSH 对话中用 campus_submit_library_booking 请求一次性确认并提交。',z.strictObject({
+      kindId:roomId,devId:roomId,begin:slot,end:slot,title:z.string().trim().min(1).max(100),participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional()
+    }),false);
+    addHostTool('library_booking_status','library-booking-status','只读核对该预约请求。只有从校方本人预约列表读到记录才返回预约编号；记录存在不代表已经审核通过。不要重试未核实请求。',z.strictObject({planId:z.string().uuid()}));
+    addHostTool('library_my_reservations','library-booking-reservations','只在用户要求时查指定日期的西区图书馆本人官方预约记录。按校方原状态报告，不猜数字状态含义。',z.strictObject({date:dateField('北京时间 YYYY-MM-DD')}));
   }
   if(process.env.CAMPUS_MCP_EXAMS==='1') {
     const date=z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -684,7 +705,7 @@ function registerTools(server) {
     const schoolId=z.string().regex(/^_?\d+(?:_\d+)?$/);
     addHostTool('bb_list_courses','bb-courses','读取本人授权的 BB 课程列表，返回后续查询使用的 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','读取 BB 指定课程的作业、截止和作业 ID。',{courseId:schoolId});
-    addHostTool('bb_request_submission','bb-request','按明确请求创建 BB 作业提交确认。请用户在校园页「BB 提交确认」亲自选文件、核对并提交；此工具本身不会上传或提交。',{courseId:schoolId,contentId:schoolId},false);
+    addHostTool('bb_request_submission','bb-request','按明确要求准备 BB 作业请求。请本人从返回的链接选择附件；随后用 campus_submit_bb 在原对话请求一次确认并提交。准备不会发送给 BB。',{courseId:schoolId,contentId:schoolId},false);
     addHostTool('bb_submission_status','bb-status','只读核对 BB 提交回执；若结果不明，不得重复提交。',{id:z.string().uuid()});
   }
 
@@ -751,7 +772,7 @@ async function main() {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        '校园工作台工具。教务工具读取本人明确请求日期内的课表；calendar_list/calendar_edit 查询与修改本地日程；公开信息带源链接。BB 请求需要用户在宿主选择文件并最终确认，只有校方读回核验成功才能报告已交。'
+        '校园工作台工具。先报告实际状态；带 review 时附原样 Markdown 链接。查资料、日程及本地日程修改无需确认。MCP 只准备校方写入；DSH 对话工具收集本次同意、提交并回报。只有官方读回后报告记录编号；预约记录不等于审核通过。结果不明只读复查，不重试。'
     }
   );
   registerTools(server);

@@ -5,13 +5,14 @@ import { CONTENT, COURSE, createFake } from './bb-browser.mjs';
 const fake = createFake();
 const bb = createBb({ dataDir: process.argv[2], withSchoolContext: async (operation) => operation(fake.context) });
 let approvals = 0, decide, ready;
-const actions = createBbActions({ bb, approve: async () => {
+const actions = createBbActions({bb});
+const approve = async () => {
   approvals += 1;
   return new Promise((resolve) => {
     decide = resolve;
     process.send({type:'window'});
   });
-} });
+};
 
 process.on('message', async ({type, value}) => {
   try {
@@ -22,7 +23,7 @@ process.on('message', async ({type, value}) => {
     } else if (type === 'confirm') {
       let outcome;
       try {
-        const result = await actions.confirm({id:ready.id, sha256:ready.preparation.contentSha256});
+        const result = await actions.confirm({id:ready.id},approve);
         outcome = {state:result.preparation.state};
       } catch (error) {
         outcome = error.code === 'bb'

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { BB_ORIGIN, BbError } from './bb.mjs';
-import { approvalFailure, approvalText } from './native-approval.mjs';
+import { approvalFailure, approvalText } from './approval.mjs';
 
 const officialLogin = new URL('https://passport.ustc.edu.cn/login');
 const callback = new URL('/webapps/bb-SSOIntegrationDemo-BBLEARN/execute/authValidate/customLogin', BB_ORIGIN);
@@ -26,7 +26,7 @@ export async function openBbSession(context) {
   } finally { await page.close(); }
 }
 
-export function createBbActions({bb, approve}) {
+export function createBbActions({bb}) {
   const drafts=new Map();
   let generation=0;
   function prune() {
@@ -45,7 +45,7 @@ export function createBbActions({bb, approve}) {
     const existing=[...drafts.values()].find(x=>x.assignment.courseId===courseId && x.assignment.contentId===contentId && !['stopped_before_write','verified'].includes(x.preparation?.state));
     if(existing) return view(existing);
     if(drafts.size>=16) throw new BbError('BB 请求过多，请先处理已有请求');
-    const row={id:randomUUID(),assignment:{courseId,contentId,title:info.title},created:Date.now(),busy:false}; drafts.set(row.id,row);
+    const row={id:randomUUID(),assignment:{courseId,contentId,title:info.title,reviewUrl:info.reviewUrl},created:Date.now(),busy:false}; drafts.set(row.id,row);
     return view(row);
   }
   async function prepare({id,files,comment='',resubmit=false,allowLate=false}) {
@@ -60,15 +60,15 @@ export function createBbActions({bb, approve}) {
     finally { row.busy=false; }
     return view(row);
   }
-  async function confirm({id,sha256}, signal) {
+  async function confirm({id}, approve, signal) {
     const row=item(id), p=row.preparation;
-    if(row.busy || !p || p.state!=='ready' || !p.canExecute || p.contentSha256!==sha256) {
+    if(row.busy || !p || p.state!=='ready' || !p.canExecute) {
       throw new BbError('待确认的提交目标或材料不匹配');
     }
     const epoch=generation;
     row.busy=true;
     try {
-      row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:sha256},async()=>{
+      row.preparation=await bb.submitAssignment({preparationId:p.preparationId,expectedSha256:p.contentSha256},async()=>{
         const decision=await approve('bb', [
           `作业：${approvalText(row.assignment.title)}`, `课程编号：${approvalText(row.assignment.courseId)}　作业编号：${approvalText(row.assignment.contentId)}`,
           `操作：${p.resubmit?'重交':'首次提交'}　${p.allowLate?'允许迟交':'不允许迟交'}`, `截止：${approvalText(p.dueText)}`,

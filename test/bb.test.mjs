@@ -9,6 +9,7 @@ import test from 'node:test';
 
 import { createBb, BbError } from '../src/bb.mjs';
 import { createBbActions } from '../src/bb-actions.mjs';
+import { conversationApproval } from '../src/approval.mjs';
 
 import { CONTENT, COURSE, NEW_ATTEMPT, OLD_ATTEMPT, createFake, sha } from './fixtures/bb-browser.mjs';
 
@@ -255,36 +256,48 @@ test('a durable job cannot execute after the preparing process is gone', async (
   assert.equal(status.ownerBound, false);
 });
 
-test('BB confirmation depends only on the host dialog, not supplied approval fields', async t => {
+test('BB accepts only an exact conversation decision for the prepared materials', async t => {
   const {bb,fake}=makeBb(t);
-  let decision='cancelled';
-  let onApproval, shown;
-  const actions=createBbActions({bb,approve:async (op,details)=>{shown={op,details};onApproval?.();return decision;}});
+  let decision='不提交', onApproval, shown, readOnly=false;
+  const agent={session:{header:{}}};
+  const approve=conversationApproval({get:key=>key==='userQuestions'?{async ask(request){
+    assert.equal(request.agent,agent);
+    [shown]=request.questions;
+    onApproval?.();
+    if(decision==='unavailable') throw Error('No DSH answerer');
+    return {answers:[{id:'bb',selected:[decision]}]};
+  }}:key==='sandboxPolicy'?{resolve:()=>({mode:readOnly?'read-only':'workspace-write'})}:undefined},{agent});
+  const actions=createBbActions({bb});
   const draft=await actions.request({courseId:COURSE,contentId:CONTENT});
   const ready=await actions.prepare({id:draft.id,files:[material()],comment:'核对附件'});
   const sha256=ready.preparation.contentSha256;
   const args={id:draft.id,sha256,authorized:true,confirmation:'approved'};
-  await assert.rejects(actions.confirm(args), /已取消/);
+  const confirm=signal=>actions.confirm(args,approve,signal??new AbortController().signal);
+  await assert.rejects(confirm(), /已取消/);
   assert.equal(fake.sim.posts,0);
-  assert.equal(shown.op,'bb');
-  assert.match(shown.details,/作业："合成作业"\n课程编号："_1_1"/);
-  assert.match(shown.details,/synthetic\.pdf.*核对附件/s);
+  assert.equal(shown.id,'bb');
+  assert.equal(shown.intent.always,undefined);
+  assert.match(shown.detail,/作业："合成作业"\n    课程编号："_1_1"/);
+  assert.match(shown.detail,/synthetic\.pdf.*核对附件/s);
   decision='unavailable';
-  await assert.rejects(actions.confirm(args), /未能取得/);
+  await assert.rejects(confirm(), /没有收到对话确认/);
   assert.equal(fake.sim.posts,0);
   const aborted = new AbortController();
   aborted.abort();
-  decision='approved';
-  await assert.rejects(actions.confirm(args,aborted.signal), /已失效/);
+  decision='确认提交';
+  await assert.rejects(confirm(aborted.signal), /已失效/);
   assert.equal(fake.sim.posts,0);
   const during = new AbortController();
   onApproval=()=>during.abort();
-  await assert.rejects(actions.confirm(args,during.signal), /已失效/);
+  await assert.rejects(confirm(during.signal), /没有收到对话确认|已失效/);
   assert.equal(fake.sim.posts,0);
-  onApproval=null;
-  const result=await actions.confirm(args);
+  onApproval=()=>{readOnly=true;};
+  await assert.rejects(confirm(), /只读/);
+  assert.equal(fake.sim.posts,0);
+  readOnly=false; onApproval=null;
+  const result=await confirm();
   assert.equal(result.preparation.state,'verified');
-  await assert.rejects(actions.confirm(args), /不匹配/);
+  await assert.rejects(confirm(), /不匹配/);
   assert.equal(fake.sim.posts,1);
 });
 

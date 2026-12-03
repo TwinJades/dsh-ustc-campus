@@ -60,7 +60,7 @@ const MAX_COMMENT_CHARS = 10_000;
 const MAX_DESCRIPTION_CHARS = 3_000;
 const MAX_TITLE_CHARS = 300;
 const MAX_PREPARATION_MS = 24 * 60 * 60 * 1000;
-const APPROVAL_LEASE_MS = 120_000; // Longer than the native window's 90-second timeout.
+const APPROVAL_LEASE_MS = 120_000; // Longer than the conversation approval timeout.
 const REQUEST_TIMEOUT_MS = 30_000;
 const HISTORY_TIMEOUT_MS = 180_000;
 const MAX_REDIRECTS = 5;
@@ -1035,7 +1035,7 @@ function createStore(dataDir) {
         for (const other of state.jobs) {
           if (other.target !== job.target) continue;
           requireValue(!(other.approval?.expiresAt > now),
-            '该作业已有 Windows 确认窗口待处理；本次未打开窗口，也未提交。', 'approval_pending');
+            '该作业已有一个待确认请求；本次未提交。', 'approval_pending');
           requireValue(other.state !== 'executing', '该作业已有提交正在发送或核对；本次未提交。', 'locked');
           requireValue(other.state !== 'uncertain', '该作业已有结果待核实的提交；请查原记录，本次未提交。', 'locked');
           requireValue(!(other.state === 'verified' && other.finishedAt >= job.plan.preparedAt
@@ -1184,6 +1184,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
           courseId,
           contentId,
           title: assignment.title,
+          reviewUrl: target,
           ...parseReview(page.text, { includeAttachmentNames }),
           headless: true,
           pageScriptsExecuted: false

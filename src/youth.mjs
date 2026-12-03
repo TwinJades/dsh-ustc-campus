@@ -558,6 +558,7 @@ export async function readEnrolled({
   const entries = [];
   const seen = new Set();
   let total = null;
+  let lastPage = 1;
   let complete = true;
   let page = 1;
   let detailChecks = 0;
@@ -577,10 +578,12 @@ export async function readEnrolled({
 
     if (total === null) {
       total = pageResult.total;
-      if (total > options.maxTotal) return result('failure');
     } else if (pageResult.total !== total) {
       complete = false;
     }
+    if (pageResult.total > options.maxTotal) return result('failure');
+    lastPage = Math.max(lastPage, Math.ceil(pageResult.total / options.pageSize));
+    if (pageResult.records.length !== Math.min(options.pageSize, Math.max(0, pageResult.total - (page - 1) * options.pageSize))) complete = false;
 
     for (let record of pageResult.records) {
       const id = cleanId(record?.id ?? record?.itemId);
@@ -603,7 +606,7 @@ export async function readEnrolled({
       entries.push(row);
     }
 
-    if (seen.size >= total || !pageResult.records.length) break;
+    if (page >= lastPage) break;
     if (page >= options.maxPages) {
       complete = false;
       break;

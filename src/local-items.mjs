@@ -198,7 +198,13 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     return new Set(Object.keys(store.hidden));
   }
 
-  function findItems({ keyword } = {}, { includeSchool = false } = {}) {
+  function findItems({ keyword, id } = {}, { includeSchool = false } = {}) {
+    if (id !== undefined) {
+      const key = identifier(id);
+      const item = Object.hasOwn(store.items, key) ? store.items[key] : null;
+      const hidden = Object.hasOwn(store.hidden, key) ? store.hidden[key] : null;
+      return { items: item ? [copy(item)] : [], hidden: hidden && (includeSchool || !hidden.school) ? [copy(hidden)] : [], warnings: warning() };
+    }
     if (keyword != null && typeof keyword !== 'string') throw new LocalItemError('关键词须为文本');
     const needle = String(keyword ?? '').trim().slice(0, 120).toLowerCase();
     const matches = item => {
@@ -274,7 +280,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
       }
       if (removed.imported === true) {
         persist({ ...store, hidden: rest });
-        return { status: 'restored', imported: true, id };
+        return { status: 'restored', imported: true, id, date: removed.date };
       }
       const { hiddenAt, removed: _removed, ...item } = removed;
       normalizeDraft(item);
@@ -295,7 +301,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
       if (hidden.school === true && includeSchool !== true) {
         throw new LocalItemError('该日期查不到这个条目；请先在安排中确认后再删除');
       }
-      return { status: hidden.imported === true ? 'already_hidden' : 'already_removed', id };
+      return { status: hidden.imported === true ? 'already_hidden' : 'already_removed', id, date: hidden.date };
     }
     if (typeof findImported !== 'function') throw new LocalItemError('只能删除本地新建的日程');
     // Hiding an imported occurrence requires a date that currently exposes the

@@ -57,7 +57,8 @@ export const material = `
 .campus-shell details{margin:.8rem 0}
 .campus-shell summary{cursor:pointer}
 .campus-shell dialog{color:var(--md-text);background:var(--md-surface);border:1px solid var(--md-outline);border-radius:28px;padding:24px;width:min(480px,calc(100% - 40px));max-height:85vh;overflow:auto}
-.campus-shell dialog::backdrop{background:#10172488}
+.campus-shell dialog:modal{overscroll-behavior:contain}
+.campus-shell dialog::backdrop{background:#10172488;overflow:hidden;overscroll-behavior:contain}
 .campus-fields{display:grid;gap:.75rem}
 .campus-actions{display:flex;justify-content:flex-end;gap:.5rem;flex-wrap:wrap;margin-top:1rem}
 .campus-school-status{background:var(--md-high);border-radius:12px;padding:.8rem}

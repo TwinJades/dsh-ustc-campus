@@ -32,6 +32,7 @@ import { CampusInputError } from './state.mjs';
 import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
+import { libraryPlanLink } from './result-links.mjs';
 
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
@@ -511,6 +512,8 @@ function calendarEdit(campus, raw) {
 
   const output = { status: sanitizeText(result.status, 40) || 'ok' };
   if (result.id !== undefined) output.id = sanitizeText(result.id, 200);
+  const date = exactDate(result.date);
+  if (date) output.date = date;
   const item = itemSummary(result.item);
   if (item) output.item = item;
   const hidden = hiddenSummary(result.hidden);
@@ -565,6 +568,37 @@ function unavailableEdit() {
  * authorized operations here only, each with bounded input and a known-field
  * output. There is deliberately no catch-all operation.
  */
+const bbStatusMessages = {
+  awaiting_materials: '请先选择这份作业的附件；尚未提交。',
+  ready: '附件已准备。可在原对话发起提交并一次性确认；尚未提交。',
+  processing: '宿主正在处理此请求，尚无已核实的提交结果；请勿重复操作。',
+  executing: '正在提交或核对 BB 记录；请勿重复操作。',
+  verified: '已从 Blackboard 提交记录核实。',
+  stopped_before_write: '此次请求在提交前已停止。',
+  uncertain: '提交结果未核实；请查 Blackboard 原记录，不要重试。'
+};
+export function bbFeedback({ id, assignment, preparation: p, busy }) {
+  const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
+  return { id, assignment, state, message: bbStatusMessages[state], preparation: p ? {
+    state: p.state,
+    receipt: p.state === 'verified' ? {
+      attemptId: p.result.newAttemptId,
+      submittedAt: p.result.submittedAtText,
+      attachmentCount: p.result.attachmentCount
+    } : null
+  } : null };
+}
+export function libraryFeedback(result) {
+  const { plan, digest: _digest, ...output } = result;
+  if(plan) {
+    const {participants: _participants, ...summary}=plan;
+    output.plan=summary;
+  }
+  if(result.state==='ready') output.review=libraryPlanLink(result.planId);
+  if(result.state==='uncertain') output.message='预约结果未核实。请查本人预约记录，不要重复提交。';
+  return output;
+}
+
 export function createHostHandlers(ctx) {
   const handlers = {
     'school-status': () => (
@@ -582,22 +616,8 @@ export function createHostHandlers(ctx) {
     const bb=ctx.ustcBb;
     handlers['bb-courses']=({keyword='',term=''})=>bb.listCourses({keyword,term});
     handlers['bb-assignments']=({courseId})=>bb.listAssignments({courseId});
-    handlers['bb-request']=async ({courseId,contentId})=>{
-      const row = await bb.request({courseId,contentId});
-      return {id:row.id,assignment:row.assignment,preparation:null};
-    };
-    handlers['bb-status']=async ({id})=>{
-      const row = await bb.status(id);
-      const p = row.preparation;
-      return {id:row.id,assignment:row.assignment,preparation:p ? {
-        state:p.state,
-        receipt:p.state === 'verified' ? {
-          attemptId:p.result.newAttemptId,
-          submittedAt:p.result.submittedAtText,
-          attachmentCount:p.result.attachmentCount
-        } : null
-      } : null};
-    };
+    handlers['bb-request']=async ({courseId,contentId})=>bbFeedback(await bb.request({courseId,contentId}));
+    handlers['bb-status']=async ({id})=>bbFeedback(await bb.status(id));
   }
   if (ctx?.ustcGrades) {
     handlers['grade-terms'] = () => ctx.ustcGrades.terms();
@@ -610,6 +630,12 @@ export function createHostHandlers(ctx) {
   if (ctx?.ustcLibrarySpaces) {
     handlers['library-space-categories'] = () => ctx.ustcLibrarySpaces.categories();
     handlers['library-space-availability'] = ({date,kindId,page,limit}) => ctx.ustcLibrarySpaces.availability({date,kindId,page,limit});
+  }
+  if(ctx?.ustcLibraryBooking) {
+    const booking=ctx.ustcLibraryBooking;
+    handlers['library-booking-prepare']=async data=>libraryFeedback(await booking.prepare(data));
+    handlers['library-booking-status']=async ({planId})=>libraryFeedback(await booking.status({planId}));
+    handlers['library-booking-reservations']=({date})=>booking.reservations({date});
   }
   if (ctx?.ustcExams) {
     handlers['school-exams'] = async args => {
@@ -854,7 +880,7 @@ export function buildMcpRegistration(pipe, dataDir) {
 }
 
 export const name = 'dsh-ustc-campus-mcp';
-export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcExams', 'ustcTransit', 'profileContext'];
+export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcExams', 'ustcTransit', 'profileContext'];
 
 export async function apply(ctx) {
   const dataDir = join(ctx.profileContext.dir, 'ustc-campus-mcp');
@@ -869,6 +895,7 @@ export async function apply(ctx) {
     if(handlers['bb-courses']) registration.env.CAMPUS_MCP_BB='1';
     if(handlers['grade-read']) registration.env.CAMPUS_MCP_GRADES='1';
     if(handlers['library-space-availability']) registration.env.CAMPUS_MCP_LIBRARY='1';
+    if(handlers['library-booking-prepare']) registration.env.CAMPUS_MCP_LIBRARY_BOOKING='1';
     if(handlers['school-exams']) registration.env.CAMPUS_MCP_EXAMS='1';
     if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
     ctx.mcpManager.register('ustc_campus', registration);
