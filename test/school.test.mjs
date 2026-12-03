@@ -1776,3 +1776,47 @@ test('withSchoolContext allows concurrent readers without serial deadlock', asyn
   assert.equal(bothOverlapped, true);
   await school.close();
 });
+
+test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session when credentials are stored', async (t) => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir, 2);
+  const vault = fakeVault({ username: 'PB000099', password: 'cas-refresh-password' });
+  let casAuthed = false;
+  let newPageCalls = 0;
+  const casPage = fakeCasPage({
+    afterSubmit: async () => {
+      casAuthed = true;
+      casPage.advance(SCHOOL_LOGIN_URL);
+    }
+  });
+  const baseReq = mockRequest();
+  const context = fakeContext({
+    request: {
+      async get(url, options) {
+        if (url.startsWith('https://id.ustc.edu.cn/cas/login')) {
+          return casAuthed
+            ? redirect(SCHOOL_LOGIN_URL)
+            : response(url, '<form><input id="username"><input type="password"></form>', 200);
+        }
+        return baseReq.get(url, options);
+      }
+    }
+  });
+  context.newPage = async () => {
+    newPageCalls += 1;
+    return casPage;
+  };
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
+
+  const results = await Promise.all([
+    school.withSchoolContext(async () => (casAuthed ? { state: 'ok', item: 1 } : { state: 'not_connected' })),
+    school.withSchoolContext(async () => (casAuthed ? { state: 'ok', item: 2 } : { state: 'not_connected' }))
+  ]);
+
+  assert.deepEqual(results, [{ state: 'ok', item: 1 }, { state: 'ok', item: 2 }]);
+  assert.equal(casAuthed, true);
+  assert.equal(newPageCalls, 1);
+  assert.equal(casPage.clicks, 1);
+  await school.close();
+});

@@ -1285,7 +1285,7 @@ export function createSchool({
   }
 
   function retainContext(context) {
-    live = { context };
+    live = { context, casReady: false, casRefreshedAt: 0, casRefreshing: null };
     if (typeof context.on === 'function') {
       try {
         context.on('close', () => {
@@ -1300,6 +1300,118 @@ export function createSchool({
   function retainSession(session) {
     session.retained = true;
     retainContext(session.context);
+    if (live?.context === session.context) {
+      live.casReady = true;
+      live.casRefreshedAt = now();
+    }
+  }
+
+  async function ensureCasSession(liveRef, { force = false } = {}) {
+    if (!liveRef || live !== liveRef || closed || loggingOut || record?.credentialPause === true || !vaultAvailable()) {
+      return false;
+    }
+    if (!force && liveRef.casReady === true) return true;
+    if (liveRef.casRefreshing) return liveRef.casRefreshing;
+
+    liveRef.casRefreshing = (async () => {
+      const casProbeUrl = `${SCHOOL_CAS_LOGIN_URL}?service=${encodeURIComponent(SCHOOL_LOGIN_URL)}`;
+      let probe;
+      try {
+        probe = await liveRef.context.request.get(casProbeUrl, {
+          maxRedirects: 0,
+          failOnStatusCode: false,
+          timeout: Math.min(requestMs, 10_000)
+        });
+      } catch {
+        liveRef.casReady = true;
+        return false;
+      }
+      if (!probe || typeof probe.text !== 'function') {
+        await disposeResponse(probe);
+        liveRef.casReady = true;
+        return false;
+      }
+      const status = responseStatus(probe);
+      if (status >= 300 && status < 400) {
+        const loc = responseLocation(probe);
+        await disposeResponse(probe);
+        let next = null;
+        try { next = loc ? new URL(loc, casProbeUrl) : null; } catch { next = null; }
+        if (next && next.hostname === JW_HOST) {
+          liveRef.casReady = true;
+          liveRef.casRefreshedAt = now();
+          return true;
+        }
+        liveRef.casReady = true;
+        return false;
+      }
+      if (status !== 200) {
+        await disposeResponse(probe);
+        liveRef.casReady = true;
+        return false;
+      }
+      let probeText = '';
+      try { probeText = await probe.text(); } catch { probeText = ''; }
+      await disposeResponse(probe);
+      if (!/cas|id\.ustc\.edu\.cn|password|username/i.test(probeText)) {
+        liveRef.casReady = true;
+        return false;
+      }
+
+      const credentials = await readStoredCredentials();
+      if (!credentials || closed || loggingOut || live !== liveRef) {
+        liveRef.casReady = true;
+        return false;
+      }
+      if (typeof liveRef.context.newPage !== 'function') {
+        liveRef.casReady = true;
+        return false;
+      }
+
+      let page = null;
+      try {
+        page = await liveRef.context.newPage();
+        await page.goto(casProbeUrl, { waitUntil: 'domcontentloaded', timeout: requestMs });
+        if (closed || loggingOut || live !== liveRef) return false;
+        let current = parseUrl(page.url());
+        if (!current || !officialHost(current.hostname)) return false;
+        if (current.hostname === JW_HOST) {
+          liveRef.casReady = true;
+          liveRef.casRefreshedAt = now();
+          return true;
+        }
+        if (exactLoginUrl(current)) {
+          const submitted = await submitOfficialLoginForm(page, credentials);
+          if (submitted.kind !== 'submitted') return false;
+        }
+        const deadline = now() + Math.min(autoMs, 20_000);
+        while (!closed && !loggingOut && live === liveRef && !page.isClosed() && now() < deadline) {
+          await sleep(pollMs);
+          if (closed || loggingOut || live !== liveRef || page.isClosed()) return false;
+          current = parseUrl(page.url());
+          if (!current || !officialHost(current.hostname)) return false;
+          if (current.hostname === JW_HOST) {
+            liveRef.casReady = true;
+            liveRef.casRefreshedAt = now();
+            return true;
+          }
+          const body = await pageBodyText(page);
+          if (CAS_BAD_CREDENTIALS.test(body) || CAS_MFA.test(body)) {
+            return false;
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        if (page) {
+          try { await page.close(); } catch { /* ignore */ }
+        }
+      }
+    })().finally(() => {
+      liveRef.casRefreshing = null;
+    });
+    return liveRef.casRefreshing;
   }
 
   async function runLogin(session) {
@@ -1878,15 +1990,32 @@ export function createSchool({
   async function withSchoolContext(operation) {
     if (!live && !closed && !loggingOut && record?.state === 'connected') await summary();
     while (draining && !closed && !loggingOut) await draining;
-    if (closed || loggingOut || !live || !contextUsable(live.context)) {
+    const liveRef = live;
+    if (closed || loggingOut || !liveRef || !contextUsable(liveRef.context)) {
       const error = new Error('请先登录学校账号');
       error.code = 'SCHOOL_NOT_CONNECTED';
       throw error;
     }
-    const context = live.context;
+    await ensureCasSession(liveRef);
+    const context = liveRef.context;
     activeReaders += 1;
     try {
-      return await operation(context);
+      let result = await operation(context);
+      if (result && typeof result === 'object' && result.state === 'not_connected'
+        && vaultAvailable() && record?.credentialPause !== true
+        && now() - (liveRef.casRefreshedAt ?? 0) > 60_000) {
+        const refreshed = await ensureCasSession(liveRef, { force: true });
+        if (refreshed) result = await operation(context);
+      }
+      return result;
+    } catch (error) {
+      const code = String(error?.code ?? '').toLowerCase();
+      if (code === 'authentication_required' && vaultAvailable() && record?.credentialPause !== true
+        && now() - (liveRef.casRefreshedAt ?? 0) > 60_000) {
+        const refreshed = await ensureCasSession(liveRef, { force: true });
+        if (refreshed) return await operation(context);
+      }
+      throw error;
     } finally {
       activeReaders -= 1;
       releaseReaderWaiters();

@@ -1,5 +1,10 @@
 # 验证记录
 
+# v0.2.12 本地构建与验证（Windows）
+
+- **半登录状态统一身份认证（CAS TGC）自动续期**：定位并修复实际桌面端配置中出现「教务系统在线，但 Blackboard / 青春科大 / 图书馆全部提示需要登录」的根因——当 `jw.ustc.edu.cn` 会话仍有效而 `id.ustc.edu.cn` 统一认证过期时，`withSchoolContext` 现在会自动合并去重检查统一认证状态并用本机已保存凭据静默续期（遇 MFA 或修改密码立即安全停下），遇 `not_connected` / `authentication_required` 时自动续期并重试一次。
+- **构建与测试**：`npm run build`、`npm run test:campus`（`313` 项测试：`312` 项通过、`0` 项失败、`1` 项非 Windows 跳过）、`npm run smoke:upstreams`（全部 `9` 个公开资讯源与也西书架 `001046`）、文案套话审计（`0` 命中）全部通过；打包生成 `delivery/dsh-ustc-campus-0.2.12.tgz` 并安装至用户日常 `desktop` 配置进行可见实测。
+
 # v0.2.11 本地构建与验证（Windows）
 
 - **青春科大修复与字段清晰化**：
