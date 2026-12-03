@@ -669,6 +669,20 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         conceive: '宣介会详情',
         tel: '13800000000'
       },
+      unlimited_item: {
+        id: 'unlimited_item',
+        itemName: '不限人数活动',
+        moduleName: '美',
+        businessDeptName: '校团委',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        peopleNum: 0,
+        applyNum: 12,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
       [B_ID]: {
         id: B_ID,
         itemName: '已报名讲座',
@@ -750,7 +764,7 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         }
         const payload = decryptEnvelope(url.searchParams.get('requestParams'), ACCESS_TOKEN);
         if (url.pathname.endsWith('/mobile/item/enrolmentList')) {
-          const recs = [state.items[A_ID], state.items.extra_form]
+          const recs = [state.items[A_ID], state.items.extra_form, state.items.unlimited_item]
             .filter((r) => !payload.itemName || r.itemName.includes(payload.itemName))
             .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName, peopleNum: r.peopleNum, applyNum: r.applyNum, tel: 'PRIVATE' }));
           return reply(rawUrl, { body: { success: true, result: { records: recs, total: recs.length } } });
@@ -848,11 +862,20 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   assert.equal(list.items[0].id, A_ID);
   assert.equal(list.items[0].enrollmentRatio, '50/130');
   assert.equal(list.items[0].remainingSlots, 80);
-  assert.equal(list.items[0].detailRequiredForHoldTime, true);
+  assert.equal(list.items[0].unlimited, false);
+  assert.match(list.items[0].holdTimeNote, /查看详情/);
   assert.doesNotMatch(JSON.stringify(list), /PRIVATE/);
 
   assert.equal(formatEnrollmentRatio(12, 0), '12/不限');
   assert.equal(formatEnrollmentRatio(null, 100), null);
+
+  const allEnrolling = await youth.listActivities({ mode: 'enrolling' });
+  const unlimited = allEnrolling.items.find((x) => x.id === 'unlimited_item');
+  assert.ok(unlimited);
+  assert.equal(unlimited.capacity, null);
+  assert.equal(unlimited.unlimited, true);
+  assert.equal(unlimited.enrollmentRatio, '12/不限');
+  assert.equal(unlimited.remainingSlots, null);
 
   const detail = await youth.getActivityDetail({ itemId: A_ID });
   assert.equal(detail.state, 'ok');

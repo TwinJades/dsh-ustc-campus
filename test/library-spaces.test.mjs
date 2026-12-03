@@ -349,7 +349,7 @@ test('availability maps occupancy, rules and opening data while dropping other p
   assert.equal(output.nextPage, null);
   assert.equal(output.complete, true);
   assert.equal(output.timeZone, 'Asia/Shanghai');
-  assert.match(output.occupancyNote, /不占位/);
+  assert.match(output.occupancyNote, /实时占用情况/);
 
   assert.equal(output.items.length, 2);
   assert.deepEqual(output.items[0], {

@@ -904,27 +904,25 @@ function buildReason(item, interests, agenda, coverage, nowMs) {
 
   const kind = sourceKind(item.source);
   if (kind === 'notice') {
-    reasons.push('公开通知，非活动');
+    reasons.push('学校通知');
   } else if (kind === 'news') {
-    reasons.push('公开新闻');
+    reasons.push('校园新闻');
   } else if (item.past) {
     reasons.push('已结束');
   } else if (item.start != null) {
-    reasons.push(item.start > nowMs ? '尚未开始' : '进行中');
-    if (item.secondClassroom) reasons.push('来源标注纳入二课，未核对报名');
+    reasons.push(item.start > nowMs ? '未开始' : '进行中');
+    if (item.secondClassroom) reasons.push('计入二课');
     const interval = occupiedInterval(item.start, item.end);
     if (overlapsAgenda(item, agenda)) {
-      reasons.push('与已导入日程时间冲突');
+      reasons.push('与已导入日程冲突');
     } else if (coverageCovers(interval, coverage)) {
       reasons.push('与已导入日程不冲突');
     } else {
-      // A missing overlap only rules conflict out when the imported agenda is
-      // known to cover this whole stretch of time.
-      reasons.push('未确认日程完整覆盖该时段，无法判断是否冲突');
+      reasons.push('本地日程未完整覆盖该时段，是否冲突待核对');
     }
   } else {
-    reasons.push(item.date ? '仅有日期，时间未注明，无法判断能否参加' : '时间未注明，无法判断能否参加');
-    if (agenda.length > 0) reasons.push('无法判断是否与已导入日程冲突');
+    reasons.push(item.date ? '具体时间待公布' : '时间待公布');
+    if (agenda.length > 0) reasons.push('是否冲突待核对');
   }
   return reasons.join('；');
 }

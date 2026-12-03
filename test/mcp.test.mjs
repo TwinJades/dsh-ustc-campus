@@ -264,7 +264,7 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
   assert.deepEqual(calls,[{courseId:'_1_1',contentId:'_2_1'}]);
   const repeated=parseText(await client.callTool({name:'bb_request_submission',arguments:{courseId:'_1_1',contentId:'_2_1'}}));
   assert.equal(repeated.state,'uncertain');
-  assert.match(repeated.message,/不要重试/);
+  assert.match(repeated.message,/bb_submission_status/);
   assert.equal(repeated.preparation.receipt,null);
   const uncertain=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
   assert.equal(uncertain.state,'uncertain');
@@ -274,7 +274,7 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
   const receipt=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
   assert.deepEqual(receipt.preparation,{state:'verified',receipt:{attemptId:'_3_1',submittedAt:'10:00',attachmentCount:1}});
   assert.equal(receipt.state,'verified');
-  assert.match(receipt.message,/提交记录核实/);
+  assert.match(receipt.message,/核实成功/);
   assert.equal(receipt.review.kind,'official_record_page');
   assert.equal(receipt.review.url,assignment.reviewUrl);
   assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE-COMMENT|private-name/);
@@ -330,7 +330,7 @@ test('venue chat requests only prepare, and report official records separately f
   result={...ready,state:'uncertain',requestSent:true,review:portal};
   const uncertain=await check();
   assert.equal(uncertain.reservation,undefined);
-  assert.match(uncertain.message,/不要重复提交/);
+  assert.match(uncertain.message,/预约记录/);
   const reservation={id:'official-record-01',status:256};
   result={...result,state:'verified',reservation,message:'已读到本人预约记录；审核状态以校方为准。'};
   const verified=await check();
@@ -353,10 +353,12 @@ test('exam and shuttle tools preserve source scope without private fields or a g
   assert.equal((await client.callTool({name:'school_exams',arguments:{from:date,through:'2027-03-01'}})).isError,true);
   const trip={fromCampus:'东区',toCampus:'西区',date};
   const ordinary=parseText(await client.callTool({name:'campus_shuttle',arguments:trip}));
-  assert.deepEqual(ordinary.departures,[]);
+  assert.equal(ordinary.departures,undefined);
   assert.equal(ordinary.schedules.holiday.departures[0].time,'11:00');
   const explicit=parseText(await client.callTool({name:'campus_shuttle',arguments:{...trip,scheduleType:'workday'}}));
   assert.equal(explicit.departures[0].time,'09:00');
+  const chineseExplicit=parseText(await client.callTool({name:'campus_shuttle',arguments:{...trip,scheduleType:'工作日'}}));
+  assert.equal(chineseExplicit.departures[0].time,'09:00');
   const gaoxin=parseText(await client.callTool({name:'campus_shuttle',arguments:{fromCampus:'中区',toCampus:'高新园区',date,scheduleType:'workday'}}));
   assert.equal(gaoxin.departures[0].time,'09:00');
   const taihu=parseText(await client.callTool({name:'campus_shuttle',arguments:{fromCampus:'东区',toCampus:'太湖路园区',date,scheduleType:'workday'}}));
@@ -412,7 +414,7 @@ test('high-tech campus library MCP tools expose reads and preparation only witho
       categories: async () => ({ state: 'ok', campus: '高新园区图书馆', groups: [{ groupId: 1, name: '学习空间', partitions: [{ partitionId: 38, name: '单人研讨室' }] }] }),
       availability: async ({ groupId, partitionId, date }) => ({ state: 'ok', campus: '高新园区图书馆', groupId, partitionId, date, ruleSummary: '开放时段 07:00–23:00', rooms: [{ resId: 875, name: '510B', availableForSlot: true }] }),
       reservations: async () => ({ state: 'ok', campus: '高新园区图书馆', items: [{ appointmentId: 9001, resourceName: '510B', stateText: '预约成功', cancellable: true }], total: 1 }),
-      prepareBooking: async ({ resId, date, startTime, endTime }) => ({ state: 'ready', campus: '高新园区图书馆', planId, action: 'book', requestSent: false, plan: { resId, date, startTime, endTime } }),
+      prepareBooking: async ({ resId, roomCode, date, startTime, endTime }) => ({ state: 'ready', campus: '高新园区图书馆', planId, action: 'book', requestSent: false, plan: { resId, roomCode, date, startTime, endTime } }),
       prepareCancel: async ({ appointmentId }) => ({ state: 'ready', campus: '高新园区图书馆', planId, action: 'cancel', requestSent: false, plan: { appointmentId } }),
       status: async () => ({ state: 'verified', campus: '高新园区图书馆', planId, action: 'book', requestSent: true })
     }
@@ -437,6 +439,10 @@ test('high-tech campus library MCP tools expose reads and preparation only witho
   const bookDraft = parseText(await client.callTool({ name: 'hs_library_request_booking', arguments: { groupId: 1, partitionId: 38, resId: 875, date: '2026-12-03', startTime: '14:00', endTime: '16:00' } }));
   assert.equal(bookDraft.requestSent, false);
   assert.equal(bookDraft.planId, planId);
+
+  const bookByCode = parseText(await client.callTool({ name: 'hs_library_request_booking', arguments: { roomCode: '510B', date: '2026-12-03', startTime: '14:00', endTime: '16:00' } }));
+  assert.equal(bookByCode.requestSent, false);
+  assert.equal(bookByCode.plan.roomCode, '510B');
 
   const cancelDraft = parseText(await client.callTool({ name: 'hs_library_request_cancel', arguments: { appointmentId: 9001 } }));
   assert.equal(cancelDraft.action, 'cancel');
@@ -496,8 +502,18 @@ test('campus_public_search returns verified clickable public links and validates
   const resource = payload.materials.resources[0];
   assert.match(resource.url, /^https:\/\//);
   assert.match(resource.pageUrl, /^https:\/\//);
+  assert.equal(resource.licenseNote, undefined);
   assert.equal(JSON.stringify(payload).includes('schedule'), false);
   assert.equal(JSON.stringify(payload).includes('timetable'), false);
+
+  const queryOnly = parseText(await client.callTool({
+    name: 'campus_public_search',
+    arguments: { query: '001046' }
+  }));
+  assert.equal(queryOnly.feed, null);
+  assert.equal(queryOnly.materials.resources.length, 1);
+  assert.equal(queryOnly.materials.resources[0].licenseNote, undefined);
+  assert.match(queryOnly.materials.resources[0].url, /^https:\/\//);
 
   const invalid = await client.callTool({
     name: 'campus_public_search',
@@ -1026,4 +1042,19 @@ test('normalizeSchoolStatus drops unknown text and maps ordinary summaries', () 
   assert.equal(normalizeSchoolStatus({ status: 'SECRET', count: -1 }).status, 'unavailable');
   assert.equal(normalizeSchoolStatus({ status: 'SECRET', count: -1 }).count, null);
   assert.equal(normalizeSchoolStatus(null).status, 'unavailable');
+});
+
+test('bb_list_courses returns structured not_connected with login review link when unauthenticated', async (t) => {
+  const entry = await registrationFor(t, async () => null, {
+    bb: {
+      listCourses: async () => {
+        throw new Error('尚未连接学校会话');
+      }
+    }
+  });
+  const client = await connect(t, entry);
+  const res = parseText(await client.callTool({ name: 'bb_list_courses', arguments: {} }));
+  assert.equal(res.state, 'not_connected');
+  assert.match(res.message, /登录学校账号/);
+  assert.match(res.review.url, /bb\.ustc\.edu\.cn/);
 });

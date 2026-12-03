@@ -470,7 +470,7 @@ function defaultSlotWithin(openStart, openEnd) {
   return { startTime: formatMinutes(sMin), endTime: formatMinutes(slotEnd) };
 }
 
-function mapRoom(raw) {
+function mapRoom(raw, { slotChecked = false, leastOtherParticipants = 0 } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const resId = positiveInt(raw.resID ?? raw.resId);
   const name = cleanText(raw.resNameShow ?? raw.resName, 120);
@@ -483,6 +483,7 @@ function mapRoom(raw) {
   const usedCode = nonNegativeInt(raw.used, null);
   const isSeatMap = raw.mapID !== null && raw.mapID !== undefined && Number(raw.mapID) > 0;
   const isTeamOnly = Number(raw.isteam) === 2;
+  const rawAvailable = usedCode === 2 && canUse && appointmentPower;
   const occupiedSlots = Array.isArray(raw.reservationDateModel)
     ? raw.reservationDateModel
       .map((slot) => {
@@ -500,11 +501,13 @@ function mapRoom(raw) {
     building: cleanText(raw.buildName, 80) || null,
     partitionId: positiveInt(raw.partitionID ?? raw.partitionId),
     specifications: cleanText(raw.specifications, 40) || null,
-    peopleNumber: nonNegativeInt(raw.peopleNumber),
-    availableForSlot: usedCode === 2 && canUse && appointmentPower,
+    minRequiredPeople: Math.max(nonNegativeInt(raw.peopleNumber, 1), 1 + leastOtherParticipants),
+    availableForSlot: slotChecked ? rawAvailable : null,
+    statusText: slotChecked
+      ? (rawAvailable ? '可约' : (canUse && appointmentPower ? '该时段已被占用' : '当前不可约'))
+      : '未指定时段，请查看全天占用',
     canUse,
     appointmentPower,
-    usedCode,
     isTeamOnly,
     isSeatMap,
     occupiedSlots
@@ -582,7 +585,8 @@ export function createHsLibrary({
       plan: {
         ...plan.content,
         preparedAt: plan.preparedAt,
-        expiresAt: plan.expiresAt
+        expiresAt: new Date(plan.expiresAt).toISOString(),
+        validMinutes: Math.round(PLAN_TTL_MS / 60_000)
       },
       review: HS_LIBRARY_RESULT_LINK,
       ...(plan.reservation ? { reservation: plan.reservation } : {}),
@@ -623,8 +627,72 @@ export function createHsLibrary({
     }
 
     const rules = mapDateRules(dateRes.content, spacesRes.content.leastOrders);
-    const rooms = spacesRes.content.ResInfoModelLis.map(mapRoom).filter(Boolean);
+    const rooms = spacesRes.content.ResInfoModelLis
+      .map((r) => mapRoom(r, { slotChecked: hasExplicitSlot, leastOtherParticipants: rules.leastOtherParticipants }))
+      .filter(Boolean);
     return { kind: 'ok', rules, slot, explicitSlot: hasExplicitSlot, rooms, isTeam };
+  }
+
+  async function fetchGroupsAndPartitions(context, opts) {
+    const groupRes = await hsGet(context, '/basemanage/selAppointPartiresGroup', {}, opts);
+    if (groupRes.kind !== 'ok') return groupRes;
+    if (!Array.isArray(groupRes.content)) return { kind: 'failure' };
+
+    const groups = [];
+    for (const rawGroup of groupRes.content) {
+      const groupId = positiveInt(rawGroup?.id);
+      const name = stripHtmlTags(rawGroup?.resgroupName ?? '', 120);
+      if (!groupId || !name) continue;
+      const partRes = await hsGet(context, '/desktopAppointment/getAppointmentPartion', { resgroupId: groupId }, opts);
+      if (partRes.kind !== 'ok') return partRes;
+      const rawParts = Array.isArray(partRes.content) ? partRes.content : [];
+      const partitions = rawParts.map((p) => {
+        const partitionId = positiveInt(p?.PartionID ?? p?.partitionId);
+        const partName = cleanText(p?.PartionName ?? p?.partitionName, 120);
+        if (!partitionId || !partName) return null;
+        return {
+          partitionId,
+          name: partName,
+          introduction: cleanText(p?.SpaceIntroduction, 200) || null,
+          isSeatMap: p?.MapID !== null && p?.MapID !== undefined && Number(p.MapID) > 0,
+          isTeamDefault: partitionId === 56 || partitionId === 57
+        };
+      }).filter(Boolean);
+      groups.push({ groupId, name, partitions });
+    }
+    return { kind: 'ok', groups };
+  }
+
+  async function resolveRoomByCode(context, { roomCode, date, startTime, endTime }, opts) {
+    const groupsRes = await fetchGroupsAndPartitions(context, opts);
+    if (groupsRes.kind !== 'ok') return groupsRes;
+    const targetKey = roomCode.trim().toLowerCase();
+    const matches = [];
+    for (const grp of groupsRes.groups) {
+      for (const part of grp.partitions) {
+        const stateRes = await readSpaceState(context, {
+          groupId: grp.groupId,
+          partitionId: part.partitionId,
+          date,
+          startTime,
+          endTime
+        }, opts);
+        if (stateRes.kind !== 'ok') continue;
+        for (const room of stateRes.rooms) {
+          if (room.roomCode.toLowerCase() === targetKey || room.name.toLowerCase() === targetKey) {
+            matches.push({ groupId: grp.groupId, partitionId: part.partitionId, partitionName: part.name, stateRes, room });
+          }
+        }
+      }
+    }
+    if (matches.length === 0) {
+      return { kind: 'blocked', state: 'not_found', message: `未找到房间号为「${roomCode}」的高新园区图书馆空间，请核对房间号。` };
+    }
+    if (matches.length > 1) {
+      const choices = matches.map((m) => `${m.partitionName}(groupId=${m.groupId}, partitionId=${m.partitionId}, resId=${m.room.resId})`).join('、');
+      return { kind: 'blocked', state: 'invalid', message: `找到多个同名房间，请指明具体编号：${choices}。` };
+    }
+    return { kind: 'ok', ...matches[0] };
   }
 
   async function scanHistory(context, { maxPages = 5, pageSize = 20 } = {}, opts) {
@@ -650,38 +718,11 @@ export function createHsLibrary({
       const opts = { timeout };
       const session = await ensureHsSession(context, opts);
       if (session.kind !== 'ok') return session;
-
-      const groupRes = await hsGet(context, '/basemanage/selAppointPartiresGroup', {}, opts);
-      if (groupRes.kind !== 'ok') return groupRes;
-      if (!Array.isArray(groupRes.content)) return { kind: 'failure' };
-
-      const groups = [];
-      for (const rawGroup of groupRes.content) {
-        const groupId = positiveInt(rawGroup?.id);
-        const name = stripHtmlTags(rawGroup?.resgroupName ?? '', 120);
-        if (!groupId || !name) continue;
-        const partRes = await hsGet(context, '/desktopAppointment/getAppointmentPartion', { resgroupId: groupId }, opts);
-        if (partRes.kind !== 'ok') return partRes;
-        const rawParts = Array.isArray(partRes.content) ? partRes.content : [];
-        const partitions = rawParts.map((p) => {
-          const partitionId = positiveInt(p?.PartionID ?? p?.partitionId);
-          const partName = cleanText(p?.PartionName ?? p?.partitionName, 120);
-          if (!partitionId || !partName) return null;
-          return {
-            partitionId,
-            name: partName,
-            introduction: cleanText(p?.SpaceIntroduction, 200) || null,
-            isSeatMap: p?.MapID !== null && p?.MapID !== undefined && Number(p.MapID) > 0,
-            isTeamDefault: partitionId === 56 || partitionId === 57
-          };
-        }).filter(Boolean);
-        groups.push({ groupId, name, partitions });
-      }
-      return { kind: 'ok', groups };
+      return fetchGroupsAndPartitions(context, opts);
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', campus: CAMPUS, groups: [], message: '请先登录学校账号后再查询高新园区图书馆。', untrustedContent: true };
+      return { state: 'not_connected', campus: CAMPUS, groups: [], message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind !== 'ok') {
       return { state: 'failure', campus: CAMPUS, groups: [], message: '暂时无法读取高新园区图书馆空间分类。', untrustedContent: true };
@@ -726,7 +767,7 @@ export function createHsLibrary({
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', campus: CAMPUS, rooms: [], message: '请先登录学校账号后再查询高新园区图书馆空间。', untrustedContent: true };
+      return { state: 'not_connected', campus: CAMPUS, rooms: [], message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'rejected') {
       return { state: 'failure', campus: CAMPUS, rooms: [], message: res.message, untrustedContent: true };
@@ -741,14 +782,10 @@ export function createHsLibrary({
       groupId: gId,
       partitionId: pId,
       date,
-      queriedSlot: {
-        startTime: res.slot.startTime,
-        endTime: res.slot.endTime,
-        explicit: res.explicitSlot
-      },
+      slotChecked: res.explicitSlot,
+      queriedSlot: res.explicitSlot ? res.slot : null,
+      ...(res.explicitSlot ? {} : { note: '未指定具体时段，以下展示各房间全天已被占用的时段；传入 startTime 和 endTime 可直接核对具体时段能否预约。' }),
       rules: res.rules,
-      ruleSummary: res.rules.ruleSummary,
-      leastOtherParticipants: res.rules.leastOtherParticipants,
       rooms: res.rooms,
       complete: true,
       untrustedContent: true
@@ -773,7 +810,7 @@ export function createHsLibrary({
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', campus: CAMPUS, items: [], message: '请先登录学校账号后再查询高新园区图书馆预约记录。', untrustedContent: true };
+      return { state: 'not_connected', campus: CAMPUS, items: [], message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind !== 'ok') {
       return { state: 'failure', campus: CAMPUS, items: [], message: '暂时无法读取高新园区图书馆预约记录。', untrustedContent: true };
@@ -863,6 +900,7 @@ export function createHsLibrary({
     groupId,
     partitionId,
     resId,
+    roomCode,
     date,
     startTime,
     endTime,
@@ -873,10 +911,12 @@ export function createHsLibrary({
     const gId = positiveInt(groupId);
     const pId = positiveInt(partitionId);
     const rId = positiveInt(resId);
+    const cleanCode = cleanText(typeof roomCode === 'string' ? roomCode : '', 60);
+    const hasNumericIds = Boolean(gId && pId && rId);
     const sMin = hhmmMinutes(startTime);
     const eMin = hhmmMinutes(endTime);
-    if (!gId || !pId || !rId || !isValidDate(date) || sMin === null || eMin === null || sMin >= eMin) {
-      return { state: 'invalid', campus: CAMPUS, message: '请提供有效的 groupId、partitionId、resId、日期和 HH:MM 起止时间。', untrustedContent: true };
+    if ((!hasNumericIds && !cleanCode) || !isValidDate(date) || sMin === null || eMin === null || sMin >= eMin) {
+      return { state: 'invalid', campus: CAMPUS, message: '请提供房间号（roomCode）或完整编号（groupId、partitionId、resId），以及日期和 HH:MM 起止时间。', untrustedContent: true };
     }
     const cleanStart = formatMinutes(sMin);
     const cleanEnd = formatMinutes(eMin);
@@ -887,17 +927,38 @@ export function createHsLibrary({
       const session = await ensureHsSession(context, opts);
       if (session.kind !== 'ok') return session;
 
-      const stateRes = await readSpaceState(context, {
-        groupId: gId,
-        partitionId: pId,
-        date,
-        startTime: cleanStart,
-        endTime: cleanEnd
-      }, opts);
-      if (stateRes.kind !== 'ok') return stateRes;
+      let resolvedGroupId = gId;
+      let resolvedPartitionId = pId;
+      let resolvedResId = rId;
+      let stateRes;
+      let room;
 
-      const room = stateRes.rooms.find((item) => item.resId === rId) ?? null;
-      if (partitionNeedsPortalForm(pId, stateRes.rules, room)) {
+      if (hasNumericIds) {
+        stateRes = await readSpaceState(context, {
+          groupId: gId,
+          partitionId: pId,
+          date,
+          startTime: cleanStart,
+          endTime: cleanEnd
+        }, opts);
+        if (stateRes.kind !== 'ok') return stateRes;
+        room = stateRes.rooms.find((item) => item.resId === rId) ?? null;
+      } else {
+        const located = await resolveRoomByCode(context, {
+          roomCode: cleanCode,
+          date,
+          startTime: cleanStart,
+          endTime: cleanEnd
+        }, opts);
+        if (located.kind !== 'ok') return located;
+        resolvedGroupId = located.groupId;
+        resolvedPartitionId = located.partitionId;
+        resolvedResId = located.room.resId;
+        stateRes = located.stateRes;
+        room = located.room;
+      }
+
+      if (partitionNeedsPortalForm(resolvedPartitionId, stateRes.rules, room)) {
         return {
           kind: 'blocked',
           state: 'requires_portal_form',
@@ -950,20 +1011,23 @@ export function createHsLibrary({
         return {
           kind: 'blocked',
           state: 'already_exists',
-          message: '本人预约记录中已存在该空间同时段的预约，不重复提交。'
+          message: '本人预约记录中已存在该空间同时段的预约。'
         };
       }
 
       return {
         kind: 'ok',
         owner: session.userAccount,
+        groupId: resolvedGroupId,
+        partitionId: resolvedPartitionId,
+        resId: resolvedResId,
         room,
         verifiedParticipants: partnerCheck.participants
       };
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', campus: CAMPUS, message: '请先登录学校账号后再准备高新园区图书馆预约。', untrustedContent: true };
+      return { state: 'not_connected', campus: CAMPUS, message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'rejected') {
       return { state: 'failure', campus: CAMPUS, message: res.message, untrustedContent: true };
@@ -985,9 +1049,9 @@ export function createHsLibrary({
     const content = {
       version: 1,
       action: 'book',
-      groupId: gId,
-      partitionId: pId,
-      resId: rId,
+      groupId: res.groupId,
+      partitionId: res.partitionId,
+      resId: res.resId,
       roomName: res.room.name,
       roomCode: res.room.roomCode,
       building: res.room.building,
@@ -1018,11 +1082,13 @@ export function createHsLibrary({
     return view(plan);
   }
 
-  async function prepareCancel({ appointmentId } = {}) {
+  async function prepareCancel({ appointmentId, date, roomCode } = {}) {
     pruneExpired();
     const apptId = positiveInt(appointmentId);
-    if (!apptId) {
-      return { state: 'invalid', campus: CAMPUS, message: '请提供有效的 appointmentId。', untrustedContent: true };
+    const cleanCode = cleanText(typeof roomCode === 'string' ? roomCode : '', 60);
+    const hasDateRoom = Boolean(!apptId && isValidDate(date) && cleanCode);
+    if (!apptId && !hasDateRoom) {
+      return { state: 'invalid', campus: CAMPUS, message: '请提供 appointmentId，或同时提供预约日期（YYYY-MM-DD）和房间号。', untrustedContent: true };
     }
 
     const res = await runWithContext(async (context) => {
@@ -1032,9 +1098,20 @@ export function createHsLibrary({
 
       const histRes = await scanHistory(context, { maxPages: 5, pageSize: 20 }, opts);
       if (histRes.kind !== 'ok') return histRes;
-      const target = histRes.items.find((item) => item.appointmentId === apptId) ?? null;
+      let target = null;
+      if (apptId) {
+        target = histRes.items.find((item) => item.appointmentId === apptId) ?? null;
+      } else {
+        const key = cleanCode.toLowerCase();
+        const matches = histRes.items.filter((item) => item.date === date && item.resourceName?.trim().toLowerCase() === key);
+        const cancellableMatches = matches.filter((item) => item.cancellable);
+        if (cancellableMatches.length > 1) {
+          return { kind: 'blocked', state: 'invalid', message: '当天该房间有多条可取消预约，请传入具体的 appointmentId。' };
+        }
+        target = cancellableMatches[0] ?? matches[0] ?? null;
+      }
       if (!target) {
-        return { kind: 'blocked', state: 'not_found', message: '未在本人近期预约记录中找到该预约单号。' };
+        return { kind: 'blocked', state: 'not_found', message: '未在本人近期预约记录中找到匹配的预约。' };
       }
       if (!target.cancellable) {
         return { kind: 'blocked', state: 'not_cancellable', message: `该预约当前状态为「${target.stateText}」，无法取消。` };
@@ -1043,7 +1120,7 @@ export function createHsLibrary({
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', campus: CAMPUS, message: '请先登录学校账号后再准备取消预约。', untrustedContent: true };
+      return { state: 'not_connected', campus: CAMPUS, message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure' || res.kind === 'rejected') {
       return { state: 'failure', campus: CAMPUS, message: '未能核实预约记录状态，请稍后重试。', untrustedContent: true };
@@ -1256,7 +1333,7 @@ export function createHsLibrary({
           return { kind: 'rejected', message: post.message };
         }
         if (post.kind !== 'ok') {
-          return { kind: 'uncertain', accepted: null, message: '提交结果未确认，请用 hs_library_booking_status 只读复查，不要重复提交。' };
+          return { kind: 'uncertain', accepted: null, message: '提交状态待核实，请用 hs_library_booking_status 查询最新状态。' };
         }
 
         const hintItem = Array.isArray(post.content) ? post.content[0] : null;
@@ -1264,7 +1341,7 @@ export function createHsLibrary({
         if (verified.kind === 'verified') {
           return { kind: 'verified', reservation: verified.reservation };
         }
-        return { kind: 'uncertain', accepted: true, message: '平台已返回受理响应但尚未在历史记录中核实，请用 hs_library_booking_status 只读复查。' };
+        return { kind: 'uncertain', accepted: true, message: '请求已发送，记录尚未刷新，请稍后用 hs_library_booking_status 查询。' };
       });
 
       if (execRes.kind === 'not_connected') {
@@ -1272,7 +1349,7 @@ export function createHsLibrary({
           return { state: 'not_connected', campus: CAMPUS, planId, requestSent: false, message: '学校会话不可用，没有提交。', untrustedContent: true };
         }
         plan.state = 'uncertain';
-        plan.message = '提交后会话不可用，请用 hs_library_booking_status 只读复查。';
+        plan.message = '提交后会话不可用，请稍后用 hs_library_booking_status 查询。';
         return view(plan);
       }
       if (execRes.kind === 'failure') {
@@ -1337,8 +1414,8 @@ export function createHsLibrary({
       plan.accepted = true;
       plan.reservation = res.reservation ?? null;
       plan.message = plan.content.action === 'book'
-        ? '只读核对已在官方记录中确认预约成功。'
-        : '只读核对已在官方记录中确认取消成功。';
+        ? '已在预约记录中确认预约成功。'
+        : '已在预约记录中确认取消成功。';
     }
     return view(plan);
   }

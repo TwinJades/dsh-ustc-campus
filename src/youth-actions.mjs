@@ -172,7 +172,8 @@ export function createYouthActions({
       plan: {
         ...plan.content,
         preparedAt: plan.preparedAt,
-        expiresAt: plan.expiresAt
+        expiresAt: new Date(plan.expiresAt).toISOString(),
+        validMinutes: Math.round(PLAN_TTL_MS / 60_000)
       },
       review: YOUTH_ENROLLED_LINK,
       ...(plan.reason ? { reason: plan.reason } : {}),
@@ -250,7 +251,7 @@ export function createYouthActions({
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', message: '请先登录学校账号后再准备二课报名。', untrustedContent: true };
+      return { state: 'not_connected', message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure') {
       return { state: 'failure', message: '未能核实该二课活动信息，请稍后重试。', untrustedContent: true };
@@ -314,7 +315,7 @@ export function createYouthActions({
     });
 
     if (res.kind === 'not_connected') {
-      return { state: 'not_connected', message: '请先登录学校账号后再准备取消报名。', untrustedContent: true };
+      return { state: 'not_connected', message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure') {
       return { state: 'failure', message: '未能核实该二课报名状态，请稍后重试。', untrustedContent: true };
@@ -447,10 +448,10 @@ export function createYouthActions({
           return { kind: 'rejected', message: post.message };
         }
         if (post.kind === 'not_connected' || post.kind === 'failure') {
-          return { kind: 'uncertain', accepted: null, message: '提交时会话或网络中断，请用 youth_action_status 只读核对官方状态，不要重复提交。' };
+          return { kind: 'uncertain', accepted: null, message: '提交时会话或网络中断，请用 youth_action_status 查询最新状态。' };
         }
         if (post.kind === 'uncertain') {
-          return { kind: 'uncertain', accepted: null, message: '未确认平台响应，请用 youth_action_status 只读核对官方状态，不要重复提交。' };
+          return { kind: 'uncertain', accepted: null, message: '暂未收到平台明确回执，请用 youth_action_status 查询最新状态。' };
         }
 
         const verified = await verifyOutcome(context, session.token, plan.content.action, plan.content.itemId, opts, signal);
@@ -460,7 +461,7 @@ export function createYouthActions({
         return {
           kind: 'uncertain',
           accepted: true,
-          message: '平台已受理请求但尚未在本人列表核实落库（可能正在异步处理），请稍后用 youth_action_status 只读复查，不要重复提交。'
+          message: '请求已受理，活动列表尚未刷新，请稍后用 youth_action_status 查询。'
         };
       });
 
@@ -469,7 +470,7 @@ export function createYouthActions({
           return { state: 'not_connected', planId, requestSent: false, message: '学校会话不可用，没有提交。', untrustedContent: true };
         }
         plan.state = 'uncertain';
-        plan.message = '提交后会话不可用，请用 youth_action_status 只读核对官方状态，不要重复提交。';
+        plan.message = '提交后会话不可用，请用 youth_action_status 查询。';
         return view(plan);
       }
       if (execRes.kind === 'failure') {
@@ -539,8 +540,8 @@ export function createYouthActions({
       plan.state = 'verified';
       plan.accepted = true;
       plan.message = plan.content.action === 'enroll'
-        ? '只读核对已在官方记录中确认报名成功。'
-        : '只读核对已在官方记录中确认取消成功。';
+        ? '已在二课记录中确认报名成功。'
+        : '已在二课记录中确认取消成功。';
     }
     return view(plan);
   }

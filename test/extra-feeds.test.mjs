@@ -131,7 +131,7 @@ test('official notice feeds parse their real list markup without becoming events
   assert.equal(teaching.end, null);
   assert.equal(teaching.time, null);
   assert.equal(teaching.past, false);
-  assert.match(teaching.reason, /公开通知，非活动/);
+  assert.match(teaching.reason, /学校通知/);
   assert.doesNotMatch(teaching.reason, /未来可参加|报名/);
 
   const exam = byTitle('六级考试报名');
@@ -155,7 +155,7 @@ test('official notice feeds parse their real list markup without becoming events
   assert.equal(youth.date, '2026-12-01');
   assert.equal(youth.url, 'https://young.ustc.edu.cn/2026/1201/c15063a761412/page.htm');
   assert.equal(youth.start, null);
-  assert.match(youth.reason, /公开通知，非活动/);
+  assert.match(youth.reason, /学校通知/);
 
   const youthWeChat = byTitle('蜗壳文化驿站');
   assert.equal(youthWeChat.source, 'youth');
@@ -165,12 +165,12 @@ test('official notice feeds parse their real list markup without becoming events
   assert.equal(stuhome.source, 'stuhome');
   assert.equal(stuhome.date, '2026-12-02');
   assert.equal(stuhome.url, 'https://stuhome.ustc.edu.cn/2026/1202/c2315a761468/page.htm');
-  assert.match(stuhome.reason, /公开新闻/);
+  assert.match(stuhome.reason, /校园新闻/);
 
   const library = byTitle('VOSviewer');
   assert.equal(library.source, 'library');
   assert.equal(library.date, '2026-11-27');
-  assert.match(library.reason, /公开新闻/);
+  assert.match(library.reason, /校园新闻/);
 
   const lecture = byTitle('AI 时代的学术道德');
   assert.equal(lecture.source, 'library-lecture');
@@ -180,7 +180,7 @@ test('official notice feeds parse their real list markup without becoming events
   assert.equal(lecture.start, Date.UTC(2026, 11, 2, 8, 0));
   assert.equal(lecture.end, Date.UTC(2026, 11, 2, 9, 0));
   assert.equal(lecture.secondClassroom, true);
-  assert.match(lecture.reason, /尚未开始.*未核对报名/);
+  assert.match(lecture.reason, /未开始.*计入二课/);
 
   const plainLecture = byTitle('高新校区普通讲座');
   assert.equal(plainLecture.source, 'library-lecture');
@@ -193,7 +193,7 @@ test('official notice feeds parse their real list markup without becoming events
   const event = byTitle('Coding Agent');
   assert.equal(event.source, 'lug');
   assert.equal(event.start, Date.UTC(2026, 11, 4, 6, 0));
-  assert.match(event.reason, /尚未开始/);
+  assert.match(event.reason, /未开始/);
   assert.doesNotMatch(event.reason, /报名/);
 
   assert.equal(FEED_SOURCES.news.kind, 'news');

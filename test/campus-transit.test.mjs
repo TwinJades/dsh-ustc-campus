@@ -821,6 +821,7 @@ test('maps 中校区 to nearest hubs for 高新园区/南区 and explains walk f
   const fetchImpl = makeFetch((href) => {
     const u = new URL(href);
     if (u.pathname.endsWith('/xyy')) return GAOXIN_PAGE;
+    if (u.pathname.endsWith('/thl')) return TAIHU_PAGE;
     return WORKDAY_EAST;
   });
   const transit = createCampusTransit({ fetch: fetchImpl, now: () => NOW });
@@ -829,11 +830,11 @@ test('maps 中校区 to nearest hubs for 高新园区/南区 and explains walk f
     fromCampus: '中校区',
     toCampus: '高新园区',
     date: '2026-12-04',
-    scheduleType: 'workday'
+    scheduleType: '工作日'
   });
   assert.equal(midToGaoxin.state, 'ok');
   assert.match(midToGaoxin.transferNotice, /下穿隧道/);
-  assert.deepEqual(midToGaoxin.departures.map((d) => d.time), ['06:50', '07:00', '08:00', '08:10']);
+  assert.deepEqual(midToGaoxin.departures.map((d) => d.time), ['06:50', '08:00']);
 
   const midToSouth = await transit.read({
     fromCampus: '中区',
@@ -853,4 +854,14 @@ test('maps 中校区 to nearest hubs for 高新园区/南区 and explains walk f
   assert.equal(midToWest.state, 'empty');
   assert.equal(midToWest.reason, 'adjacent_campus_walk');
   assert.match(midToWest.transferNotice, /黄山路/);
+
+  const midToTaihuSunday = await transit.read({
+    fromCampus: '中区',
+    toCampus: '太湖路园区',
+    date: '2026-12-06',
+    scheduleType: 'holiday'
+  });
+  assert.equal(midToTaihuSunday.state, 'empty');
+  assert.doesNotMatch(midToTaihuSunday.message, /未列出从\s*中区/);
+  assert.match(midToTaihuSunday.message, /东区/);
 });

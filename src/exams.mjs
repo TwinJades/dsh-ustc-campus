@@ -549,7 +549,7 @@ export function createExams({ withSchoolContext } = {}) {
         || code === 'school-not-connected'
         || code === 'not_connected'
         || code === 'not-connected') {
-        throw new ExamsError('请先登录学校账号。', 'not_connected');
+        throw new ExamsError('该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'not_connected');
       }
       if (code === 'authentication_required'
         || code === 'school_authentication_required'

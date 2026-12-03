@@ -274,11 +274,18 @@ test('hs-library completes silent CAS SSO, cleans group names, and strips privat
 
   const avail = await hs.availability({ groupId: 1, partitionId: 38, date: '2026-12-03' });
   assert.equal(avail.state, 'ok');
-  assert.equal(avail.queriedSlot.explicit, false);
-  assert.match(avail.ruleSummary, /开放时段 07:00–23:00/);
-  assert.equal(avail.rooms[0].availableForSlot, true);
-  assert.equal(avail.rooms[1].availableForSlot, false);
-  assert.doesNotMatch(JSON.stringify(avail), /STAFF_SECRET_NAME|06738|PRIVATE_NAME|PB24000001/);
+  assert.equal(avail.slotChecked, false);
+  assert.equal(avail.queriedSlot, null);
+  assert.match(avail.rules.ruleSummary, /开放时段 07:00–23:00/);
+  assert.equal(avail.rooms[0].availableForSlot, null);
+  assert.match(avail.rooms[0].statusText, /全天占用/);
+
+  const availExplicit = await hs.availability({ groupId: 1, partitionId: 38, date: '2026-12-03', startTime: '14:00', endTime: '15:00' });
+  assert.equal(availExplicit.slotChecked, true);
+  assert.equal(availExplicit.queriedSlot.startTime, '14:00');
+  assert.equal(availExplicit.rooms[0].availableForSlot, true);
+  assert.equal(availExplicit.rooms[1].availableForSlot, false);
+  assert.doesNotMatch(JSON.stringify(availExplicit), /STAFF_SECRET_NAME|06738|PRIVATE_NAME|PB24000001/);
 
   const hist = await hs.reservations();
   assert.equal(hist.state, 'ok');
@@ -443,4 +450,27 @@ test('hs-library records rejected responses and recovers uncertain submissions r
   assert.equal(recovered.state, 'verified');
   assert.equal(recovered.reservation.appointmentId, 9020);
   assert.equal(netHarness.posts.length, 1, 'status recovery must be strictly read-only');
+});
+
+test('hs-library supports booking directly by roomCode and cancelling by date + roomCode', async () => {
+  const { hs, posts } = createHarness({ loggedInInitially: true });
+
+  const plan = await hs.prepareBooking({
+    roomCode: '510B',
+    date: '2026-12-03',
+    startTime: '14:00',
+    endTime: '16:00'
+  });
+  assert.equal(plan.state, 'ready');
+  assert.equal(plan.plan.roomCode, '510B');
+  assert.equal(plan.plan.validMinutes, 15);
+  assert.equal(typeof plan.plan.expiresAt, 'string');
+
+  const done = await hs.confirm({ planId: plan.planId }, async () => 'approved');
+  assert.equal(done.state, 'verified');
+  assert.equal(posts.length, 1);
+
+  const cancelByRoom = await hs.prepareCancel({ date: '2026-12-04', roomCode: '510B' });
+  assert.equal(cancelByRoom.state, 'ready');
+  assert.equal(cancelByRoom.plan.appointmentId, 9001);
 });

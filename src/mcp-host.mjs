@@ -428,7 +428,7 @@ function unavailableCalendar(raw) {
 function calendarList(campus, raw) {
   const { from, through } = boundedRange(raw);
   const keyword = typeof raw.keyword === 'string' ? raw.keyword.trim().slice(0, 120) : '';
-  const agenda = campus.agenda({ from, through });
+  const agenda = campus.agenda({ from, through, includeDemo: raw.includeDemo === true });
   const found = campus.findItems({ keyword });
   const needle = keyword.toLowerCase();
   const matches = (item) => {
@@ -571,12 +571,12 @@ function unavailableEdit() {
  */
 const bbStatusMessages = {
   awaiting_materials: '请先选择这份作业的附件；尚未提交。',
-  ready: '附件已准备。可在原对话发起提交并一次性确认；尚未提交。',
-  processing: '宿主正在处理此请求，尚无已核实的提交结果；请勿重复操作。',
-  executing: '正在提交或核对 BB 记录；请勿重复操作。',
-  verified: '已从 Blackboard 提交记录核实。',
-  stopped_before_write: '此次请求在提交前已停止。',
-  uncertain: '提交结果未核实；请查 Blackboard 原记录，不要重试。'
+  ready: '附件已准备，请在原对话确认后提交。',
+  processing: '正在处理本次提交，请稍候。',
+  executing: '正在提交并核对官方记录，请稍候。',
+  verified: '已提交并在 Blackboard 记录中核实成功。',
+  stopped_before_write: '已取消本次提交。',
+  uncertain: '提交状态暂未核实，请查看 Blackboard 官方记录或用 bb_submission_status 复查。'
 };
 export function bbFeedback({ id, assignment, preparation: p, busy }) {
   const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
@@ -596,8 +596,26 @@ export function libraryFeedback(result) {
     output.plan=summary;
   }
   if(result.state==='ready') output.review=libraryPlanLink(result.planId);
-  if(result.state==='uncertain') output.message='预约结果未核实。请查本人预约记录，不要重复提交。';
+  if(result.state==='uncertain') output.message='预约状态暂未核实，请先查询本人预约记录。';
   return output;
+}
+
+const LOGIN_REQUIRED_MSG = '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。';
+function isBbAuthError(error) {
+  if (!error) return false;
+  const code = String(error.code ?? '').toLowerCase();
+  return code === 'context' || code === 'authentication_required' || code === 'not_connected' || code === 'school_not_connected'
+    || /未提供.*会话|尚未连接.*会话|未连接.*会话|请先登录|登录已失效/.test(String(error.message ?? ''));
+}
+async function wrapBbCall(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isBbAuthError(error)) {
+      return { state: 'not_connected', message: LOGIN_REQUIRED_MSG };
+    }
+    throw error;
+  }
 }
 
 export function createHostHandlers(ctx) {
@@ -615,17 +633,20 @@ export function createHostHandlers(ctx) {
   );
   if (ctx?.ustcBb) {
     const bb=ctx.ustcBb;
-    handlers['bb-courses']=({keyword='',term=''})=>bb.listCourses({keyword,term});
-    handlers['bb-assignments']=({courseId,checkStatus=false})=>bb.listAssignments({courseId,checkStatus:checkStatus===true});
+    handlers['bb-courses']=({keyword='',term=''})=>wrapBbCall(()=>bb.listCourses({keyword,term}));
+    handlers['bb-assignments']=({courseId,checkStatus=false})=>wrapBbCall(()=>bb.listAssignments({courseId,checkStatus:checkStatus===true}));
     if(typeof bb.inspectAssignment==='function') {
-      handlers['bb-inspect']=({courseId,contentId,includeAttachmentNames=false})=>bb.inspectAssignment({courseId,contentId,includeAttachmentNames:includeAttachmentNames===true});
+      handlers['bb-inspect']=({courseId,contentId,includeAttachmentNames=false})=>wrapBbCall(()=>bb.inspectAssignment({courseId,contentId,includeAttachmentNames:includeAttachmentNames===true}));
     }
-    handlers['bb-request']=async ({courseId,contentId})=>bbFeedback(await bb.request({courseId,contentId}));
+    handlers['bb-request']=async ({courseId,contentId})=>{
+      const res=await wrapBbCall(async()=>bbFeedback(await bb.request({courseId,contentId})));
+      return res;
+    };
     if(typeof bb.submitDirect==='function') {
       handlers['bb-submit']=async ({courseId,contentId,filePaths,comment='',resubmit=false,allowLate=false})=>
-        bbFeedback(await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate}));
+        wrapBbCall(async()=>bbFeedback(await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate})));
     }
-    handlers['bb-status']=async ({id})=>bbFeedback(await bb.status(id));
+    handlers['bb-status']=async ({id})=>wrapBbCall(async()=>bbFeedback(await bb.status(id)));
   }
   if (ctx?.ustcGrades) {
     handlers['grade-terms'] = () => ctx.ustcGrades.terms();
@@ -651,7 +672,7 @@ export function createHostHandlers(ctx) {
     handlers['hs-library-availability']=({groupId,partitionId,date,startTime,endTime})=>hl.availability({groupId,partitionId,date,startTime,endTime});
     handlers['hs-library-reservations']=({page=1,pageSize=10})=>hl.reservations({page,pageSize});
     handlers['hs-library-booking-prepare']=(data)=>hl.prepareBooking(data);
-    handlers['hs-library-cancel-prepare']=({appointmentId})=>hl.prepareCancel({appointmentId});
+    handlers['hs-library-cancel-prepare']=({appointmentId,date,roomCode})=>hl.prepareCancel({appointmentId,date,roomCode});
     handlers['hs-library-booking-status']=({planId})=>hl.status({planId});
   }
   if(ctx?.ustcYouth) {

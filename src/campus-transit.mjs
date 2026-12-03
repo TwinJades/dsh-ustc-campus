@@ -774,6 +774,24 @@ export function createCampusTransit(options = {}) {
     return request;
   }
 
+  function dedupeGaoxinRoutes(routes) {
+    const seenTrips = new Set();
+    const cleaned = [];
+    for (const route of routes) {
+      const uniqueDepartures = [];
+      for (const dep of route.departures ?? []) {
+        const key = dep.stopTimes ? JSON.stringify(dep.stopTimes) : `${dep.time}|${dep.minutes}`;
+        if (seenTrips.has(key)) continue;
+        seenTrips.add(key);
+        uniqueDepartures.push(dep);
+      }
+      if (uniqueDepartures.length > 0) {
+        cleaned.push({ ...route, departures: uniqueDepartures });
+      }
+    }
+    return cleaned;
+  }
+
   function buildSchedule({
     entry,
     cached,
@@ -782,6 +800,8 @@ export function createCampusTransit(options = {}) {
     parsedDate,
     fromCampus,
     toCampus,
+    effectiveFrom = fromCampus,
+    strategyKind = 'campus',
     explicit,
     selectedOverride = null,
     transferNotice = null,
@@ -837,14 +857,22 @@ export function createCampusTransit(options = {}) {
         ...base,
         state: 'out_of_coverage',
         reason: 'before_schedule_date',
-        message: `官方时刻表标注 ${entry.scheduleDate} 运行，不能据此断言更早的 ${date}`
+        message: `官方时刻表自 ${entry.scheduleDate} 起执行，暂不涵盖更早的 ${date}`
       });
     }
 
     const selected = selectedOverride ?? selectRoutes(entry.routes, fromCampus, toCampus);
     if (selected.length === 0) {
+      if (strategyKind === 'taihu' && entry.dayType === 'holiday') {
+        return result({
+          ...base,
+          state: 'empty',
+          reason: 'no_route',
+          message: '太湖路园区周日时刻表暂未解析到东区发往太湖路园区的班次（官网周日表表头疑似有误，请点击下方链接核对原表）'
+        });
+      }
       const routes = entry.routes ?? [];
-      const originRoutes = routes.filter((route) => route.stops[0] === fromCampus);
+      const originRoutes = routes.filter((route) => route.stops[0] === effectiveFrom);
       const reason = originRoutes.length === 0 ? 'no_origin_service' : 'no_route';
       return result({
         ...base,
@@ -852,8 +880,8 @@ export function createCampusTransit(options = {}) {
         reason,
         message:
           reason === 'no_origin_service'
-            ? `官方时刻表没有以「${fromCampus}」为始发站的班次，中途站发车时刻未公布`
-            : `官方时刻表中没有从「${fromCampus}」到「${toCampus}」的班次`
+            ? `官方时刻表没有以「${effectiveFrom}」为始发站的班次，中途站发车时刻未公布`
+            : `官方时刻表中没有从「${effectiveFrom}」到「${toCampus}」的班次`
       });
     }
 
@@ -951,16 +979,19 @@ export function createCampusTransit(options = {}) {
         });
       }
       const tables = loaded.entry.sections[dayType] || [];
-      const selected = [];
+      const rawSelected = [];
       for (const [legFrom, legTo] of strategy.legs) {
-        selected.push(...selectTableRoutes(tables, legFrom, legTo));
+        rawSelected.push(...selectTableRoutes(tables, legFrom, legTo));
       }
+      const selected = dedupeGaoxinRoutes(rawSelected);
       return buildSchedule({
         ...loaded,
         entry: { ...loaded.entry, dayType },
         parsedDate,
         fromCampus,
         toCampus,
+        effectiveFrom: strategy.legs[0][0],
+        strategyKind: 'gaoxin',
         explicit,
         selectedOverride: selected,
         transferNotice: strategy.transferNotice
@@ -1010,6 +1041,8 @@ export function createCampusTransit(options = {}) {
         parsedDate,
         fromCampus,
         toCampus,
+        effectiveFrom: strategy.legs[0][0],
+        strategyKind: 'taihu',
         explicit,
         selectedOverride: selected,
         transferNotice: strategy.transferNotice,
@@ -1224,7 +1257,7 @@ export function createCampusTransit(options = {}) {
         ...common,
         state: 'out_of_coverage',
         reason: 'before_schedule_date',
-        message: `官方时刻表标注 ${dates.join(' / ') || '较晚日期'} 运行，不能据此断言更早的 ${date}`
+        message: `官方时刻表自 ${dates.join(' / ') || '较晚日期'} 起执行，暂不涵盖更早的 ${date}`
       });
     }
 

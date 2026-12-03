@@ -629,7 +629,7 @@ test('an uncertain submission is never re-posted and status can only read back',
   assert.equal(first.state, 'uncertain');
   assert.equal(first.requestSent, true);
   assert.equal(first.accepted, null);
-  assert.match(first.message, /不会重发/);
+  assert.match(first.message, /避免重复预约/);
   assert.equal(posts(calls).length, 1);
 
   const replay = await booking.confirm({ planId: plan.planId, digest: plan.digest, authorized: true });

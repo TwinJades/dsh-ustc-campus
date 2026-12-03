@@ -1201,7 +1201,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
     await withSchoolContext(async (context) => {
       requireValue(context && typeof context.newPage === 'function'
         && context.request && typeof context.request.get === 'function',
-      '未提供已授权的 BB 浏览器会话。', 'context');
+      '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'context');
       try { result = await callback(context); }
       catch (error) {
         if (!readOnly || !connectReadSession || error?.code !== 'authentication_required') throw error;

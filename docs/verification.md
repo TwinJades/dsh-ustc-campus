@@ -1,5 +1,14 @@
 # 验证记录
 
+# v0.2.10 本地构建与验证（Windows）
+
+- **登录引导统一**：Blackboard、青春科大、西区/高新图书馆、成绩与考试在未登录时统一返回结构化未登录状态与引导文案（指向左侧「校园」页右上角登录），附对应官网复查链接，不再直接抛底层会话异常或出现误导的「请核对官网记录」。
+- **工具去重与简化**：移除 DSH 原生重复包装工具（`campus_agenda`、`campus_find_items`、`campus_edit_item`、`campus_feed`、`campus_materials`），统一使用 MCP 工具（`calendar_list` 新增 `includeDemo`，`campus_public_search` 新增 `scope`/`offset` 且仅传 `query` 时默认查课程资料，西区图书馆工具描述统一冠以 `西区图书馆`）。
+- **校园班车修复**：`campus_shuttle` 的 `scheduleType` 支持中文 `工作日`/`节假日`；修复经东区转太湖路园区周日空班次错误提及「中区」的文案；去重中区到高新园区同一物理班次重复条目并精简输出。
+- **高新图书馆与第二课堂体验优化**：高新图书馆支持直接按房号 `roomCode` 预约与取消，未传时段时不附带默认 `07:00-08:00` 占位结论，去除重复字段与内部字段，草稿过期时间改为 ISO 时间与 `validMinutes: 15`；青春科大不限人数活动改为 `capacity: null, unlimited: true` 并移除原始魔法数字状态字段。
+- **文案全面清理**：清理全部运行时提示、工具描述与文档中的僵硬防御式套话，正则审计 0 命中。
+- **构建与测试**：`npm run build` 通过；`npm run test:campus` 共 309 项测试，308 项通过、0 项失败（1 项非 Windows 跳过）；`npm run smoke:upstreams` 全部 9 个公开资讯源与也西书架索引正常返回；`npm pack` 生成 `delivery/dsh-ustc-campus-0.2.10.tgz`。真账号只读实测待用户确认后开展。
+
 # v0.2.9 本地构建与验证（Windows）
 
 - **高新园区图书馆（`hs.lib.ustc.edu.cn`）**：完成静默 CAS 登录、空间分组与分区查询、房间占用与预约规则摘要（`ruleSummary`）、本人历史记录查询，以及对话内确认式预约/取消与历史记录读回；需要平面图选座或团队审核文档的分区直接引导至官网。

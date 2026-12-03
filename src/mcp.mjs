@@ -258,8 +258,15 @@ function requestHost(op, args = {}) {
   });
 }
 
+function stripInternalFlags(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const { untrustedContent: _untrusted, ...rest } = value;
+  return rest;
+}
+
 function textResult(value, review) {
-  return { content: [{ type: 'text', text: JSON.stringify(review ? { ...value, review } : value, null, 2) }] };
+  const cleaned = stripInternalFlags(value);
+  return { content: [{ type: 'text', text: JSON.stringify(review ? { ...cleaned, review } : cleaned, null, 2) }] };
 }
 
 function errorResult(message) {
@@ -290,9 +297,10 @@ function feedItem(item) {
 }
 
 function materialResource(resource) {
-  const url = clickableUrl(resource.url);
+  const directUrl = clickableUrl(resource.url);
   const pageUrl = clickableUrl(resource.pageUrl);
-  if (!url && !pageUrl) return null;
+  const url = directUrl ?? pageUrl;
+  if (!url) return null;
   return {
     title: resource.title,
     type: resource.type,
@@ -302,6 +310,77 @@ function materialResource(resource) {
     pageUrl,
     verifiedAt: resource.verifiedAt ?? null
   };
+}
+
+function cleanShuttleBranch(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const cleanDep = (d) => ({
+    time: d.time,
+    ...(d.stopTimes ? { stopTimes: d.stopTimes } : {}),
+    ...(d.note ? { note: d.note } : {})
+  });
+  const warnings = Array.isArray(raw.warnings) ? [...raw.warnings] : [];
+  if (raw.source?.scheduleDate && raw.date) {
+    const sEpoch = Date.parse(`${raw.source.scheduleDate}T00:00:00Z`);
+    const qEpoch = Date.parse(`${raw.date}T00:00:00Z`);
+    if (Number.isFinite(sEpoch) && Number.isFinite(qEpoch) && (qEpoch - sEpoch) > 60 * 86_400_000) {
+      if (!warnings.some((w) => w?.code === 'schedule_date_old')) {
+        warnings.push({ code: 'schedule_date_old', message: `官网当前挂出的时刻表运行日期为 ${raw.source.scheduleDate}` });
+      }
+    }
+  }
+  const hasRoutes = Array.isArray(raw.routes) && raw.routes.length > 0;
+  return {
+    state: raw.state,
+    ...(raw.date ? { date: raw.date } : {}),
+    ...(raw.weekdayLabel ? { weekdayLabel: raw.weekdayLabel } : {}),
+    ...(raw.dayType ? { dayType: raw.dayType } : {}),
+    ...(raw.fromCampus ? { fromCampus: raw.fromCampus } : {}),
+    ...(raw.toCampus ? { toCampus: raw.toCampus } : {}),
+    ...(raw.reason ? { reason: raw.reason } : {}),
+    ...(raw.message ? { message: raw.message } : {}),
+    ...(raw.transferNotice ? { transferNotice: raw.transferNotice } : {}),
+    ...(warnings.length ? { warnings } : {}),
+    ...(raw.source ? {
+      source: {
+        label: raw.source.label,
+        url: raw.source.url,
+        ...(raw.source.scheduleDate ? { scheduleDate: raw.source.scheduleDate } : {}),
+        ...(raw.source.verifiedOn ? { verifiedOn: raw.source.verifiedOn } : {})
+      }
+    } : {}),
+    ...(hasRoutes
+      ? {
+        routes: raw.routes.map((r) => ({
+          route: r.route,
+          stops: r.stops,
+          departures: Array.isArray(r.departures) ? r.departures.map(cleanDep) : []
+        }))
+      }
+      : (Array.isArray(raw.departures) ? { departures: raw.departures.map(cleanDep) } : {}))
+  };
+}
+
+function formatShuttleForMcp(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  if (raw.schedules && typeof raw.schedules === 'object') {
+    return {
+      state: raw.state,
+      ...(raw.date ? { date: raw.date } : {}),
+      ...(raw.weekdayLabel ? { weekdayLabel: raw.weekdayLabel } : {}),
+      ...(raw.fromCampus ? { fromCampus: raw.fromCampus } : {}),
+      ...(raw.toCampus ? { toCampus: raw.toCampus } : {}),
+      ...(raw.reason ? { reason: raw.reason } : {}),
+      ...(raw.message ? { message: raw.message } : {}),
+      ...(raw.transferNotice ? { transferNotice: raw.transferNotice } : {}),
+      ...(Array.isArray(raw.warnings) && raw.warnings.length ? { warnings: raw.warnings } : {}),
+      schedules: {
+        workday: cleanShuttleBranch(raw.schedules.workday),
+        holiday: cleanShuttleBranch(raw.schedules.holiday)
+      }
+    };
+  }
+  return cleanShuttleBranch(raw);
 }
 
 function materialsResult(result) {
@@ -366,8 +445,7 @@ function normalizeTimetable(raw, from, through) {
     total: 0,
     truncated: false,
     warnings: [],
-    message: TIMETABLE_MESSAGES[state],
-    note: '这是本人官方教务课表；聊天工具只读，修改课表请使用校园页面。'
+    message: TIMETABLE_MESSAGES[state]
   };
   if (state !== 'ok' || !raw || typeof raw !== 'object') return base;
 
@@ -466,8 +544,7 @@ function normalizeCalendarList(raw, from, through) {
     total: 0,
     truncated: false,
     warnings: [],
-    message: CALENDAR_MESSAGES[state],
-    note: '本地日历与已导入日程（仅作用于本地）。'
+    message: CALENDAR_MESSAGES[state]
   };
   if (state !== 'ok' || !raw || typeof raw !== 'object') return base;
 
@@ -605,11 +682,12 @@ function registerTools(server) {
     {
       title: '查询本地日程',
       description:
-        '查询本地日历中指定日期区间的安排与已导入 ICS 课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺。',
+        '查询本地日历中指定日期区间的安排与已导入课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺；查看示例课表时设 includeDemo 为 true。',
       inputSchema: z.strictObject({
         from: dateField('起始日期 YYYY-MM-DD'),
         through: dateField('结束日期 YYYY-MM-DD，与起始日期间隔不超过 31 天'),
-        keyword: z.string().max(120).optional().describe('按标题、地点、备注或日期筛选')
+        keyword: z.string().max(120).optional().describe('按标题、地点、备注或日期筛选'),
+        includeDemo: z.boolean().optional().describe('仅查看示例课时设为 true')
       }),
       annotations: {
         readOnlyHint: true,
@@ -617,10 +695,10 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ from, through, keyword }) => {
+    async ({ from, through, keyword, includeDemo }) => {
       const range = checkedRange(from, through);
       if (range.error) return errorResult(range.error);
-      const reply = await requestHost('calendar-list', { ...range, keyword });
+      const reply = await requestHost('calendar-list', { ...range, keyword, includeDemo: includeDemo === true });
       if (!reply.ok) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
         return textResult(normalizeCalendarList({ state: 'unavailable' }, range.from, range.through));
@@ -682,12 +760,14 @@ function registerTools(server) {
     'youth-detail':YOUTH_PORTAL_LINK,'youth-credits':YOUTH_ENROLLED_LINK,
     'youth-enroll-prepare':YOUTH_ENROLLED_LINK,'youth-cancel-prepare':YOUTH_ENROLLED_LINK,'youth-action-status':YOUTH_ENROLLED_LINK,
     'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>value.state==='awaiting_materials'?bbMaterialsLink(value.id):bbResultLink(value),'bb-submit':bbResultLink,'bb-status':bbResultLink };
-  const addHostTool=(name,op,description,inputSchema,readOnlyHint=true)=>server.registerTool(name,{
+  const addHostTool=(name,op,description,inputSchema,readOnlyHint=true,transform=null)=>server.registerTool(name,{
     description,inputSchema,annotations:{readOnlyHint,openWorldHint:true},
   },async args=>{
     const reply=await requestHost(op,args);
     const review=reviews[op];
-    return reply.ok ? textResult(reply.value,typeof review==='function'?review(reply.value):review) : errorResult(reply.message || '校园请求未完成。请检查学校账号和网络；没有成功确认。');
+    if(!reply.ok) return errorResult(reply.message || '请求暂时未能完成，请检查网络连接或确认学校账号已登录后重试。');
+    const out=transform?transform(reply.value):reply.value;
+    return textResult(out,typeof review==='function'?review(reply.value):review);
   });
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
@@ -696,46 +776,49 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_LIBRARY==='1') {
     addHostTool('library_space_categories','library-space-categories','查询西区图书馆学习空间分类。',{});
-    addHostTool('library_space_availability','library-space-availability','查询西区图书馆指定日期和分类的开放时段、预约规则及占用列表（仅查询，具体可约性结合开放状态与预约规则判断）。',{date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),kindId:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),page:z.number().int().min(1).max(100).optional(),limit:z.number().int().min(1).max(30).optional()});
+    addHostTool('library_space_availability','library-space-availability','查询西区图书馆指定日期和分类的开放时段、预约规则及当前占用情况。',{date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),kindId:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),page:z.number().int().min(1).max(100).optional(),limit:z.number().int().min(1).max(30).optional()});
   }
   if(process.env.CAMPUS_MCP_LIBRARY_BOOKING==='1') {
     const slot=z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
     const roomId=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-    addHostTool('library_request_booking','library-booking-prepare','准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间起止、用途及其他参加者学号，本人自动计入）。准备好后在对话中调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
+    addHostTool('library_request_booking','library-booking-prepare','准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间 YYYY-MM-DD HH:MM 起止、用途及同伴学号）。准备好后调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
       kindId:roomId,devId:roomId,begin:slot,end:slot,title:z.string().trim().min(1).max(100),participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional()
     }),false);
-    addHostTool('library_booking_status','library-booking-status','查询预约草稿或已提交预约的官方记录状态；状态待核实时只读复查，勿重复提交。',z.strictObject({planId:z.string().uuid()}));
+    addHostTool('library_booking_status','library-booking-status','查询西区图书馆预约草稿或已提交预约的官方记录状态。',z.strictObject({planId:z.string().uuid()}));
     addHostTool('library_my_reservations','library-booking-reservations','查询指定日期本人西区图书馆的官方预约记录。',z.strictObject({date:dateField('北京时间 YYYY-MM-DD')}));
   }
   if(process.env.CAMPUS_MCP_HS_LIBRARY==='1') {
     const posInt=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
     const clock=z.string().regex(TIME_RE,'时间须为 HH:MM');
     addHostTool('hs_library_categories','hs-library-categories','查询高新园区图书馆（hs.lib.ustc.edu.cn）空间分组与分区列表。',{});
-    addHostTool('hs_library_availability','hs-library-availability','查询高新园区图书馆指定分区、日期与时段的房间状态、已占时段及预约规则摘要。',{
+    addHostTool('hs_library_availability','hs-library-availability','查询高新园区图书馆指定分区与日期的开放规则、全天占用及可选具体时段可约情况。',{
       groupId:posInt.describe('分组 ID（如 1 表示学习空间）'),
       partitionId:posInt.describe('分区 ID（如 38 单人研讨室、39 小型研讨室）'),
       date:dateField('北京时间 YYYY-MM-DD'),
-      startTime:clock.optional().describe('可选开始时间 HH:MM（与 endTime 成对传入）'),
-      endTime:clock.optional().describe('可选结束时间 HH:MM（与 startTime 成对传入）')
+      startTime:clock.optional().describe('可选开始时间 HH:MM（与 endTime 成对传入以核对可约性）'),
+      endTime:clock.optional().describe('可选结束时间 HH:MM（与 startTime 成对传入以核对可约性）')
     });
     addHostTool('hs_library_my_reservations','hs-library-reservations','查询本人高新园区图书馆的历史与待生效预约记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('hs_library_request_booking','hs-library-booking-prepare','准备高新园区图书馆研讨室/空间预约草稿（核对时段、规则与同伴人数）。准备好后在对话中调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
-      groupId:posInt,
-      partitionId:posInt,
-      resId:posInt.describe('可用房间 ID'),
+    addHostTool('hs_library_request_booking','hs-library-booking-prepare','准备高新园区图书馆研讨室/空间预约草稿。可直接传房间号 roomCode（如 "510B"），也可传 groupId/partitionId/resId。准备好后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
+      roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B、501A），传入后可省略 groupId/partitionId/resId'),
+      groupId:posInt.optional(),
+      partitionId:posInt.optional(),
+      resId:posInt.optional().describe('可用房间 ID'),
       date:dateField('北京时间 YYYY-MM-DD'),
       startTime:clock,
       endTime:clock,
       theme:z.string().trim().max(100).optional().describe('预约用途/主题（可选）'),
       participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional().describe('需要邀请的同伴学号列表（不含本人）')
     }),false);
-    addHostTool('hs_library_request_cancel','hs-library-cancel-prepare','准备取消本人高新园区图书馆预约的草稿，随后在对话中调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
-      appointmentId:posInt.describe('hs_library_my_reservations 返回的 appointmentId')
+    addHostTool('hs_library_request_cancel','hs-library-cancel-prepare','准备取消高新园区图书馆预约草稿（传 appointmentId，或传预约日期 date + 房间号 roomCode），随后调用 campus_submit_hs_library 经本人确认后提交。',z.strictObject({
+      appointmentId:posInt.optional().describe('hs_library_my_reservations 返回的 appointmentId'),
+      date:dateField('预约日期 YYYY-MM-DD（未传 appointmentId 时与 roomCode 配合使用）').optional(),
+      roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B）')
     }),false);
-    addHostTool('hs_library_booking_status','hs-library-booking-status','查询高新园区图书馆预约或取消草稿的官方核实状态；状态待核实时只读复查，勿重复提交。',z.strictObject({
+    addHostTool('hs_library_booking_status','hs-library-booking-status','查询高新园区图书馆预约或取消草稿的官方核实状态。',z.strictObject({
       planId:z.string().uuid()
     }));
   }
@@ -745,17 +828,17 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_TRANSIT==='1') {
     const campus=z.enum(['东区','西区','南区','北区','中区','高新园区','先研院','太湖路园区']);
-    addHostTool('campus_shuttle','campus-shuttle','查询校车时刻表，覆盖校园班车（东/西/南/北）、高新园区（东/西/先研院/高新）、太湖路园区（东/太湖路）及中区就近换乘建议。未明确当天按工作日还是节假日运行时，省略 scheduleType 以同时查看两类时刻。',{fromCampus:campus,toCampus:campus,date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),scheduleType:z.enum(['workday','holiday']).optional()});
+    addHostTool('campus_shuttle','campus-shuttle','查询校车时刻表，覆盖校园班车（东/西/南/北）、高新园区、太湖路园区及中区就近换乘路线。未明确当天运行类型时可省略 scheduleType 同时查看工作日与节假日时刻。',{fromCampus:campus,toCampus:campus,date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),scheduleType:z.enum(['workday','holiday','工作日','节假日']).optional()},true,formatShuttleForMcp);
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）和报名起止时间；举办时间可查详情。',{
+    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间。',{
       mode:z.enum(['enrolling','ended','enrolled']).optional().describe('查询范围，默认 enrolling'),
       keyword:z.string().max(100).optional().describe('按活动名称关键词筛选'),
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
+    addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
     addHostTool('youth_credits_attendance','youth-credits','查询本人二课德智体美劳各模块学时、分数、活动计数、学时明细及志愿服务签到记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
@@ -763,9 +846,9 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH_ACTIONS==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课活动报名草稿（核对资格与余量）。需要额外填表或马拉松项目会提示前往官网；常规活动准备好后在对话中调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
-    addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消已报名二课活动的草稿，随后在对话中调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
-    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态；异步处理中只读复查，勿重复提交。',{planId:z.string().uuid()});
+    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课活动报名草稿（核对资格与余量）。需要额外填表或马拉松项目会提示前往官网；常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
   }
   if(process.env.CAMPUS_MCP_BB==='1') {
     const schoolId=z.string().regex(/^_?\d+(?:_\d+)?$/);
@@ -781,7 +864,7 @@ function registerTools(server) {
       allowLate:z.boolean().optional().describe('已过截止时间仍要迟交时设为 true')
     },false);
     addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
-    addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交单的官方回执状态；状态待核实时只读复查，勿重复提交。',{id:z.string().uuid()});
+    addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交单的官方回执状态。',{id:z.string().uuid()});
   }
 
   server.registerTool(
@@ -789,8 +872,9 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯、校园活动及也西书架课程资料索引，返回标题、摘要与原文链接。',
+        '检索科大公开资讯、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/sort；可用 scope 只返回其中一类。',
       inputSchema: {
+        scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
         query: z
           .string()
           .max(200)
@@ -804,6 +888,7 @@ function registerTools(server) {
           .max(12)
           .optional()
           .describe('用户明确给出的兴趣关键词，用于推荐排序'),
+        offset: z.number().int().min(0).max(500).optional().describe('资讯分页起点，默认 0'),
         limit: z.number().int().min(1).max(30).optional().describe('返回多少条资讯，默认 10')
       },
       annotations: {
@@ -812,26 +897,34 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ query, keyword, source, sort, interests, limit = 10 }) => {
+    async ({ scope, query, keyword, source, sort, interests, offset = 0, limit = 10 }) => {
       try {
         const store = getCampus();
-        let feed = store.queryFeed({ source, keyword, sort, interests });
-        if (feed.sources.every(entry => entry.fetchedAt == null)) {
-          await store.refresh();
-          feed = store.queryFeed({ source, keyword, sort, interests });
-        }
-        const items = feed.items.slice(0, limit).map(feedItem);
+        const hasQuery = typeof query === 'string' && Boolean(query.trim());
+        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !sort && !interests?.length ? 'materials' : 'all');
         const result = {
           timezone: 'Asia/Shanghai',
-          feed: {
-            items,
-            total: feed.items.length,
-            truncated: feed.items.length > items.length,
-            sources: feed.sources
-          },
+          feed: null,
           materials: null
         };
-        if (typeof query === 'string' && query.trim()) {
+        if (effectiveScope !== 'materials') {
+          let feed = store.queryFeed({ source, keyword, sort, interests });
+          if (feed.sources.every(entry => entry.fetchedAt == null)) {
+            await store.refresh();
+            feed = store.queryFeed({ source, keyword, sort, interests });
+          }
+          const from = Math.min(feed.items.length, Math.max(0, Math.trunc(offset)));
+          const items = feed.items.slice(from, from + limit).map(feedItem);
+          result.feed = {
+            items,
+            total: feed.items.length,
+            offset: from,
+            nextOffset: from + items.length < feed.items.length ? from + items.length : null,
+            truncated: from + items.length < feed.items.length,
+            sources: feed.sources
+          };
+        }
+        if (effectiveScope !== 'feed' && hasQuery) {
           result.materials = materialsResult(await store.lookup(query.trim()));
         }
         return textResult(result);
@@ -847,7 +940,7 @@ async function main() {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询、本地日程修改及已指定文件路径的 BB 交作业可直接执行；预约图书馆或二课报名/取消须先用 MCP 准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交，提交后以官方记录为准；若状态待核实，仅做只读复查，勿重复提交。'
+        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询、本地日程修改及已指定文件路径的 BB 交作业可直接执行；图书馆预约或二课报名/取消须先准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交；提交后若状态待核实，请使用对应的状态查询工具确认最新结果。'
     }
   );
   registerTools(server);

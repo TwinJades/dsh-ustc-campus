@@ -321,7 +321,7 @@ function mount(root) {
       panel.append(el('p',[prepared.dueText,prepared.resubmit?'重交':'首次提交',prepared.lateNow?'已过截止':''].filter(Boolean).join(' · ')));
       for(const file of prepared.files ?? []) panel.append(el('p',`${file.filename} · ${file.sizeBytes} 字节`));
       if(prepared.comment) panel.append(el('p',prepared.comment));
-      const states={ready:'等待本人确认',executing:'正在提交并核对',verified:'已从 BB 核验提交',stopped_before_write:'未提交',uncertain:'提交结果未确认，不要重试'};
+      const states={ready:'等待本人确认',executing:'正在提交并核对',verified:'已从 BB 核验提交',stopped_before_write:'未提交',uncertain:'提交状态待核实'};
       panel.append(el('p',states[prepared.state]??'状态未知'));
       if(prepared.state==='verified') {
         panel.append(el('p',`BB 提交编号：${prepared.result.newAttemptId} · 已核对 ${prepared.result.attachmentCount} 个附件`));
@@ -330,7 +330,7 @@ function mount(root) {
       } else if(prepared.state==='ready' && !prepared.canExecute) {
         panel.append(el('p',prepared.deadlineKnown?'已过截止时间，当前未允许迟交。':'无法核实截止时间，不会提交。'));
       }
-      if(prepared.state==='uncertain') panel.append(button('只读核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
+      if(prepared.state==='uncertain') panel.append(button('核对回执',()=>task(bbStatus,async()=>{await call('bb-status',{id:item.id});await loadBbRequests();})));
     }
   }
   function openBb(id) {
@@ -364,7 +364,7 @@ function mount(root) {
     if(result.review) libraryReview.append(link(result.review.label+' ↗',result.review.url));
     if(result.state==='ready') libraryReview.append(el('p',`到 DSH 对话中说「提交西区研讨室预约 ${result.planId}」，然后在对话里确认。`));
     else if(result.state==='uncertain' || result.state==='busy') {
-      libraryReview.append(button('只读核对预约',()=>checkBooking(result.planId)));
+      libraryReview.append(button('核对预约',()=>checkBooking(result.planId)));
     }
   }
   function checkBooking(planId) { return task(libraryStatus,async()=>showBooking(await call('library-booking-status',{planId}))); }

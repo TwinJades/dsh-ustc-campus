@@ -64,11 +64,11 @@ const RULE_KEYS = [
 const MESSAGES = Object.freeze({
   categoriesEmpty: '当前平台没有返回可展示的学习空间分类。',
   availabilityEmpty: '当前日期和分类下没有可展示的空间。',
-  notConnected: '请先登录学校账号；学习空间平台需要学校会话，额外验证需在官方页面完成。',
-  failure: '未能读取学习空间平台，请稍后重试。',
+  notConnected: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。',
+  failure: '暂时无法读取西区图书馆，请稍后重试。',
   invalidArguments: '请提供有效的 YYYY-MM-DD 日期、分类 kindId、页码和每页数量。',
-  unknownKind: '请先调用 categories() 并使用当前列表中的 kindId。',
-  occupancy: '当前为查询时刻的开放与占用快照（查询不占位），可约性请结合开放状态与预约规则判断。'
+  unknownKind: '未找到该空间分类，请先查询西区图书馆空间分类。',
+  occupancy: '当前为实时占用情况，可结合开放时段与预约规则判断能否预约。'
 });
 
 function resultForCategories(state, items = [], complete = false, reason = null, message = null) {
@@ -708,7 +708,7 @@ async function availabilityInContext(context, query) {
   const menu = await getEnvelope(context, officialUrl(CATEGORIES_PATH));
   if (menu.kind !== 'ok') return availabilityFailure(menu.kind, query);
   const categories = menu.envelope.data;
-  if (!Array.isArray(categories)) return availabilityFailure('failure', query);
+  if (!Array.isArray(categories) || categories.length === 0) return availabilityFailure('failure', query);
   if (!knowKindIds(categories).has(query.kindId)) {
     return invalidAvailability(query, 'unknown_kind', MESSAGES.unknownKind);
   }

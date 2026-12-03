@@ -766,7 +766,6 @@ function deriveCheckInInfo(record) {
     participationMode: isOnline ? 'online' : 'offline',
     signInRequired,
     signOutRequired,
-    officialPortalUrl: YOUTH_ENROLLED_URL,
     checkInNote
   };
 }
@@ -778,7 +777,9 @@ function mapActivitySummary(record) {
   if (!id || !title) return null;
   const holdStart = cleanText(record.st ?? record.startTime, 32) || null;
   const holdEnd = cleanText(record.et ?? record.endTime, 32) || null;
-  const capacity = intOrNull(record.peopleNum);
+  const rawCapacity = intOrNull(record.peopleNum);
+  const unlimited = rawCapacity === 0;
+  const capacity = unlimited ? null : rawCapacity;
   const enrolledCount = intOrNull(record.applyNum);
   return {
     id,
@@ -790,19 +791,20 @@ function mapActivitySummary(record) {
     applyEnd: cleanText(record.applyEt, 32) || null,
     holdStart,
     holdEnd,
+    ...(holdStart ? {} : { holdTimeNote: '列表未含举办时间，查看详情可获取具体时间与地点。' }),
     location: locationOf(record) || null,
     hours: numberOrNull(record.validHour ?? record.serviceHour),
     capacity,
+    unlimited,
     enrolledCount,
-    enrollmentRatio: formatEnrollmentRatio(enrolledCount, capacity),
+    enrollmentRatio: formatEnrollmentRatio(enrolledCount, rawCapacity),
     remainingSlots: enrolledCount !== null && capacity !== null && capacity > 0
       ? Math.max(0, capacity - enrolledCount)
       : null,
     registered: registration(record),
     isSeries: String(record.itemCategory) === '1',
     marathon: Number(record.marathon) === 1,
-    needSignInfo: String(record.needSignInfo) === '1',
-    detailRequiredForHoldTime: !holdStart
+    needSignInfo: String(record.needSignInfo) === '1'
   };
 }
 
@@ -840,10 +842,12 @@ export async function listYouthActivities({
 
   const session = await obtainYouthSession(context, opts);
   if (session.kind !== 'token') {
+    const isNotConn = session.kind === 'not_connected';
     return {
-      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
       mode: normalizedMode,
       items: [],
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取青春科大活动列表，请稍后重试。',
       untrustedContent: true
     };
   }
@@ -856,17 +860,19 @@ export async function listYouthActivities({
   };
   const res = await youthQuery(context, session.token, ACTIVITY_ENDPOINTS[normalizedMode], payload, opts);
   if (res.kind !== 'ok') {
+    const isNotConn = res.kind === 'not_connected';
     return {
-      state: res.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
       mode: normalizedMode,
       items: [],
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取青春科大活动列表，请稍后重试。',
       untrustedContent: true
     };
   }
   const records = Array.isArray(res.value.records) ? res.value.records : null;
   const total = intOrNull(res.value.total);
   if (!records || records.length > MAX_RESPONSE_ROWS) {
-    return { state: 'failure', mode: normalizedMode, items: [], untrustedContent: true };
+    return { state: 'failure', mode: normalizedMode, items: [], message: '暂时无法读取青春科大活动列表，请稍后重试。', untrustedContent: true };
   }
   const items = records.map(mapActivitySummary).filter(Boolean).slice(0, size);
   return {
@@ -876,8 +882,7 @@ export async function listYouthActivities({
     pageSize: size,
     total: total ?? items.length,
     items,
-    officialPortalUrl: normalizedMode === 'enrolled' ? YOUTH_ENROLLED_URL : YOUTH_SERVICE,
-    note: '列表中的 applyStart/applyEnd 为报名起止时间；若 holdStart 为空，请调用 youth_activity_detail 获取实际举办时间。',
+    note: '列表中的 applyStart/applyEnd 为报名起止时间；若未含举办时间，查看详情可获取具体时间。',
     untrustedContent: true
   };
 }
@@ -895,24 +900,28 @@ export async function getYouthActivityDetail({
   const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
   const session = await obtainYouthSession(context, opts);
   if (session.kind !== 'token') {
+    const isNotConn = session.kind === 'not_connected';
     return {
-      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
       itemId: id,
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取活动详情，请稍后重试。',
       untrustedContent: true
     };
   }
   const res = await youthQuery(context, session.token, 'item/scItem/queryById', { id }, opts);
   if (res.kind !== 'ok') {
+    const isNotConn = res.kind === 'not_connected';
     return {
-      state: res.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
       itemId: id,
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取活动详情，请稍后重试。',
       untrustedContent: true
     };
   }
   const raw = res.value;
   const base = mapActivitySummary({ ...raw, id: raw.id ?? id });
   if (!base) {
-    return { state: 'failure', itemId: id, untrustedContent: true };
+    return { state: 'failure', itemId: id, message: '暂时无法读取活动详情，请稍后重试。', untrustedContent: true };
   }
   let children = [];
   if (base.isSeries) {
@@ -933,8 +942,6 @@ export async function getYouthActivityDetail({
     state: 'ok',
     ...base,
     summary: cleanText(raw.conceive ?? raw.itemIntro ?? raw.remark, 600) || null,
-    applyStatus: intOrNull(raw.applyStatus),
-    examineStatus: intOrNull(raw.examineStatus),
     ...cancelPolicy,
     ...checkIn,
     ...(base.isSeries ? { children } : {}),
@@ -954,8 +961,10 @@ export async function readYouthCredits({
   const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
   const session = await obtainYouthSession(context, opts);
   if (session.kind !== 'token') {
+    const isNotConn = session.kind === 'not_connected';
     return {
-      state: session.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取二课学时记录，请稍后重试。',
       untrustedContent: true
     };
   }
@@ -964,7 +973,7 @@ export async function readYouthCredits({
   if (!userId) {
     const infoRes = await youthQuery(context, session.token, 'paramdesign/scMyInfo/info', {}, opts);
     if (infoRes.kind === 'not_connected') {
-      return { state: 'not_connected', untrustedContent: true };
+      return { state: 'not_connected', message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (infoRes.kind === 'ok') {
       userId = cleanId(infoRes.value.id ?? infoRes.value.userId ?? '');
@@ -982,8 +991,10 @@ export async function readYouthCredits({
     opts
   );
   if (summaryRes.kind !== 'ok') {
+    const isNotConn = summaryRes.kind === 'not_connected';
     return {
-      state: summaryRes.kind === 'not_connected' ? 'not_connected' : 'failure',
+      state: isNotConn ? 'not_connected' : 'failure',
+      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取二课学时记录，请稍后重试。',
       untrustedContent: true
     };
   }
@@ -1124,19 +1135,38 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
     listActivities(args = {}) {
       return runScoped(
         (context) => listYouthActivities({ context, ...options, ...args }),
-        (state) => ({ state, items: [], untrustedContent: true })
+        (state) => ({
+          state,
+          items: [],
+          message: state === 'not_connected'
+            ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。'
+            : '暂时无法读取青春科大活动列表，请稍后重试。',
+          untrustedContent: true
+        })
       );
     },
     getActivityDetail(args = {}) {
       return runScoped(
         (context) => getYouthActivityDetail({ context, ...options, ...args }),
-        (state) => ({ state, untrustedContent: true })
+        (state) => ({
+          state,
+          message: state === 'not_connected'
+            ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。'
+            : '暂时无法读取活动详情，请稍后重试。',
+          untrustedContent: true
+        })
       );
     },
     readCredits(args = {}) {
       return runScoped(
         (context) => readYouthCredits({ context, ...options, ...args }),
-        (state) => ({ state, untrustedContent: true })
+        (state) => ({
+          state,
+          message: state === 'not_connected'
+            ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。'
+            : '暂时无法读取二课学时记录，请稍后重试。',
+          untrustedContent: true
+        })
       );
     }
   });

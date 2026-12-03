@@ -49,8 +49,8 @@ export function calendarReceiptLink(value, date) {
   return localResultLink({ id: removed && value.event ? null : item?.id ?? value.id, date: item?.date ?? value.date ?? date, removed: removed && !value.event });
 }
 
-export const LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开西区图书馆预约系统，查看本人记录', url: 'https://ic.lib.ustc.edu.cn/' });
-export const HS_LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开高新园区图书馆预约系统，查看本人记录', url: 'https://hs.lib.ustc.edu.cn/' });
+export const LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开西区图书馆预约系统', url: 'https://ic.lib.ustc.edu.cn/' });
+export const HS_LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开高新园区图书馆预约系统', url: 'https://hs.lib.ustc.edu.cn/' });
 export const YOUTH_PORTAL_LINK = Object.freeze({ kind: 'official_portal', label: '打开青春科大二课平台', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' });
 export const YOUTH_ENROLLED_LINK = Object.freeze({ kind: 'official_record_page', label: '在青春科大「已参与项目」核对报名状态', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/myproject/HaveSign' });
 

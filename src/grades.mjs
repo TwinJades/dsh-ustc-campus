@@ -418,7 +418,7 @@ export function createGrades({ withSchoolContext } = {}) {
         || code === 'school-not-connected'
         || code === 'not_connected'
         || code === 'not-connected') {
-        throw new GradesError('请先登录学校账号。', 'not_connected');
+        throw new GradesError('该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'not_connected');
       }
       if (code === 'authentication_required'
         || code === 'school_authentication_required'
