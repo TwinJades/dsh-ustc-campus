@@ -1,5 +1,9 @@
 # 验证记录
 
+# v0.2.13 本地构建与验证（Windows）
+
+- **统一身份认证前端异步挂载兼容**：修复 `id.ustc.edu.cn` 在 `domcontentloaded` 时表单尚未挂载完毕导致后台 CAS 自动续期立即退出的问题，改为轮询等待 Vue 登录表单挂载后再提交并核验跳回，随后安装至用户日常 `desktop` 配置完成全部可见真账号并发与报名/取消实测。
+
 # v0.2.12 本地构建与验证（Windows）
 
 - **半登录状态统一身份认证（CAS TGC）自动续期**：定位并修复实际桌面端配置中出现「教务系统在线，但 Blackboard / 青春科大 / 图书馆全部提示需要登录」的根因——当 `jw.ustc.edu.cn` 会话仍有效而 `id.ustc.edu.cn` 统一认证过期时，`withSchoolContext` 现在会自动合并去重检查统一认证状态并用本机已保存凭据静默续期（遇 MFA 或修改密码立即安全停下），遇 `not_connected` / `authentication_required` 时自动续期并重试一次。

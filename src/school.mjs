@@ -1373,22 +1373,11 @@ export function createSchool({
         page = await liveRef.context.newPage();
         await page.goto(casProbeUrl, { waitUntil: 'domcontentloaded', timeout: requestMs });
         if (closed || loggingOut || live !== liveRef) return false;
-        let current = parseUrl(page.url());
-        if (!current || !officialHost(current.hostname)) return false;
-        if (current.hostname === JW_HOST) {
-          liveRef.casReady = true;
-          liveRef.casRefreshedAt = now();
-          return true;
-        }
-        if (exactLoginUrl(current)) {
-          const submitted = await submitOfficialLoginForm(page, credentials);
-          if (submitted.kind !== 'submitted') return false;
-        }
-        const deadline = now() + Math.min(autoMs, 20_000);
+        let submitted = false;
+        let formMisses = 0;
+        const deadline = now() + Math.min(autoMs, 25_000);
         while (!closed && !loggingOut && live === liveRef && !page.isClosed() && now() < deadline) {
-          await sleep(pollMs);
-          if (closed || loggingOut || live !== liveRef || page.isClosed()) return false;
-          current = parseUrl(page.url());
+          const current = parseUrl(page.url());
           if (!current || !officialHost(current.hostname)) return false;
           if (current.hostname === JW_HOST) {
             liveRef.casReady = true;
@@ -1396,9 +1385,23 @@ export function createSchool({
             return true;
           }
           const body = await pageBodyText(page);
-          if (CAS_BAD_CREDENTIALS.test(body) || CAS_MFA.test(body)) {
+          if ((submitted && CAS_BAD_CREDENTIALS.test(body)) || CAS_MFA.test(body)) {
             return false;
           }
+          if (!submitted && exactLoginUrl(current)) {
+            const res = await submitOfficialLoginForm(page, credentials);
+            if (closed || loggingOut || live !== liveRef) return false;
+            if (res.kind === 'submitted') {
+              submitted = true;
+              formMisses = 0;
+            } else if (res.kind === 'origin' || res.kind === 'unavailable') {
+              return false;
+            } else {
+              formMisses += 1;
+              if (formMisses >= 15) return false;
+            }
+          }
+          await sleep(pollMs);
         }
         return false;
       } catch {

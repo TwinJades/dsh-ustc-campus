@@ -1789,6 +1789,18 @@ test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session 
       casPage.advance(SCHOOL_LOGIN_URL);
     }
   });
+  let locatorCalls = 0;
+  const origLocator = casPage.locator.bind(casPage);
+  casPage.locator = (selector) => {
+    locatorCalls += 1;
+    if (locatorCalls === 1) {
+      return {
+        count: async () => 0,
+        first() { return this; }
+      };
+    }
+    return origLocator(selector);
+  };
   const baseReq = mockRequest();
   const context = fakeContext({
     request: {
