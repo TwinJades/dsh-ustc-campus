@@ -332,10 +332,12 @@ function parseAssignments(html, courseId) {
     const card = parentList.length ? parentList : $(anchor).closest('div');
     const lines = cardText($, card.length ? card : $(anchor));
     const description = lines.join('\n').slice(0, MAX_DESCRIPTION_CHARS);
+    const hasDateTime = (line) => /\d{1,4}[-/年.]\d{1,2}|\d{1,2}:\d{2}/.test(line);
     const dueLines = lines
-      .filter((line) => /截止|到期|提交时间|due\b|deadline\b/i.test(line))
+      .filter((line) => /截止|到期|提交时间|提交时限|最后提交|完成时间|due\b|deadline\b/i.test(line))
+      .sort((a, b) => Number(hasDateTime(b)) - Number(hasDateTime(a)))
       .map((line) => line.slice(0, 300))
-      .slice(0, 3);
+      .slice(0, 4);
     assignments.push({
       courseId,
       contentId,
@@ -405,6 +407,9 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
         const target = reviewUrl(item, courseId, item.contentId);
         const page = await fetchPage(context, target, { timeout: HISTORY_TIMEOUT_MS });
         const review = parseReview(page.text, { includeAttachmentNames: false, assignment: item });
+        const mergedDueText = [...(review.dueText ?? []), ...item.dueText]
+          .filter((line, idx, arr) => line && arr.indexOf(line) === idx)
+          .slice(0, 4);
         listed[i] = {
           ...item,
           pageKind: review.pageKind,
@@ -413,8 +418,8 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
           attemptTimeText: review.attemptTimeText ?? null,
           attachmentCount: review.attachmentCount ?? 0,
           lateLabelPresent: Boolean(review.lateLabelPresent),
-          dueText: item.dueTextAvailable ? item.dueText : (review.dueText ?? []),
-          dueTextAvailable: item.dueTextAvailable || Boolean(review.dueTextAvailable),
+          dueText: mergedDueText,
+          dueTextAvailable: mergedDueText.length > 0,
           dueAt: review.dueAt ?? null
         };
       } catch (error) {
@@ -565,6 +570,7 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
     submissionState: attempt.length ? 'historical_attempt_present' : 'unknown',
     dueText: due,
     dueTextAvailable: due.length > 0,
+    dueAt: deadline(due[0] ?? ''),
     attemptScope: 'currently_displayed_attempt',
     attemptTimeText: date.length ? cleanText(date.text(), 200) : null,
     lateLabelPresent: /逾期|迟交|\blate\b/i.test(labelText),

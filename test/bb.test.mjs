@@ -557,3 +557,46 @@ test('submitDirect reads local file paths and submits directly with official rec
   assert.equal(fake.sim.posts, 1);
   assert.equal(fake.sim.files[0].name, 'synthetic.pdf');
 });
+
+test('listAssignments prioritizes date/time deadline lines over generic closing notes and history parses dueAt', async () => {
+  const htmlRes = (html) => ({
+    status: () => 200,
+    ok: () => true,
+    headers: () => ({ 'content-type': 'text/html; charset=utf-8' }),
+    text: async () => html
+  });
+  const courseUrl = `https://www.bb.ustc.edu.cn/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}`;
+  const listPath = `/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&content_id=_9_1`;
+  const hwPath = `/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=_88_1&mode=view&group_id=`;
+  const context = {
+    async newPage() { throw new Error('must not open browser page'); },
+    request: {
+      async get(rawUrl) {
+        const u = new URL(rawUrl, 'https://www.bb.ustc.edu.cn');
+        const target = `${u.pathname}${u.search}`;
+        if (rawUrl === courseUrl) {
+          return htmlRes(`<div id="courseMenuPalette_contents"><a href="${listPath}">作业</a></div>`);
+        }
+        if (target === listPath) {
+          return htmlRes(`<ul><li>
+            <a href="${hwPath}">HW-4</a>
+            <p>提交通道关闭后不再接受任何提交（不设补交）。</p>
+            <p>2026/12/07（周一）05:00 （24 小时制）是本次作业的最后提交时限。</p>
+          </li></ul>`);
+        }
+        if (u.pathname === '/webapps/assignment/uploadAssignment') {
+          return htmlRes(`<html><body><h1 id="pageTitleHeader">复查提交历史记录：HW-4</h1>
+            <div id="assignmentInfo"><h3>截止日期</h3><p>2026年12月7日 上午5:00</p></div>
+            <h3 id="currentAttempt_label"><span class="mainLabel">已完成</span><span class="dateStamp">26-12-3 上午10:00</span></h3>
+            <ul id="currentAttempt_submissionList"></ul></body></html>`);
+        }
+        return htmlRes('not found');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: async (cb) => cb(context) });
+  const checked = await bb.listAssignments({ courseId: COURSE, checkStatus: true });
+  assert.equal(checked.assignments.length, 1);
+  assert.match(checked.assignments[0].dueText[0], /2026/);
+  assert.equal(checked.assignments[0].dueAt, '2026-12-07T05:00:00+08:00');
+});

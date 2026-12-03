@@ -733,20 +733,20 @@ export function formatEnrollmentRatio(enrolledCount, capacity) {
   return `${enrolledCount}/未知`;
 }
 
-export function deriveCancelPolicy(record) {
+export function deriveCancelPolicy(record, { enrolledRow = null } = {}) {
   if (!record || typeof record !== 'object') {
-    return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，无法确认是否允许取消报名' };
+    return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，暂无法确定是否可取消报名' };
   }
   if (String(record.examineStatus) === '-3') {
-    return { cancelAllowed: false, cancelRuleNote: '该项目已异常结项/终止，不可取消报名' };
+    return { cancelAllowed: false, cancelRuleNote: '该项目已终止，不可取消报名' };
   }
-  if (String(record.cancelSign) === '0') {
+  if (Number(record.signInfo) === 1) {
     return { cancelAllowed: false, cancelRuleNote: '该项目设置为不可取消报名' };
   }
-  if (Number(record.signInfo) === 1 && Number(record.applyStatus) === 28) {
-    return { cancelAllowed: false, cancelRuleNote: '该项目已截止且不可取消报名' };
+  if (enrolledRow && String(enrolledRow.cancelSign) === '0') {
+    return { cancelAllowed: false, cancelRuleNote: '当前不可取消报名（可能已过可取消时间）' };
   }
-  return { cancelAllowed: true, cancelRuleNote: '可在官方「已参与项目」页面或通过确认式取消工具取消报名' };
+  return { cancelAllowed: true, cancelRuleNote: '可取消报名' };
 }
 
 function deriveCheckInInfo(record) {
@@ -781,6 +781,10 @@ function mapActivitySummary(record) {
   const unlimited = rawCapacity === 0;
   const capacity = unlimited ? null : rawCapacity;
   const enrolledCount = intOrNull(record.applyNum);
+  const isSeries = String(record.itemCategory) === '1';
+  const enrollmentRatio = isSeries && rawCapacity === null
+    ? '系列活动（看子场次）'
+    : formatEnrollmentRatio(enrolledCount, rawCapacity);
   return {
     id,
     title,
@@ -797,12 +801,12 @@ function mapActivitySummary(record) {
     capacity,
     unlimited,
     enrolledCount,
-    enrollmentRatio: formatEnrollmentRatio(enrolledCount, rawCapacity),
+    enrollmentRatio,
     remainingSlots: enrolledCount !== null && capacity !== null && capacity > 0
       ? Math.max(0, capacity - enrolledCount)
       : null,
     registered: registration(record),
-    isSeries: String(record.itemCategory) === '1',
+    isSeries,
     marathon: Number(record.marathon) === 1,
     needSignInfo: String(record.needSignInfo) === '1'
   };
@@ -1064,12 +1068,17 @@ export async function readYouthCredits({
     attendanceState = attendance.length > 0 ? 'ok' : 'empty';
   }
 
+  const totalHours = Math.round(Object.values(moduleHours).reduce((sum, val) => sum + val, 0) * 100) / 100;
+  const averageRating = numberOrNull(summaryRes.value.sumScore);
   return {
     state: 'ok',
-    sumScore: numberOrNull(summaryRes.value.sumScore),
+    totalHours,
+    averageRatingOutOf5: averageRating,
+    sumScore: averageRating,
+    ratingNote: 'sumScore / averageRatingOutOf5 为五育星级评分均值（满分 5 分），总学时见 totalHours，各模块学时与评分见 moduleHours / moduleScores。',
     moduleHours,
     moduleScores,
-    moduleActivities,
+    ...(Object.keys(moduleActivities).length > 0 ? { moduleActivities } : {}),
     creditItems: creditItems.slice(0, 100),
     creditItemsTruncated: creditItems.length > 100,
     attendanceState,

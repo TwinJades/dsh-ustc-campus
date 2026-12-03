@@ -307,7 +307,7 @@ export function createYouthActions({
       if (!stateRes.ownFound && reg !== true) {
         return { kind: 'blocked', state: 'not_enrolled', message: '当前账号未报名该活动，无需取消。' };
       }
-      const policy = deriveCancelPolicy(stateRes.detail);
+      const policy = deriveCancelPolicy(stateRes.detail, { enrolledRow: stateRes.ownRecord });
       if (!policy.cancelAllowed) {
         return { kind: 'blocked', state: 'not_cancellable', message: policy.cancelRuleNote };
       }

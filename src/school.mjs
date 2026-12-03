@@ -528,10 +528,24 @@ export function createSchool({
   let verifyContext = null;
   let live = null;
   let reading = Promise.resolve();
+  let activeReaders = 0;
+  const readerWaiters = [];
+  let draining = null;
   let loggingOut = null;
   let autoStarting = false;
   let autoTask = null;
   let autoWanted = false;
+
+  function releaseReaderWaiters() {
+    if (activeReaders === 0) {
+      while (readerWaiters.length) readerWaiters.shift()();
+    }
+  }
+
+  function waitForReaders() {
+    if (activeReaders === 0) return Promise.resolve();
+    return new Promise((resolve) => readerWaiters.push(resolve));
+  }
 
   function serialized(task) {
     const run = reading.then(task, task);
@@ -542,7 +556,19 @@ export function createSchool({
   async function dropLive() {
     const current = live;
     live = null;
-    if (current) await closeQuietly(current.context);
+    if (!current) return;
+    let finishDrain;
+    const prevDrain = draining;
+    const nextDrain = new Promise((resolve) => { finishDrain = resolve; });
+    draining = nextDrain;
+    try {
+      if (prevDrain) await prevDrain;
+      await waitForReaders();
+      await closeQuietly(current.context);
+    } finally {
+      if (draining === nextDrain) draining = null;
+      finishDrain();
+    }
   }
 
   function loadRecord() {
@@ -1825,6 +1851,7 @@ export function createSchool({
     closed = true;
     autoWanted = false;
     if (activeLogin) activeLogin.stopped = true;
+    await waitForReaders();
     const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
     startingContext = null;
     activeLogin = null;
@@ -1850,12 +1877,20 @@ export function createSchool({
 
   async function withSchoolContext(operation) {
     if (!live && !closed && !loggingOut && record?.state === 'connected') await summary();
-    return serialized(async () => {
-      if (closed || loggingOut || !live || !contextUsable(live.context)) {
-        const error = new Error('请先登录学校账号'); error.code = 'SCHOOL_NOT_CONNECTED'; throw error;
-      }
-      return operation(live.context);
-    });
+    while (draining && !closed && !loggingOut) await draining;
+    if (closed || loggingOut || !live || !contextUsable(live.context)) {
+      const error = new Error('请先登录学校账号');
+      error.code = 'SCHOOL_NOT_CONNECTED';
+      throw error;
+    }
+    const context = live.context;
+    activeReaders += 1;
+    try {
+      return await operation(context);
+    } finally {
+      activeReaders -= 1;
+      releaseReaderWaiters();
+    }
   }
 
   return {

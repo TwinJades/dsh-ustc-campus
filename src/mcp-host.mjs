@@ -36,8 +36,8 @@ import { libraryPlanLink } from './result-links.mjs';
 
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
-const IPC_TIMEOUT_MS = 65_000;
-const SUMMARY_TIMEOUT_MS = 18_000;
+const IPC_TIMEOUT_MS = 70_000;
+const SUMMARY_TIMEOUT_MS = 45_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_COUNT = 1_000_000;
 const RANGE_LIMIT_DAYS = 31;
@@ -175,8 +175,12 @@ function tokenMatches(expected, actual) {
 
 function withTimeout(promise, ms) {
   let timer;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(undefined), ms);
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = publicError('请求超时，请稍后重试。');
+      error.code = 'IPC_TIMEOUT';
+      reject(error);
+    }, ms);
     timer.unref?.();
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
@@ -806,7 +810,7 @@ export async function createCampusPipe({ handlers } = {}) {
         );
       } catch (error) {
         if (request.op === 'school-status') {
-          reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: 'error' }) });
+          reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: error?.code === 'IPC_TIMEOUT' ? 'unavailable' : 'error' }) });
           return;
         }
         const message = error instanceof BbError || error instanceof GradesError || error instanceof ExamsError ? error.message

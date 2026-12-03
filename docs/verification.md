@@ -1,5 +1,14 @@
 # 验证记录
 
+# v0.2.11 本地构建与验证（Windows）
+
+- **青春科大修复与字段清晰化**：
+  - 修复 `deriveCancelPolicy` 误判：对齐官方页面逻辑，以 `signInfo === 1` 判定活动「不可取消报名」；未报名列表/详情页 `cancelSign: '0'` 不再拦截尚未报名的活动，仅在实际已报名记录存在 `cancelSign === '0'` 时判定不可取消。
+  - 澄清五育学时汇总字段：补全总学时 `totalHours` 与明确说明 `sumScore` / `averageRatingOutOf5` 为五育星级评分均值（满分 5 分）；`moduleActivities` 为空时省略；系列活动展示为 `系列活动（看子场次）`。
+- **并发学校会话与超时错误处理**：`school.mjs` 的 `withSchoolContext` 改为并发安全共享读（并在 `dropLive`/`close` 时优雅等待在途读完成），解除多工具并发相互阻塞；`mcp-host.mjs` 与 `mcp.mjs` 延长请求超时并将超时/空结果统一为显式报错提示，消除并发偶发吐裸 `null` 或残缺空壳问题。
+- **Blackboard 截止时间提取**：`parseAssignments` 优先提取含真实日期/时间的截止语句，合并详情页 `dueText` 并保留助教描述中的时限说明，历史记录补全 `dueAt` 解析。
+- **构建与测试**：`npm run build`、`npm run test:campus`（`312` 项测试：`311` 项通过、`0` 项失败、`1` 项非 Windows 跳过）、`npm run smoke:upstreams`（全部 `9` 个公开资讯源与也西书架 `001046`）、文案套话审计（`0` 命中）全部通过；打包生成 `delivery/dsh-ustc-campus-0.2.11.tgz`，随后直接安装至用户默认 `desktop` 配置并于用户默认工作区进行真账号对话实测。
+
 # v0.2.10 本地构建与验证（Windows）
 
 - **登录引导统一**：Blackboard、青春科大、西区/高新图书馆、成绩与考试在未登录时统一返回结构化未登录状态与引导文案（指向左侧「校园」页右上角登录），附对应官网复查链接，不再直接抛底层会话异常或出现误导的「请核对官网记录」。

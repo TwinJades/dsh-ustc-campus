@@ -1058,3 +1058,15 @@ test('bb_list_courses returns structured not_connected with login review link wh
   assert.match(res.message, /登录学校账号/);
   assert.match(res.review.url, /bb\.ustc\.edu\.cn/);
 });
+
+test('host tools return an explicit error instead of emitting bare null when upstream returns null', async (t) => {
+  const entry = await registrationFor(t, async () => null, {
+    libraryBooking: {
+      reservations: async () => null
+    }
+  });
+  const client = await connect(t, entry);
+  const res = await client.callTool({ name: 'library_my_reservations', arguments: { date: '2026-12-04' } });
+  assert.equal(res.isError, true);
+  assert.doesNotMatch(res.content[0].text, /^null$/);
+});

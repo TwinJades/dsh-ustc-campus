@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import {
   createYouth,
+  deriveCancelPolicy,
   formatEnrollmentRatio,
   readEnrolled,
   YOUTH_SERVICE
@@ -735,6 +736,7 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         id: 'no_cancel',
         itemName: '不可取消活动',
         applyStatus: 26,
+        signInfo: 1,
         cancelSign: '0',
         examineStatus: 10,
         itemCategory: '0'
@@ -889,11 +891,20 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
 
   const series = await youth.getActivityDetail({ itemId: 'series_parent' });
   assert.equal(series.isSeries, true);
+  assert.equal(series.enrollmentRatio, '系列活动（看子场次）');
   assert.equal(series.children.length, 1);
+
+  assert.equal(deriveCancelPolicy({ signInfo: 0, cancelSign: '0', examineStatus: 10 }).cancelAllowed, true);
+  assert.equal(deriveCancelPolicy({ signInfo: 1, examineStatus: 10 }).cancelAllowed, false);
+  assert.equal(deriveCancelPolicy({ signInfo: 0, examineStatus: 10 }, { enrolledRow: { cancelSign: '0' } }).cancelAllowed, false);
 
   const credits = await youth.readCredits();
   assert.equal(credits.state, 'ok');
   assert.equal(credits.sumScore, 6.5);
+  assert.equal(credits.averageRatingOutOf5, 6.5);
+  assert.equal(credits.totalHours, 6.5);
+  assert.match(credits.ratingNote, /满分 5 分/);
+  assert.equal(credits.moduleActivities['智'], 2);
   assert.equal(credits.moduleHours['智'], 2);
   assert.equal(credits.creditItems.length, 2);
   assert.equal(credits.attendanceRecords[0].conversionStatus, '已转化');

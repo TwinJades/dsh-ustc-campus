@@ -1746,3 +1746,33 @@ test('saving a different account clears old cookies without deleting the profile
   assert.equal(vault.state.value.username, 'PB_NEW');
   await school.close();
 });
+
+test('withSchoolContext allows concurrent readers without serial deadlock', async (t) => {
+  const dir = tempDir(t);
+  const page = fakePage();
+  const context = fakeContext({ page, request: mockRequest() });
+  const launcher = makeLauncher({ context: () => context });
+  const school = createSchool({ dir, launcher, vault: fakeVault() });
+
+  await school.login({ manual: true });
+  page.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+
+  let markSecondStarted;
+  const secondStarted = new Promise((resolve) => { markSecondStarted = resolve; });
+  let bothOverlapped = false;
+
+  const first = school.withSchoolContext(async () => {
+    await secondStarted;
+    bothOverlapped = true;
+    return 'one';
+  });
+  const second = school.withSchoolContext(async () => {
+    markSecondStarted();
+    return 'two';
+  });
+
+  assert.deepEqual(await Promise.all([first, second]), ['one', 'two']);
+  assert.equal(bothOverlapped, true);
+  await school.close();
+});

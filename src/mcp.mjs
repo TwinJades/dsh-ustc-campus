@@ -31,7 +31,7 @@ import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_L
 const SERVER_NAME = 'dsh-ustc-campus-mcp';
 const SERVER_VERSION = '0.3.0';
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
-const IPC_TIMEOUT_MS = 24_000;
+const IPC_TIMEOUT_MS = 50_000;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
 const MAX_COUNT = 1_000_000;
 const RANGE_LIMIT_DAYS = 31;
@@ -213,8 +213,8 @@ function requestHost(op, args = {}) {
     }
 
     socket.setEncoding('utf8');
-    const timeoutMs = op === 'bb-submit' ? 62_000 : IPC_TIMEOUT_MS;
-    timer = setTimeout(() => finish({ ok: false, code: 'unavailable' }), timeoutMs);
+    const timeoutMs = op === 'bb-submit' ? 65_000 : IPC_TIMEOUT_MS;
+    timer = setTimeout(() => finish({ ok: false, code: 'unavailable', message: '请求超时，请稍后重试。' }), timeoutMs);
     timer.unref?.();
 
     socket.on('connect', () => {
@@ -766,6 +766,7 @@ function registerTools(server) {
     const reply=await requestHost(op,args);
     const review=reviews[op];
     if(!reply.ok) return errorResult(reply.message || '请求暂时未能完成，请检查网络连接或确认学校账号已登录后重试。');
+    if(reply.value==null) return errorResult('请求未返回有效数据，请稍后重试。');
     const out=transform?transform(reply.value):reply.value;
     return textResult(out,typeof review==='function'?review(reply.value):review);
   });
@@ -839,7 +840,7 @@ function registerTools(server) {
       pageSize:z.number().int().min(1).max(50).optional()
     });
     addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
-    addHostTool('youth_credits_attendance','youth-credits','查询本人二课德智体美劳各模块学时、分数、活动计数、学时明细及志愿服务签到记录。',{
+    addHostTool('youth_credits_attendance','youth-credits','查询本人二课五育总学时、各模块学时与星级评分（满分 5 分）、综合均值、学时明细及志愿服务签到记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
