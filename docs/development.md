@@ -39,7 +39,7 @@ npm pack
 - 前端通过 esbuild 打包至 `dist/client.js`，直接复用宿主提供的 React。
 - stdio MCP 子进程仅通过显式命名管道与 Host 交换归一化后的结果，不接触浏览器目录、密码或内部凭据。
 - **真账号测试规范**：开展真账号实时功能或对话体验测试时，必须先把待测包直接安装进用户日常使用的 `desktop` 配置（`dsh plugin --profile desktop add <tgz>`），并在用户日常默认工作区（`C:\Users\user\Documents\deepseek-harness-default-workspace`）下触发实测对话，使全部测试记录与工具调用过程直接保留在桌面端会话历史中方便用户回看。
-- **GitHub 与 npm 同步发布规范**：每次向 GitHub `main` 推送更新后，需同步提升 `package.json` 版本号、运行 `npm run build` 并执行 `npm publish` 更新 npm 官方包 `dsh-ustc-campus`，确保通过 npm 安装的用户可及时拿到最新版；禁止往发布包或 Release 中放入 SHA256 等校验文件。
+- **GitHub 与 npm 发布规范**：仅当包内代码、依赖或构建产物有实质变更时，才提升 `package.json` 版本号并在推送 GitHub 后同步执行 `npm publish` 更新 npm 官方包 `dsh-ustc-campus`；纯文档更新（如 README、开发说明）无需升版，也不必重复发布 npm。禁止往发布包或 Release 中放入 SHA256 等校验文件。
 - 第三方依赖许可见 [`third_party/`](../third_party/)；各校务接入现状见 [学生事务接入现状](campus-capabilities.md)，验收进度见 [验证记录](verification.md)。
 
 ## 公开数据源
