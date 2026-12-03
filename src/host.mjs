@@ -66,6 +66,7 @@ export function apply(ctx) {
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
   const youthWeeks = new Map();
+  let cachedSchoolCourseTitles = [];
   let accountEpoch = 0;
   function invalidateAccountData() {
     accountEpoch++;
@@ -74,6 +75,7 @@ export function apply(ctx) {
     schoolWeeks.clear();
     examWeeks.clear();
     youthWeeks.clear();
+    cachedSchoolCourseTitles = [];
     bbActions.clear();
     libraryApprovals.clear();
     hsLibrary.clear();
@@ -115,6 +117,10 @@ export function apply(ctx) {
     if (schoolWeeks.size >= 8) schoolWeeks.delete(schoolWeeks.keys().next().value);
     const request = school.agenda({from,through}).then(out => {
       if(out.state!=='ok' && schoolWeeks.get(key)?.request === request) schoolWeeks.delete(key);
+      if(out.state==='ok' && Array.isArray(out.entries)) {
+        const titles = out.entries.map(e => typeof e?.title === 'string' ? e.title.trim() : '').filter(Boolean);
+        if (titles.length > 0) cachedSchoolCourseTitles = [...new Set([...cachedSchoolCourseTitles, ...titles])].slice(0, 40);
+      }
       const state = school.status().state === 'pending' ? 'pending' : out.state;
       return {schoolEntries:out.entries,state,complete:out.complete};
     });
@@ -229,9 +235,13 @@ export function apply(ctx) {
     if(op==='library-booking-status') return bookingStatus(data);
     if(op==='library-booking-reservations') return reservations(data);
     if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
+    if(op==='feed') return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles });
+    if(op==='refresh') return campus.refresh({ force: data.force === true }).then(() => campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles }));
+    if(op==='feed-feedback') return campus.recordFeedFeedback(data);
+    if(op==='feed-profile') return campus.feedProfile();
     return dispatch(campus,school,op,data);
   }
-  ctx.provide('ustcCampus', campus);
+  ctx.provide('ustcCampus', { ...campus, cachedCourseTitles: () => [...cachedSchoolCourseTitles] });
   ctx.provide('ustcSchool', school);
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
     confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal])),

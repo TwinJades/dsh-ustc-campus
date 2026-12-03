@@ -7,6 +7,22 @@ import {
   sanitizeText,
   shanghaiEpoch
 } from './public-fetch.mjs';
+import { createRecommender } from './recommender.mjs';
+
+export const FEED_CATEGORY_LABELS = Object.freeze({
+  campus: '学校要闻与综合公告',
+  academic: '本科教务与考试',
+  research: '科研进展与成果',
+  student: '学工资助与学生事务',
+  activity: '团学文化与第二课堂',
+  lecture: '学术讲座与图书馆培训',
+  tech: '开源社区与技术活动',
+  service: '校园网络、医疗、财务与安保',
+  exchange: '国际交流与校际访学',
+  college: '学院通知与学部动态'
+});
+
+export const FEED_CATEGORIES = Object.freeze(Object.keys(FEED_CATEGORY_LABELS));
 
 /**
  * Fixed public sources.  No caller-supplied URL is ever fetched.
@@ -20,6 +36,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'news',
     label: '中国科大新闻网',
     kind: 'news',
+    category: 'campus',
     parser: 'news',
     url: 'https://news.ustc.edu.cn/xwbl.htm',
     origin: 'https://news.ustc.edu.cn/',
@@ -29,6 +46,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'teach',
     label: '教务处教学通知',
     kind: 'notice',
+    category: 'academic',
     parser: 'list',
     url: 'https://www.teach.ustc.edu.cn/category/notice/notice-teaching',
     origin: 'https://www.teach.ustc.edu.cn/',
@@ -38,6 +56,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'teach-exam',
     label: '教务处考试通知',
     kind: 'notice',
+    category: 'academic',
     parser: 'list',
     url: 'https://www.teach.ustc.edu.cn/category/notice/notice-exam',
     origin: 'https://www.teach.ustc.edu.cn/',
@@ -47,6 +66,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'ustc',
     label: '科大通知公告',
     kind: 'notice',
+    category: 'campus',
     parser: 'ustc-notice',
     url: 'https://www.ustc.edu.cn/tzgg.htm',
     origin: 'https://www.ustc.edu.cn/',
@@ -56,6 +76,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'youth',
     label: '校团委通知公告',
     kind: 'notice',
+    category: 'activity',
     parser: 'list',
     url: 'https://young.ustc.edu.cn/15063/list.htm',
     origin: 'https://young.ustc.edu.cn/',
@@ -65,6 +86,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'stuhome',
     label: '学工动态',
     kind: 'news',
+    category: 'student',
     parser: 'list',
     url: 'https://stuhome.ustc.edu.cn/2315/list.htm',
     origin: 'https://stuhome.ustc.edu.cn/',
@@ -74,6 +96,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'library',
     label: '图书馆服务公告',
     kind: 'news',
+    category: 'service',
     parser: 'list',
     url: 'https://lib.ustc.edu.cn/category/%E6%9C%8D%E5%8A%A1%E5%85%AC%E5%91%8A/',
     origin: 'https://lib.ustc.edu.cn/',
@@ -83,6 +106,7 @@ export const FEED_SOURCES = Object.freeze({
     id: 'library-lecture',
     label: '图书馆讲座培训',
     kind: 'event',
+    category: 'lecture',
     parser: 'library-lecture',
     url: 'https://lib.ustc.edu.cn/category/%E8%AE%B2%E5%BA%A7%E5%9F%B9%E8%AE%AD/',
     origin: 'https://lib.ustc.edu.cn/',
@@ -92,39 +116,213 @@ export const FEED_SOURCES = Object.freeze({
     id: 'lug',
     label: 'USTC LUG 活动',
     kind: 'event',
+    category: 'tech',
     parser: 'lug',
     url: 'https://lug.ustc.edu.cn/wiki/lug/events/',
     origin: 'https://lug.ustc.edu.cn/',
     hosts: Object.freeze(['lug.ustc.edu.cn'])
+  }),
+  'news-research': Object.freeze({
+    id: 'news-research',
+    label: '中国科大科研进展',
+    kind: 'news',
+    category: 'research',
+    parser: 'news',
+    url: 'https://news.ustc.edu.cn/kyjz.htm',
+    origin: 'https://news.ustc.edu.cn/',
+    hosts: Object.freeze(['news.ustc.edu.cn'])
+  }),
+  'teach-exchange': Object.freeze({
+    id: 'teach-exchange',
+    label: '教务处交流交换',
+    kind: 'notice',
+    category: 'exchange',
+    parser: 'list',
+    url: 'https://www.teach.ustc.edu.cn/category/notice/notice-exchange',
+    origin: 'https://www.teach.ustc.edu.cn/',
+    hosts: Object.freeze(['www.teach.ustc.edu.cn', 'teach.ustc.edu.cn'])
+  }),
+  'teach-info': Object.freeze({
+    id: 'teach-info',
+    label: '教务处信息通知',
+    kind: 'notice',
+    category: 'academic',
+    parser: 'list',
+    url: 'https://www.teach.ustc.edu.cn/category/notice/notice-info',
+    origin: 'https://www.teach.ustc.edu.cn/',
+    hosts: Object.freeze(['www.teach.ustc.edu.cn', 'teach.ustc.edu.cn'])
+  }),
+  'stuhome-notice': Object.freeze({
+    id: 'stuhome-notice',
+    label: '学工部最新通知',
+    kind: 'notice',
+    category: 'student',
+    parser: 'list',
+    url: 'https://stuhome.ustc.edu.cn/2316/list.htm',
+    origin: 'https://stuhome.ustc.edu.cn/',
+    hosts: Object.freeze(['stuhome.ustc.edu.cn'])
+  }),
+  'youth-news': Object.freeze({
+    id: 'youth-news',
+    label: '校团委校园要闻',
+    kind: 'news',
+    category: 'activity',
+    parser: 'list',
+    url: 'https://young.ustc.edu.cn/15062/list.htm',
+    origin: 'https://young.ustc.edu.cn/',
+    hosts: Object.freeze(['young.ustc.edu.cn'])
+  }),
+  ustcnet: Object.freeze({
+    id: 'ustcnet',
+    label: '网络信息中心公告',
+    kind: 'notice',
+    category: 'service',
+    parser: 'list',
+    url: 'https://ustcnet.ustc.edu.cn/33415/list.htm',
+    origin: 'https://ustcnet.ustc.edu.cn/',
+    hosts: Object.freeze(['ustcnet.ustc.edu.cn'])
+  }),
+  bwc: Object.freeze({
+    id: 'bwc',
+    label: '保卫与校园管理处公告',
+    kind: 'notice',
+    category: 'service',
+    parser: 'list',
+    url: 'https://bwc.ustc.edu.cn/5668/list.htm',
+    origin: 'https://bwc.ustc.edu.cn/',
+    hosts: Object.freeze(['bwc.ustc.edu.cn'])
+  }),
+  hospital: Object.freeze({
+    id: 'hospital',
+    label: '校医院信息公告',
+    kind: 'notice',
+    category: 'service',
+    parser: 'list',
+    url: 'https://hospital.ustc.edu.cn/xxgg/list.htm',
+    origin: 'https://hospital.ustc.edu.cn/',
+    hosts: Object.freeze(['hospital.ustc.edu.cn'])
+  }),
+  finance: Object.freeze({
+    id: 'finance',
+    label: '财务处通知公告',
+    kind: 'notice',
+    category: 'service',
+    parser: 'list',
+    url: 'https://finance.ustc.edu.cn/tzgg/list.htm',
+    origin: 'https://finance.ustc.edu.cn/',
+    hosts: Object.freeze(['finance.ustc.edu.cn'])
+  }),
+  oic: Object.freeze({
+    id: 'oic',
+    label: '国际合作与交流部通知',
+    kind: 'notice',
+    category: 'exchange',
+    parser: 'list',
+    url: 'https://oic.ustc.edu.cn/news-category/information/',
+    origin: 'https://oic.ustc.edu.cn/',
+    hosts: Object.freeze(['oic.ustc.edu.cn'])
+  }),
+  'lug-news': Object.freeze({
+    id: 'lug-news',
+    label: 'USTC LUG 新闻与预告',
+    kind: 'news',
+    category: 'tech',
+    parser: 'list',
+    url: 'https://lug.ustc.edu.cn/news/',
+    origin: 'https://lug.ustc.edu.cn/',
+    hosts: Object.freeze(['lug.ustc.edu.cn'])
+  }),
+  sgy: Object.freeze({
+    id: 'sgy',
+    label: '少年班学院通知公告',
+    kind: 'notice',
+    category: 'college',
+    collegeTags: Object.freeze(['少院', '少年班']),
+    parser: 'sgy',
+    url: 'https://sgy.ustc.edu.cn/37821/list.htm',
+    origin: 'https://sgy.ustc.edu.cn/',
+    hosts: Object.freeze(['sgy.ustc.edu.cn'])
+  }),
+  saids: Object.freeze({
+    id: 'saids',
+    label: '人工智能与数据科学学院公告',
+    kind: 'notice',
+    category: 'college',
+    collegeTags: Object.freeze(['人工智能', '数据科学', 'AI', '机器学习', '深度学习']),
+    parser: 'list',
+    url: 'https://saids.ustc.edu.cn/15435/list.htm',
+    origin: 'https://saids.ustc.edu.cn/',
+    hosts: Object.freeze(['saids.ustc.edu.cn'])
+  }),
+  cybersec: Object.freeze({
+    id: 'cybersec',
+    label: '网络空间安全学院公告',
+    kind: 'notice',
+    category: 'college',
+    collegeTags: Object.freeze(['网安', '网络安全', '信息安全', '密码']),
+    parser: 'list',
+    url: 'https://cybersec.ustc.edu.cn/tzgg_23826/list.htm',
+    origin: 'https://cybersec.ustc.edu.cn/',
+    hosts: Object.freeze(['cybersec.ustc.edu.cn'])
+  }),
+  'cs-dynamic': Object.freeze({
+    id: 'cs-dynamic',
+    label: '计算机学院动态公告',
+    kind: 'notice',
+    category: 'college',
+    collegeTags: Object.freeze(['计算机', '软件', '系统', '算法', '编译', '操作系统']),
+    parser: 'list',
+    url: 'https://cs.ustc.edu.cn/20159/list.htm',
+    origin: 'https://cs.ustc.edu.cn/',
+    hosts: Object.freeze(['cs.ustc.edu.cn'])
+  }),
+  sist: Object.freeze({
+    id: 'sist',
+    label: '信息科学技术学院通知公告',
+    kind: 'notice',
+    category: 'college',
+    collegeTags: Object.freeze(['信息', '电子', '通信', '信号', '自动化', '电路', '微电子']),
+    parser: 'list',
+    url: 'https://sist.ustc.edu.cn/5142/list.htm',
+    origin: 'https://sist.ustc.edu.cn/',
+    hosts: Object.freeze(['sist.ustc.edu.cn'])
   })
+});
+
+const TEACH_SELECTORS = Object.freeze({
+  rows: 'ul.article-list > li',
+  link: 'span.post a[href]',
+  title: 'span.post a',
+  date: 'span.date'
+});
+
+const STUHOME_SELECTORS = Object.freeze({
+  rows: 'ul.news_list > li',
+  link: 'span.news_title a[href]',
+  title: 'span.news_title a',
+  date: 'span.news_meta'
+});
+
+const YOUTH_SELECTORS = Object.freeze({
+  rows: 'ul.text-ul > li',
+  link: 'a[href][title]',
+  title: 'a[href][title]',
+  date: 'i'
 });
 
 /** Explicit DOM selectors for the shared list parser. */
 const SOURCE_SELECTORS = Object.freeze({
-  teach: Object.freeze({
-    rows: 'ul.article-list > li',
-    link: 'span.post a[href]',
-    title: 'span.post a',
-    date: 'span.date'
-  }),
-  'teach-exam': Object.freeze({
-    rows: 'ul.article-list > li',
-    link: 'span.post a[href]',
-    title: 'span.post a',
-    date: 'span.date'
-  }),
-  stuhome: Object.freeze({
-    rows: 'ul.news_list > li',
-    link: 'span.news_title a[href]',
-    title: 'span.news_title a',
-    date: 'span.news_meta'
-  }),
-  youth: Object.freeze({
-    rows: 'ul.text-ul > li',
-    link: 'a[href][title]',
-    title: 'a[href][title]',
-    date: 'i'
-  }),
+  teach: TEACH_SELECTORS,
+  'teach-exam': TEACH_SELECTORS,
+  'teach-exchange': TEACH_SELECTORS,
+  'teach-info': TEACH_SELECTORS,
+  stuhome: STUHOME_SELECTORS,
+  'stuhome-notice': STUHOME_SELECTORS,
+  ustcnet: STUHOME_SELECTORS,
+  finance: STUHOME_SELECTORS,
+  'cs-dynamic': STUHOME_SELECTORS,
+  youth: YOUTH_SELECTORS,
+  'youth-news': YOUTH_SELECTORS,
   library: Object.freeze({
     rows: 'ul.lists > li',
     link: 'a.item[href]',
@@ -136,6 +334,50 @@ const SOURCE_SELECTORS = Object.freeze({
     link: 'a.item[href]',
     title: 'p',
     date: 'span.date'
+  }),
+  bwc: Object.freeze({
+    rows: 'div.jzlb',
+    link: 'a[href]',
+    title: 'a[href]',
+    date: 'div.sj, span, .time'
+  }),
+  hospital: Object.freeze({
+    rows: 'ul.list > li',
+    link: 'a[href]',
+    title: 'a[href]',
+    date: 'span, .time, .date'
+  }),
+  oic: Object.freeze({
+    rows: 'article',
+    link: 'a[href]',
+    title: 'h2, h3, a[href]',
+    date: 'time, .date, .meta',
+    preferTitleNode: true
+  }),
+  'lug-news': Object.freeze({
+    rows: 'article.archive__item',
+    link: 'h2 a[href]',
+    title: 'h2 a',
+    date: 'time, p.page__meta'
+  }),
+  saids: Object.freeze({
+    rows: 'ul.wp_article_list > li',
+    link: 'a[href]',
+    title: 'a[href]',
+    date: 'span.Article_PublishDate, span.news_meta'
+  }),
+  cybersec: Object.freeze({
+    rows: 'li.cle',
+    link: 'a[href]',
+    title: 'div.text',
+    date: 'div.time',
+    preferTitleNode: true
+  }),
+  sist: Object.freeze({
+    rows: 'div.card',
+    link: 'h5 a[href]',
+    title: 'h5 a[href]',
+    date: '.card-footer, .text-muted, small, span'
   })
 });
 
@@ -406,7 +648,7 @@ function loadCache(read) {
   return cache;
 }
 
-function parseNewsHtml(html) {
+function parseNewsHtml(html, source = FEED_SOURCES.news) {
   const $ = load(String(html ?? ''));
   let rows = $('ul.info-list').first().children('li').toArray();
   if (rows.length === 0) rows = $('ul.info-list li').toArray();
@@ -423,18 +665,18 @@ function parseNewsHtml(html) {
     if (!title) continue;
 
     const href = String(link.attr('href') ?? '').trim();
-    const url = href.startsWith('#') ? null : sourceItemUrl(href, FEED_SOURCES.news);
+    const url = href.startsWith('#') ? null : sourceItemUrl(href, source);
     const rawDate = element.find('.date').first().text();
     const dateInfo = datePartsFromText(rawDate);
     const date = dateInfo?.date ?? (sanitizeText(rawDate, 40) || null);
 
-    const id = makeItemId('news', url, `${date ?? ''}|${title}`);
+    const id = makeItemId(source.id, url, `${date ?? ''}|${title}`);
     if (seen.has(id)) continue;
     seen.add(id);
 
     items.push({
       id,
-      source: 'news',
+      source: source.id,
       title,
       url,
       date,
@@ -545,14 +787,78 @@ function parseNoticeList(html, source, nowMs) {
     if (link.length === 0) continue;
 
     const titleNode = selectors.title ? element.find(selectors.title).first() : link;
-    const title = sanitizeText(
-      link.attr('title') || titleNode.text() || link.text(),
-      500
-    );
+    const primaryTitle = selectors.preferTitleNode
+      ? (titleNode.attr('title') || titleNode.text() || link.attr('title') || link.text())
+      : (link.attr('title') || titleNode.text() || link.text());
+    const title = sanitizeText(primaryTitle, 500);
     if (!title) continue;
 
-    const dateRaw = sanitizeText(element.find(selectors.date).first().text(), 80);
-    const dateInfo = datePartsFromText(dateRaw) ?? monthDayDate(dateRaw, nowMs);
+    let dateInfo = null;
+    for (const dateEl of element.find(selectors.date).toArray()) {
+      const dateRaw = sanitizeText($(dateEl).text(), 80);
+      dateInfo = datePartsFromText(dateRaw) ?? monthDayDate(dateRaw, nowMs);
+      if (dateInfo) break;
+    }
+    if (!dateInfo) {
+      const fallbackRaw = sanitizeText(element.text(), 240);
+      dateInfo = datePartsFromText(fallbackRaw);
+    }
+    if (!dateInfo) continue;
+
+    const href = String(link.attr('href') ?? '').trim();
+    const url = href && !href.startsWith('#') ? sourceItemUrl(href, source) : null;
+
+    const id = makeItemId(source.id, url, `${dateInfo.date}|${title}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    items.push({
+      id,
+      source: source.id,
+      title,
+      url,
+      date: dateInfo.date,
+      time: null,
+      location: null,
+      start: null,
+      end: null,
+      secondClassroom: false,
+      reason: '',
+      past: false
+    });
+    if (items.length >= MAX_ITEMS_PER_SOURCE) break;
+  }
+  return items;
+}
+
+function parseSgyNoticeHtml(html, source) {
+  const $ = load(String(html ?? ''));
+  const rows = $('ul.notice_list > li').toArray();
+  const items = [];
+  const seen = new Set();
+
+  for (const row of rows) {
+    const element = $(row);
+    const link = element.find('a[href]').first();
+    if (link.length === 0) continue;
+
+    const titleNode = element.find('h2.ellipsis3, h2, .notice_list_font').first();
+    const title = sanitizeText(link.attr('title') || titleNode.text() || link.text(), 500);
+    if (!title) continue;
+
+    const dateParts = element
+      .find('div.notice_list_date p')
+      .toArray()
+      .map((node) => sanitizeText($(node).text(), 30))
+      .filter(Boolean);
+    let dateInfo = null;
+    if (dateParts.length >= 2) {
+      const combined = `${dateParts[1]}/${dateParts[0]}`;
+      dateInfo = datePartsFromText(combined);
+    }
+    if (!dateInfo) {
+      dateInfo = datePartsFromText(sanitizeText(element.text(), 120));
+    }
     if (!dateInfo) continue;
 
     const href = String(link.attr('href') ?? '').trim();
@@ -736,11 +1042,13 @@ async function parseLibraryLectures(html, source, nowMs, context) {
 async function parseSourceHtml(html, source, nowMs, context) {
   switch (source.parser) {
     case 'news':
-      return parseNewsHtml(html);
+      return parseNewsHtml(html, source);
     case 'lug':
       return parseLugHtml(html);
     case 'ustc-notice':
       return parseUstcNotices(html, source, nowMs);
+    case 'sgy':
+      return parseSgyNoticeHtml(html, source);
     case 'list':
       return parseNoticeList(html, source, nowMs);
     case 'library-lecture':
@@ -750,17 +1058,25 @@ async function parseSourceHtml(html, source, nowMs, context) {
   }
 }
 
-function normalizeSourceFilter(source) {
-  if (source == null || source === '' || source === 'all') return [...SOURCE_IDS];
-  const values = (Array.isArray(source) ? source : [source])
-    .flatMap((value) => String(value).split(','))
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean);
-  const selected = [];
-  for (const id of SOURCE_IDS) {
-    if (values.includes(id)) selected.push(id);
+function normalizeSourceFilter(source, category) {
+  let ids;
+  if (source == null || source === '' || source === 'all') {
+    ids = [...SOURCE_IDS];
+  } else {
+    const values = (Array.isArray(source) ? source : [source])
+      .flatMap((value) => String(value).split(','))
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean);
+    ids = SOURCE_IDS.filter((id) => values.includes(id));
   }
-  return selected;
+  if (category != null && category !== '' && category !== 'all') {
+    const cats = (Array.isArray(category) ? category : [category])
+      .flatMap((v) => String(v).split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    ids = ids.filter((id) => cats.includes(FEED_SOURCES[id].category));
+  }
+  return ids;
 }
 
 function normalizeInterests(interests) {
@@ -971,6 +1287,7 @@ function publicItem(item, interests, agenda, nowMs, coverage) {
   return {
     id: item.id,
     source: item.source,
+    category: FEED_SOURCES[item.source]?.category ?? 'campus',
     title: item.title,
     url: item.url,
     date: item.date,
@@ -992,6 +1309,28 @@ function memoryStore() {
   };
 }
 
+const REFRESH_CONCURRENCY = 6;
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      try {
+        const value = await worker(items[idx], idx);
+        results[idx] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[idx] = { status: 'rejected', reason };
+      }
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
 /**
  * createFeed({read, write, fetch, now})
  *
@@ -1008,6 +1347,7 @@ export function createFeed(options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
 
   const cache = loadCache(read);
+  let fallbackRecommender = null;
   let refreshing = null;
   let lastAttempt = 0;
   let closed = false;
@@ -1026,6 +1366,7 @@ export function createFeed(options = {}) {
     return ids.map((id) => ({
       id,
       label: FEED_SOURCES[id].label,
+      category: FEED_SOURCES[id].category,
       fetchedAt: cache.sources[id].fetchedAt ?? null,
       error: cache.sources[id].error ?? null
     }));
@@ -1053,24 +1394,22 @@ export function createFeed(options = {}) {
     lastAttempt = refreshNow;
     const signal = controller.signal;
 
-    const results = await Promise.allSettled(
-      SOURCE_IDS.map(async (id) => {
-        const source = FEED_SOURCES[id];
-        const html = await fetchText(source.url, {
-          fetch: fetchImpl,
-          allowHosts: source.hosts,
-          signal
-        });
-        const items = await parseSourceHtml(html, source, refreshNow, {
-          fetch: fetchImpl,
-          signal
-        });
-        if (items.length === 0) {
-          throw new Error('页面中没有解析到条目');
-        }
-        return { id, items };
-      })
-    );
+    const results = await mapWithConcurrency(SOURCE_IDS, REFRESH_CONCURRENCY, async (id) => {
+      const source = FEED_SOURCES[id];
+      const html = await fetchText(source.url, {
+        fetch: fetchImpl,
+        allowHosts: source.hosts,
+        signal
+      });
+      const items = await parseSourceHtml(html, source, refreshNow, {
+        fetch: fetchImpl,
+        signal
+      });
+      if (items.length === 0) {
+        throw new Error('页面中没有解析到条目');
+      }
+      return { id, items };
+    });
 
     if (closed) {
       return { sources: statuses(SOURCE_IDS), fetchedAt: latestFetchedAt(SOURCE_IDS) };
@@ -1154,8 +1493,16 @@ export function createFeed(options = {}) {
     });
   }
 
+  function getItemById(id) {
+    for (const srcId of SOURCE_IDS) {
+      const found = cache.sources[srcId].items.find((entry) => entry.id === id);
+      if (found) return found;
+    }
+    return null;
+  }
+
   function query(queryOptions = {}) {
-    const selectedIds = normalizeSourceFilter(queryOptions?.source);
+    const selectedIds = normalizeSourceFilter(queryOptions?.source, queryOptions?.category);
     maybeAutoRefresh(selectedIds);
 
     const keyword = sanitizeText(String(queryOptions?.keyword ?? ''), 120).toLowerCase();
@@ -1181,7 +1528,31 @@ export function createFeed(options = {}) {
     }
 
     const projected = items.map((item) => publicItem(item, interests, agenda, nowMs, coverage));
-    const sorted = sortItems(projected, sort, interests, agenda, nowMs);
+    let sorted;
+    if (sort === 'recommend') {
+      if (!queryOptions?.recommender && !fallbackRecommender) {
+        fallbackRecommender = createRecommender({ now });
+      }
+      const recommender = queryOptions?.recommender ?? fallbackRecommender;
+      const explicitSourceFilter = Boolean(queryOptions?.source && queryOptions.source !== 'all');
+      const explicitKeywordFilter = Boolean(keyword);
+      sorted = recommender.rank(projected, {
+        nowMs,
+        interests,
+        userContext: queryOptions?.userContext,
+        explicitSourceFilter,
+        explicitKeywordFilter,
+        dedupe: queryOptions?.dedupe !== false,
+        getSourceMeta: (id) => FEED_SOURCES[id] ?? null,
+        agendaInfo: {
+          hasAgenda: agenda.length > 0,
+          overlaps: (item) => overlapsAgenda(item, agenda),
+          covered: (item) => coverageCovers(occupiedInterval(item.start, item.end), coverage)
+        }
+      });
+    } else {
+      sorted = sortItems(projected, sort, interests, agenda, nowMs);
+    }
 
     return {
       items: sorted,
@@ -1200,5 +1571,5 @@ export function createFeed(options = {}) {
     refreshing = null;
   }
 
-  return { query, refresh, close };
+  return { query, refresh, close, getItemById };
 }

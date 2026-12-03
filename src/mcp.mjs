@@ -24,7 +24,8 @@ import { z } from 'zod';
 
 import { DAY, localMidnight } from './calendar.mjs';
 import { openCampus } from './state.mjs';
-import { FEED_SOURCES } from './feed.mjs';
+import { FEED_CATEGORIES, FEED_SOURCES } from './feed.mjs';
+import { TOPIC_IDS } from './recommender.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 
@@ -284,6 +285,7 @@ function feedItem(item) {
   return {
     id: item.id,
     source: item.source,
+    ...(item.category ? { category: item.category } : {}),
     title: item.title,
     url: clickableUrl(item.url),
     date: item.date ?? null,
@@ -292,7 +294,11 @@ function feedItem(item) {
     start: item.start ?? null,
     end: item.end ?? null,
     reason: item.reason ?? '',
-    past: item.past === true
+    past: item.past === true,
+    ...(Number.isFinite(item.score) ? { score: item.score } : {}),
+    ...(Array.isArray(item.topics) && item.topics.length ? { topics: item.topics } : {}),
+    ...(Array.isArray(item.channels) && item.channels.length ? { channels: item.channels } : {}),
+    ...(Array.isArray(item.alsoIn) && item.alsoIn.length ? { alsoIn: item.alsoIn } : {})
   };
 }
 
@@ -873,7 +879,7 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/sort；可用 scope 只返回其中一类。',
+        '检索科大公开资讯（25 个官方来源）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。',
       inputSchema: {
         scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
         query: z
@@ -883,7 +889,8 @@ function registerTools(server) {
           .describe('课程名或课号，用于查询也西书架公开资料索引'),
         keyword: z.string().max(120).optional().describe('资讯标题/地点关键词'),
         source: z.enum(Object.keys(FEED_SOURCES)).optional().describe('按具体来源筛选；省略则全部'),
-        sort: z.enum(['time', 'recommended']).optional().describe('按时间或推荐排序'),
+        category: z.enum(FEED_CATEGORIES).optional().describe('按分类筛选（campus/academic/research/student/activity/lecture/tech/service/exchange/college）'),
+        sort: z.enum(['time', 'recommended']).optional().describe('按时间或个性化推荐排序'),
         interests: z
           .array(z.string().max(64))
           .max(12)
@@ -898,35 +905,47 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ scope, query, keyword, source, sort, interests, offset = 0, limit = 10 }) => {
+    async ({ scope, query, keyword, source, category, sort, interests, offset = 0, limit = 10 }) => {
       try {
-        const store = getCampus();
         const hasQuery = typeof query === 'string' && Boolean(query.trim());
-        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !sort && !interests?.length ? 'materials' : 'all');
+        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !category && !sort && !interests?.length ? 'materials' : 'all');
         const result = {
           timezone: 'Asia/Shanghai',
           feed: null,
           materials: null
         };
         if (effectiveScope !== 'materials') {
-          let feed = store.queryFeed({ source, keyword, sort, interests });
-          if (feed.sources.every(entry => entry.fetchedAt == null)) {
-            await store.refresh();
-            feed = store.queryFeed({ source, keyword, sort, interests });
+          const hostReply = await requestHost('feed-query', { source, category, keyword, sort, interests, offset, limit });
+          if (hostReply.ok && hostReply.value && Array.isArray(hostReply.value.items)) {
+            result.feed = {
+              items: hostReply.value.items.map(feedItem),
+              total: hostReply.value.total,
+              offset: hostReply.value.offset,
+              nextOffset: hostReply.value.nextOffset,
+              truncated: hostReply.value.truncated,
+              sources: hostReply.value.sources
+            };
+          } else {
+            const store = getCampus();
+            let feed = store.queryFeed({ source, category, keyword, sort, interests });
+            if (feed.sources.every(entry => entry.fetchedAt == null)) {
+              await store.refresh();
+              feed = store.queryFeed({ source, category, keyword, sort, interests });
+            }
+            const from = Math.min(feed.items.length, Math.max(0, Math.trunc(offset)));
+            const items = feed.items.slice(from, from + limit).map(feedItem);
+            result.feed = {
+              items,
+              total: feed.items.length,
+              offset: from,
+              nextOffset: from + items.length < feed.items.length ? from + items.length : null,
+              truncated: from + items.length < feed.items.length,
+              sources: feed.sources
+            };
           }
-          const from = Math.min(feed.items.length, Math.max(0, Math.trunc(offset)));
-          const items = feed.items.slice(from, from + limit).map(feedItem);
-          result.feed = {
-            items,
-            total: feed.items.length,
-            offset: from,
-            nextOffset: from + items.length < feed.items.length ? from + items.length : null,
-            truncated: from + items.length < feed.items.length,
-            sources: feed.sources
-          };
         }
         if (effectiveScope !== 'feed' && hasQuery) {
-          result.materials = materialsResult(await store.lookup(query.trim()));
+          result.materials = materialsResult(await getCampus().lookup(query.trim()));
         }
         return textResult(result);
       } catch {
@@ -934,6 +953,47 @@ function registerTools(server) {
       }
     }
   );
+
+  if (process.env.CAMPUS_MCP_FEED_FEEDBACK === '1') {
+    server.registerTool(
+      'campus_feed_feedback',
+      {
+        title: '校园资讯推荐偏好与反馈',
+        description:
+          '记录对校园资讯的反馈（like/dislike/open/屏蔽或恢复来源或话题/设置兴趣词/重置）或查看当前学到的推荐偏好画像（action: profile）。',
+        inputSchema: {
+          action: z.enum([
+            'like', 'dislike', 'open', 'impression',
+            'mute_source', 'unmute_source',
+            'mute_topic', 'unmute_topic',
+            'set_interests', 'reset', 'profile'
+          ]).describe('操作类型'),
+          itemId: z.string().max(200).optional().describe('资讯 ID（用于 like/dislike/open）'),
+          itemIds: z.array(z.string().max(200)).max(30).optional().describe('批量曝光 ID（用于 impression）'),
+          dwellMs: z.number().int().min(0).max(3_600_000).optional().describe('阅读停留毫秒数（可选）'),
+          source: z.enum(Object.keys(FEED_SOURCES)).optional().describe('来源 ID（用于 mute_source/unmute_source）'),
+          topic: z.enum(TOPIC_IDS).optional().describe('话题 ID（用于 mute_topic/unmute_topic）'),
+          interests: z.array(z.string().max(64)).max(24).optional().describe('固定兴趣关键词列表（用于 set_interests）')
+        },
+        annotations: {
+          readOnlyHint: false,
+          openWorldHint: false,
+          idempotentHint: false
+        }
+      },
+      async (args) => {
+        if (args.action === 'profile') {
+          const reply = await requestHost('feed-profile', {});
+          if (reply.ok && reply.value) return textResult(reply.value);
+          return textResult(getCampus().feedProfile());
+        }
+        const reply = await requestHost('feed-feedback', args);
+        if (reply.ok && reply.value) return textResult(reply.value);
+        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+        return textResult(getCampus().recordFeedFeedback(args));
+      }
+    );
+  }
 }
 
 async function main() {

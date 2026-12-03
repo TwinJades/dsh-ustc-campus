@@ -98,6 +98,27 @@ function allFeedRoutes() {
   for (const [id, file] of Object.entries(extra)) {
     routes[FEED_SOURCES[id].url] = { body: fixture(file) };
   }
+  const extraHtml = {
+    'news-research': '<ul class="info-list"><li><a href="info/1055/88001.htm" title="合成科研突破成果">合成科研突破成果</a><span class="date">2026-12-01</span></li></ul>',
+    'teach-exchange': '<ul class="article-list"><li><span class="post"><a href="/notice/notice-exchange/101.html">合成交流项目通知</a></span><span class="date">2026-11-28</span></li></ul>',
+    'teach-info': '<ul class="article-list"><li><span class="post"><a href="/notice/notice-info/102.html">合成教务信息通知</a></span><span class="date">2026-11-29</span></li></ul>',
+    'stuhome-notice': '<ul class="news_list"><li><span class="news_title"><a href="/2026/1201/page.htm" title="合成学工通知">合成学工通知</a></span><span class="news_meta">2026-12-01</span></li></ul>',
+    'youth-news': '<ul class="text-ul"><li><a href="/2026/1201/c15062a1/page.htm" title="合成团委要闻">合成团委要闻</a><i>2026-12-01</i></li></ul>',
+    ustcnet: '<ul class="news_list"><li><span class="news_title"><a href="/2026/1201/c33415a1/page.htm" title="网络信息中心智算培训">网络信息中心智算培训</a></span><span class="news_meta">2026-12-01</span></li></ul>',
+    bwc: '<div class="jzlb"><a href="/2026/1130/c5668a1/page.htm">合成保卫通知</a><div class="sj">2026-11-30</div></div>',
+    hospital: '<ul class="list"><li><a href="/2026/1130/c35105a1/page.htm">合成校医院门诊排班</a><span>2026-11-30</span></li></ul>',
+    finance: '<ul class="news_list"><li><span class="news_title"><a href="/2026/1119/c1a1/page.htm" title="合成财务预算通知">合成财务预算通知</a></span><span class="news_meta">2026-11-19</span></li></ul>',
+    oic: '<article><h2><a href="/news/2026-oic-1/">合成国际合作通知</a></h2><time>2026年11月27日</time></article>',
+    'lug-news': '<article class="archive__item"><h2><a href="/news/2026/09/SFD/">合成 LUG 新闻预告</a></h2><time>2026 年 9 月 21 日</time></article>',
+    sgy: '<ul class="notice_list"><li><a href="/2026/1201/c37821a1/page.htm"><div class="notice_list_date"><p>01</p><p>2026/12</p></div><div class="notice_list_font"><h2 class="ellipsis3">合成少院初评公示</h2></div></a></li></ul>',
+    saids: '<ul class="wp_article_list"><li><a href="/2026/1130/c15435a1/page.htm" title="合成人工智能学院通知">合成人工智能学院通知</a><span class="Article_PublishDate">2026-11-30</span></li></ul>',
+    cybersec: '<ul><li class="cle"><a href="/2026/1202/c23826a1/page.htm"><div class="text">合成网安学院通知</div><div class="time">[2026-12-02]</div></a></li></ul>',
+    'cs-dynamic': '<ul class="news_list"><li><span class="news_title"><a href="/2026/1129/c20159a1/page.htm" title="合成计算机学院动态">合成计算机学院动态</a></span><span class="news_meta">2026-11-29</span></li></ul>',
+    sist: '<div class="card"><div class="card-body"><h5><a href="/2026/1126/c5142a1/page.htm">合成信院通知公告</a></h5></div><div class="card-footer">2026-11-26</div></div>'
+  };
+  for (const [id, body] of Object.entries(extraHtml)) {
+    routes[FEED_SOURCES[id].url] = { body };
+  }
   routes[FEED_SOURCES['library-lecture'].url] = { body: fixture('library-lecture.html') };
   routes['https://lib.ustc.edu.cn/lecture/badge/'] = { body: fixture('library-detail-badge.html') };
   routes['https://lib.ustc.edu.cn/lecture/plain/'] = { body: fixture('library-detail-plain.html') };
@@ -146,8 +167,9 @@ test('feed parses the real news and LUG page structures', async () => {
   const { feed } = await readyFeed();
 
   const all = feed.query();
-  assert.deepEqual(Object.keys(all.sources[0]).sort(), ['error', 'fetchedAt', 'id', 'label']);
+  assert.deepEqual(Object.keys(all.sources[0]).sort(), ['category', 'error', 'fetchedAt', 'id', 'label']);
   assert.deepEqual(Object.keys(all.items[0]).sort(), [
+    'category',
     'date',
     'end',
     'id',
@@ -162,7 +184,7 @@ test('feed parses the real news and LUG page structures', async () => {
     'url'
   ]);
   assert.equal(all.items.length, 9);
-  assert.equal(all.sources.length, 9);
+  assert.equal(all.sources.length, 25);
 
   const news = all.items.find((item) => item.title.includes('固态钍核光钟'));
   assert.ok(news);
@@ -436,7 +458,7 @@ test('feed is safe offline for the first launch', async () => {
   });
 
   const result = await feed.refresh({ force: true });
-  assert.equal(result.sources.length, 9);
+  assert.equal(result.sources.length, 25);
   assert.ok(result.sources.every((source) => source.error));
   assert.equal(result.sources.every((source) => source.fetchedAt === null), true);
 

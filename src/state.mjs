@@ -2,7 +2,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from '
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DAY, shDate, localMidnight, parseCalendar, calendarEntries } from './calendar.mjs';
-import { createFeed } from './feed.mjs';
+import { createFeed, FEED_SOURCES } from './feed.mjs';
+import { createRecommender } from './recommender.mjs';
 import { createMaterials } from './materials.mjs';
 import { createLocalItems, LocalItemError } from './local-items.mjs';
 import { sanitizeText } from './public-fetch.mjs';
@@ -10,8 +11,7 @@ import { sanitizeText } from './public-fetch.mjs';
 export const MAX_ICS = 1024 * 1024;
 const MAX_SCHOOL_ENTRIES = 2000;
 const localKinds = new Set(['course', 'exam']);
-const nonActivitySources = new Set(['news']);
-const readLabels = { schedule: '课表', saved: '收藏', items: '日程' };
+const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好' };
 export class CampusInputError extends Error {}
 function clockMinutes(value) {
   if (typeof value !== 'string') return null;
@@ -39,6 +39,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     catch (error) { try { unlinkSync(temp); } catch { /* retain primary error */ } throw error; }
   };
   const feed = createFeed({ read, write, now, fetch });
+  const recommender = createRecommender({ read, write, now });
   const materials = createMaterials({ read, write, now, fetch });
   const localItems = createLocalItems({ read, write, now });
   let schedule = read('schedule') ?? {};
@@ -188,10 +189,28 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
     const coverage = options.sort === 'recommended' ? recommendationAgenda : null;
     const interests = Array.isArray(options.interests) ? options.interests.slice(0, 12).map(x => String(x).slice(0, 64)) : [];
-    const result = feed.query({ source: options.source, keyword: options.keyword, sort: options.sort, interests,
-      agenda: coverage?.entries, agendaCoverage: coverage ? {
+    const importedTitles = (coverage?.entries ?? [])
+      .filter(entry => entry.kind === 'course' || entry.kind === 'exam')
+      .map(entry => entry.title)
+      .filter(Boolean);
+    const hostCourseTitles = Array.isArray(options.courseTitles)
+      ? options.courseTitles.slice(0, 40).map(x => sanitizeText(String(x ?? ''), 120)).filter(Boolean)
+      : [];
+    const courseTitles = [...new Set([...hostCourseTitles, ...importedTitles])].slice(0, 40);
+    const savedTitles = Object.values(saved).map(item => item.title).filter(Boolean).slice(0, 20);
+    const result = feed.query({
+      source: options.source,
+      category: options.category,
+      keyword: options.keyword,
+      sort: options.sort,
+      interests,
+      recommender,
+      userContext: { courseTitles, savedTitles },
+      agenda: coverage?.entries,
+      agendaCoverage: coverage ? {
         ...range(coverage.from, coverage.through), complete: coverage.imported.length > 0 && !coverage.truncated && !coverage.warnings.length,
-      } : undefined });
+      } : undefined
+    });
     return { ...result, items: result.items.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
   function saveEvent({ id, action = 'save' } = {}) {
@@ -208,7 +227,10 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     if (!item) throw new CampusInputError('找不到该活动；请先查询资讯');
     // Only an official activity with a proven clock time can become an agenda
     // event. News publications and date-only rows are never auto-saved.
-    if (nonActivitySources.has(item.source)) throw new CampusInputError('新闻不是活动，不能保存为日程');
+    const itemKind = FEED_SOURCES[item.source]?.kind;
+    if (itemKind !== 'event') {
+      throw new CampusInputError(itemKind === 'notice' ? '通知不是活动，不能保存为日程' : '新闻不是活动，不能保存为日程');
+    }
     if (!Number.isFinite(item.start) || typeof item.date !== 'string') {
       throw new CampusInputError('只有官方活动列表中时间明确的场次可保存；仅有日期或时间未注明的信息不会保存');
     }
@@ -219,7 +241,23 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const next = { ...saved, [id]: event };
     write('saved', next); saved = next;
     recommendationAgenda = undefined;
+    recommender.recordFeedback(
+      { action: 'save', itemId: id, item },
+      { getItem: (lookupId) => feed.getItemById(lookupId), getSourceMeta: (src) => FEED_SOURCES[src] ?? null }
+    );
     return { status: 'saved', event, note: '仅保存到本地日程，未报名' };
+  }
+  function recordFeedFeedback(data = {}) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new CampusInputError('反馈参数无效');
+    }
+    return recommender.recordFeedback(data, {
+      getItem: (lookupId) => feed.getItemById(lookupId),
+      getSourceMeta: (src) => FEED_SOURCES[src] ?? null
+    });
+  }
+  function feedProfile() {
+    return recommender.getProfile();
   }
   function mutateItem(data, trusted = {}) {
     try {
@@ -245,6 +283,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
   }
   return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, mutateItem, findItems,
+    recordFeedFeedback, feedProfile,
     refresh: options => feed.refresh(options), lookup: query => materials.lookup(query),
     close() { feed.close(); materials.close(); } };
 }

@@ -700,6 +700,41 @@ export function createHostHandlers(ctx) {
     };
   }
   if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.queryFeed === 'function') {
+    handlers['feed-query'] = async (args = {}) => {
+      const courseTitles = typeof ctx.ustcCampus.cachedCourseTitles === 'function' ? ctx.ustcCampus.cachedCourseTitles() : [];
+      const queryArgs = {
+        source: args.source,
+        category: args.category,
+        keyword: args.keyword,
+        sort: args.sort,
+        interests: args.interests,
+        courseTitles
+      };
+      let feed = ctx.ustcCampus.queryFeed(queryArgs);
+      if (feed.sources.length > 0 && feed.sources.every((entry) => entry.fetchedAt == null)) {
+        await ctx.ustcCampus.refresh();
+        feed = ctx.ustcCampus.queryFeed(queryArgs);
+      }
+      const limit = Math.min(30, Math.max(1, Math.trunc(Number(args.limit) || 10)));
+      const offset = Math.min(feed.items.length, Math.max(0, Math.trunc(Number(args.offset) || 0)));
+      const items = feed.items.slice(offset, offset + limit);
+      return {
+        items,
+        total: feed.items.length,
+        offset,
+        nextOffset: offset + items.length < feed.items.length ? offset + items.length : null,
+        truncated: offset + items.length < feed.items.length,
+        sources: feed.sources
+      };
+    };
+  }
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.recordFeedFeedback === 'function') {
+    handlers['feed-feedback'] = (args = {}) => ctx.ustcCampus.recordFeedFeedback(args);
+  }
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.feedProfile === 'function') {
+    handlers['feed-profile'] = () => ctx.ustcCampus.feedProfile();
+  }
   return handlers;
 }
 
@@ -956,6 +991,7 @@ export async function apply(ctx) {
     if(handlers['youth-enroll-prepare']) registration.env.CAMPUS_MCP_YOUTH_ACTIONS='1';
     if(handlers['school-exams']) registration.env.CAMPUS_MCP_EXAMS='1';
     if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
+    if(handlers['feed-feedback']) registration.env.CAMPUS_MCP_FEED_FEEDBACK='1';
     ctx.mcpManager.register('ustc_campus', registration);
   } catch (error) {
     await pipe.close();
