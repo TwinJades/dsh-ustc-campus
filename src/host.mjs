@@ -3,7 +3,8 @@ import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
-import { createYouth } from './youth.mjs';
+import { createYouth, YOUTH_SERVICE } from './youth.mjs';
+import { shanghaiEpoch } from './public-fetch.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
 import { createBbActions, openBbSession } from './bb-actions.mjs';
@@ -66,6 +67,7 @@ export function apply(ctx) {
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
   const youthWeeks = new Map();
+  let youthEnrollingCache = { at: 0, items: [], source: null, inFlight: null };
   let cachedSchoolCourseTitles = [];
   let accountEpoch = 0;
   function invalidateAccountData() {
@@ -75,10 +77,82 @@ export function apply(ctx) {
     schoolWeeks.clear();
     examWeeks.clear();
     youthWeeks.clear();
+    youthEnrollingCache = { at: 0, items: [], source: null, inFlight: null };
     cachedSchoolCourseTitles = [];
     bbActions.clear();
     libraryApprovals.clear();
     hsLibrary.clear();
+  }
+  function parseHoldDateTime(raw) {
+    if (typeof raw !== 'string') return { date: null, time: null, epoch: null };
+    const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?$/);
+    if (!m) return { date: null, time: null, epoch: null };
+    const [y, mo, d] = m[1].split('-').map(Number);
+    const [h, mi] = m[2].split(':').map(Number);
+    const epoch = shanghaiEpoch(y, mo, d, h, mi, m[3] ? Number(m[3]) : 0);
+    return { date: m[1], time: m[2], epoch };
+  }
+  async function getYouthEnrollingFeed(forceRefresh = false) {
+    if (school.status().state !== 'connected') {
+      return { extraItems: [], extraSources: [] };
+    }
+    const nowMs = Date.now();
+    if (!forceRefresh && youthEnrollingCache.source && nowMs - youthEnrollingCache.at < 5 * 60_000) {
+      return { extraItems: youthEnrollingCache.items, extraSources: [youthEnrollingCache.source] };
+    }
+    if (youthEnrollingCache.inFlight) return youthEnrollingCache.inFlight;
+    const epoch = accountEpoch;
+    youthEnrollingCache.inFlight = youth.listActivities({ mode: 'enrolling', page: 1, pageSize: 50 })
+      .then((res) => {
+        if (epoch !== accountEpoch || !res || res.state !== 'ok' || !Array.isArray(res.activities)) {
+          return { extraItems: youthEnrollingCache.items, extraSources: youthEnrollingCache.source ? [youthEnrollingCache.source] : [] };
+        }
+        const items = res.activities.map((act) => {
+          const st = parseHoldDateTime(act.holdStart);
+          const et = parseHoldDateTime(act.holdEnd);
+          const timeStr = st.time ? (et.time ? `${st.time}-${et.time}` : st.time) : null;
+          return {
+            id: `youth-enrolling:${act.id}`,
+            youthItemId: act.id,
+            source: 'youth-enrolling',
+            category: 'activity',
+            intent: 'activity',
+            requiresRegistration: true,
+            title: act.title,
+            url: YOUTH_SERVICE,
+            date: st.date,
+            time: timeStr,
+            location: act.location ?? null,
+            start: st.epoch,
+            end: et.epoch,
+            secondClassroom: true,
+            organizer: act.organizer ?? null,
+            enrollmentRatio: act.enrollmentRatio ?? null,
+            remainingSlots: act.remainingSlots ?? null,
+            hours: act.hours ?? null,
+            registered: act.registered ?? null,
+            reason: '',
+            past: false
+          };
+        });
+        const source = {
+          id: 'youth-enrolling',
+          label: '青春科大 · 报名中二课',
+          category: 'activity',
+          fetchedAt: Date.now(),
+          error: null
+        };
+        youthEnrollingCache = { at: Date.now(), items, source, inFlight: null };
+        return { extraItems: items, extraSources: [source] };
+      })
+      .catch(() => ({
+        extraItems: youthEnrollingCache.items,
+        extraSources: youthEnrollingCache.source ? [youthEnrollingCache.source] : []
+      }))
+      .finally(() => {
+        if (youthEnrollingCache) youthEnrollingCache.inFlight = null;
+      });
+    return youthEnrollingCache.inFlight;
   }
   function youthAgenda(from, through, refresh=false) {
     const key = `${from}/${through}`;
@@ -235,13 +309,33 @@ export function apply(ctx) {
     if(op==='library-booking-status') return bookingStatus(data);
     if(op==='library-booking-reservations') return reservations(data);
     if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
-    if(op==='feed') return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles });
-    if(op==='refresh') return campus.refresh({ force: data.force === true }).then(() => campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles }));
+    if(op==='feed') {
+      const extra = await getYouthEnrollingFeed(false);
+      return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles, ...extra });
+    }
+    if(op==='refresh') {
+      const [_, extra] = await Promise.all([
+        campus.refresh({ force: data.force === true }),
+        getYouthEnrollingFeed(data.force === true)
+      ]);
+      return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles, ...extra });
+    }
     if(op==='feed-feedback') return campus.recordFeedFeedback(data);
     if(op==='feed-profile') return campus.feedProfile();
+    if(op==='feed-custom-list') return campus.listCustomFeeds();
+    if(op==='feed-custom-add') {
+      const added = campus.addCustomFeed(data);
+      await campus.refresh({ force: false }).catch(() => {});
+      return { ...added, subscriptions: campus.listCustomFeeds() };
+    }
+    if(op==='feed-custom-remove') return { ...campus.removeCustomFeed(data), subscriptions: campus.listCustomFeeds() };
     return dispatch(campus,school,op,data);
   }
-  ctx.provide('ustcCampus', { ...campus, cachedCourseTitles: () => [...cachedSchoolCourseTitles] });
+  ctx.provide('ustcCampus', {
+    ...campus,
+    cachedCourseTitles: () => [...cachedSchoolCourseTitles],
+    getExtraFeedData: (force = false) => getYouthEnrollingFeed(force)
+  });
   ctx.provide('ustcSchool', school);
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
     confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal])),

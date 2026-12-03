@@ -22,7 +22,7 @@
   - [hs-library.mjs](../src/hs-library.mjs)：高新园区图书馆（`hs.lib.ustc.edu.cn`）空间分类/占用规则查询、本人预约记录及对话确认式预约/取消。
   - [exams.mjs](../src/exams.mjs) / [grades.mjs](../src/grades.mjs)：教务考试安排与成绩单查询。
   - [campus-transit.mjs](../src/campus-transit.mjs)：校园班车、高新园区、太湖路园区时刻表解析与中区换乘提示。
-  - [feed.mjs](../src/feed.mjs) / [recommender.mjs](../src/recommender.mjs) / [materials.mjs](../src/materials.mjs) / [calendar.mjs](../src/calendar.mjs) / [local-items.mjs](../src/local-items.mjs) / [state.mjs](../src/state.mjs)：25 个官方公开资讯抓取（支持分类与并发限流）、本机多阶段个性化推荐引擎（课表冷启动、长短期双兴趣衰减、曝光疲劳、跨源去重、MMR+滑窗多样性打散、在线逻辑回归权值更新；前端 `/api/ustc-campus` 新增 `feed-feedback` 与 `feed-profile` 操作，MCP 新增 `campus_feed_feedback` 工具）、也西书架索引、ICS 解析与本地日程存储。
+  - [feed.mjs](../src/feed.mjs) / [custom-feeds.mjs](../src/custom-feeds.mjs) / [recommender.mjs](../src/recommender.mjs) / [materials.mjs](../src/materials.mjs) / [calendar.mjs](../src/calendar.mjs) / [local-items.mjs](../src/local-items.mjs) / [state.mjs](../src/state.mjs)：25 个官方公开资讯抓取（支持 `category` 与 `intent: 'activity' | 'notice'` 分层、`requiresRegistration` 标记及并发限流）、已登录时融合青春科大报名中二课活动（`youth-enrolling`）、安全受限（仅 `https://` 公网主机）的自定义 RSS/Atom/JSON 订阅管理、本机多阶段个性化推荐引擎（课表冷启动、长短期双兴趣衰减、曝光疲劳、跨源去重、MMR+滑窗多样性打散、在线逻辑回归权值更新；`/api/ustc-campus` 新增 `feed-feedback`、`feed-profile`、`feed-custom-list`、`feed-custom-add`、`feed-custom-remove`，MCP 新增 `campus_feed_feedback` 与 `campus_custom_feeds` 工具）、也西书架索引、ICS 解析与本地日程存储。
 - [client.mjs](../src/client.mjs)：挂载在宿主 `main` 与 `sidebar.panellist` 槽位的前端界面，通过 `/api/ustc-campus` 与 Host 通信。
 
 ## 本地开发与构建

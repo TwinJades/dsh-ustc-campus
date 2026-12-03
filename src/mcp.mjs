@@ -286,6 +286,8 @@ function feedItem(item) {
     id: item.id,
     source: item.source,
     ...(item.category ? { category: item.category } : {}),
+    ...(item.intent ? { intent: item.intent } : {}),
+    ...(item.requiresRegistration !== undefined ? { requiresRegistration: item.requiresRegistration === true } : {}),
     title: item.title,
     url: clickableUrl(item.url),
     date: item.date ?? null,
@@ -295,6 +297,12 @@ function feedItem(item) {
     end: item.end ?? null,
     reason: item.reason ?? '',
     past: item.past === true,
+    ...(item.organizer ? { organizer: item.organizer } : {}),
+    ...(item.enrollmentRatio ? { enrollmentRatio: item.enrollmentRatio } : {}),
+    ...(item.remainingSlots !== undefined && item.remainingSlots !== null ? { remainingSlots: item.remainingSlots } : {}),
+    ...(item.hours !== undefined && item.hours !== null ? { hours: item.hours } : {}),
+    ...(item.youthItemId ? { youthItemId: item.youthItemId } : {}),
+    ...(item.registered !== undefined && item.registered !== null ? { registered: item.registered } : {}),
     ...(Number.isFinite(item.score) ? { score: item.score } : {}),
     ...(Array.isArray(item.topics) && item.topics.length ? { topics: item.topics } : {}),
     ...(Array.isArray(item.channels) && item.channels.length ? { channels: item.channels } : {}),
@@ -879,7 +887,7 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯（25 个官方来源）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。',
+        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。',
       inputSchema: {
         scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
         query: z
@@ -888,8 +896,9 @@ function registerTools(server) {
           .optional()
           .describe('课程名或课号，用于查询也西书架公开资料索引'),
         keyword: z.string().max(120).optional().describe('资讯标题/地点关键词'),
-        source: z.enum(Object.keys(FEED_SOURCES)).optional().describe('按具体来源筛选；省略则全部'),
+        source: z.string().max(80).optional().describe('按具体来源筛选（如 news/teach/lug/youth-enrolling/custom:*）；省略则全部'),
         category: z.enum(FEED_CATEGORIES).optional().describe('按分类筛选（campus/academic/research/student/activity/lecture/tech/service/exchange/college）'),
+        intent: z.enum(['all', 'activity', 'notice']).optional().describe('按内容意图筛选：all（全部）、activity（活动/讲座/二课）或 notice（通知/新闻）'),
         sort: z.enum(['time', 'recommended']).optional().describe('按时间或个性化推荐排序'),
         interests: z
           .array(z.string().max(64))
@@ -905,17 +914,17 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ scope, query, keyword, source, category, sort, interests, offset = 0, limit = 10 }) => {
+    async ({ scope, query, keyword, source, category, intent, sort, interests, offset = 0, limit = 10 }) => {
       try {
         const hasQuery = typeof query === 'string' && Boolean(query.trim());
-        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !category && !sort && !interests?.length ? 'materials' : 'all');
+        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all');
         const result = {
           timezone: 'Asia/Shanghai',
           feed: null,
           materials: null
         };
         if (effectiveScope !== 'materials') {
-          const hostReply = await requestHost('feed-query', { source, category, keyword, sort, interests, offset, limit });
+          const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit });
           if (hostReply.ok && hostReply.value && Array.isArray(hostReply.value.items)) {
             result.feed = {
               items: hostReply.value.items.map(feedItem),
@@ -927,10 +936,10 @@ function registerTools(server) {
             };
           } else {
             const store = getCampus();
-            let feed = store.queryFeed({ source, category, keyword, sort, interests });
+            let feed = store.queryFeed({ source, category, intent, keyword, sort, interests });
             if (feed.sources.every(entry => entry.fetchedAt == null)) {
               await store.refresh();
-              feed = store.queryFeed({ source, category, keyword, sort, interests });
+              feed = store.queryFeed({ source, category, intent, keyword, sort, interests });
             }
             const from = Math.min(feed.items.length, Math.max(0, Math.trunc(offset)));
             const items = feed.items.slice(from, from + limit).map(feedItem);
@@ -971,7 +980,7 @@ function registerTools(server) {
           itemId: z.string().max(200).optional().describe('资讯 ID（用于 like/dislike/open）'),
           itemIds: z.array(z.string().max(200)).max(30).optional().describe('批量曝光 ID（用于 impression）'),
           dwellMs: z.number().int().min(0).max(3_600_000).optional().describe('阅读停留毫秒数（可选）'),
-          source: z.enum(Object.keys(FEED_SOURCES)).optional().describe('来源 ID（用于 mute_source/unmute_source）'),
+          source: z.string().max(80).optional().describe('来源 ID（用于 mute_source/unmute_source）'),
           topic: z.enum(TOPIC_IDS).optional().describe('话题 ID（用于 mute_topic/unmute_topic）'),
           interests: z.array(z.string().max(64)).max(24).optional().describe('固定兴趣关键词列表（用于 set_interests）')
         },
@@ -991,6 +1000,46 @@ function registerTools(server) {
         if (reply.ok && reply.value) return textResult(reply.value);
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
         return textResult(getCampus().recordFeedFeedback(args));
+      }
+    );
+
+    server.registerTool(
+      'campus_custom_feeds',
+      {
+        title: '自定义校园 RSS / JSON 订阅源',
+        description:
+          '查看、添加或移除用户自定义的公开 RSS / Atom / 静态 JSON 订阅源（仅限 https:// 公开网址，可用于接入外部社团或公众号聚合源）。',
+        inputSchema: {
+          action: z.enum(['list', 'add', 'remove']).describe('操作类型'),
+          id: z.string().max(100).optional().describe('订阅源 ID（用于 remove）'),
+          label: z.string().max(80).optional().describe('显示名称（用于 add）'),
+          url: z.string().max(500).optional().describe('订阅地址（必须 https:// 开头，用于 add）'),
+          format: z.enum(['auto', 'xml', 'json']).optional().describe('订阅格式，默认 auto'),
+          defaultIntent: z.enum(['auto', 'activity', 'notice']).optional().describe('默认意图分类，默认 auto'),
+          category: z.string().max(32).optional().describe('分类名称，默认 activity')
+        },
+        annotations: {
+          readOnlyHint: false,
+          openWorldHint: true,
+          idempotentHint: false
+        }
+      },
+      async (args) => {
+        if (args.action === 'list') {
+          const reply = await requestHost('feed-custom-list', {});
+          if (reply.ok) return textResult({ subscriptions: reply.value });
+          return textResult({ subscriptions: getCampus().listCustomFeeds() });
+        }
+        if (args.action === 'add') {
+          const reply = await requestHost('feed-custom-add', args);
+          if (reply.ok) return textResult(reply.value);
+          if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+          return textResult(getCampus().addCustomFeed(args));
+        }
+        const reply = await requestHost('feed-custom-remove', { id: args.id });
+        if (reply.ok) return textResult(reply.value);
+        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+        return textResult(getCampus().removeCustomFeed({ id: args.id }));
       }
     );
   }

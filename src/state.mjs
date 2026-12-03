@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DAY, shDate, localMidnight, parseCalendar, calendarEntries } from './calendar.mjs';
 import { createFeed, FEED_SOURCES } from './feed.mjs';
+import { createCustomFeeds, CustomFeedError } from './custom-feeds.mjs';
 import { createRecommender } from './recommender.mjs';
 import { createMaterials } from './materials.mjs';
 import { createLocalItems, LocalItemError } from './local-items.mjs';
@@ -11,7 +12,7 @@ import { sanitizeText } from './public-fetch.mjs';
 export const MAX_ICS = 1024 * 1024;
 const MAX_SCHOOL_ENTRIES = 2000;
 const localKinds = new Set(['course', 'exam']);
-const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好' };
+const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
 export class CampusInputError extends Error {}
 function clockMinutes(value) {
   if (typeof value !== 'string') return null;
@@ -39,7 +40,9 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     catch (error) { try { unlinkSync(temp); } catch { /* retain primary error */ } throw error; }
   };
   const feed = createFeed({ read, write, now, fetch });
+  const customFeeds = createCustomFeeds({ read, write, now, fetch });
   const recommender = createRecommender({ read, write, now });
+  const lastExtraItemsById = new Map();
   const materials = createMaterials({ read, write, now, fetch });
   const localItems = createLocalItems({ read, write, now });
   let schedule = read('schedule') ?? {};
@@ -182,6 +185,16 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     recommendationAgenda = undefined;
     return { label: removed.label };
   }
+  function findAnyFeedItem(lookupId) {
+    return feed.getItemById(lookupId) ?? customFeeds.getItemById(lookupId) ?? lastExtraItemsById.get(lookupId) ?? null;
+  }
+  function findAnySourceMeta(srcId) {
+    if (FEED_SOURCES[srcId]) return FEED_SOURCES[srcId];
+    if (srcId === 'youth-enrolling') {
+      return { id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', kind: 'event' };
+    }
+    return customFeeds.getSourceMeta(srcId) ?? null;
+  }
   function queryFeed(options = {}) {
     const from = shDate(now());
     if (options.sort === 'recommended' && recommendationAgenda?.from !== from) {
@@ -198,12 +211,27 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       : [];
     const courseTitles = [...new Set([...hostCourseTitles, ...importedTitles])].slice(0, 40);
     const savedTitles = Object.values(saved).map(item => item.title).filter(Boolean).slice(0, 20);
+    const hostExtraItems = Array.isArray(options.extraItems) ? options.extraItems : [];
+    for (const item of hostExtraItems) {
+      if (item && typeof item === 'object' && item.id) {
+        if (lastExtraItemsById.size >= 400) lastExtraItemsById.clear();
+        lastExtraItemsById.set(item.id, item);
+      }
+    }
+    const extraItems = [...customFeeds.getItems(), ...hostExtraItems];
+    const extraSources = [
+      ...customFeeds.getSourceStatuses(),
+      ...(Array.isArray(options.extraSources) ? options.extraSources : [])
+    ];
     const result = feed.query({
       source: options.source,
       category: options.category,
+      intent: options.intent,
       keyword: options.keyword,
       sort: options.sort,
       interests,
+      extraItems,
+      extraSources,
       recommender,
       userContext: { courseTitles, savedTitles },
       agenda: coverage?.entries,
@@ -223,19 +251,23 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       return { status: 'removed', event };
     }
     if (Object.hasOwn(saved, id)) return { status: 'already_saved', event: saved[id] };
-    const item = feed.query().items.find(item => item.id === id);
+    const extraItems = [...customFeeds.getItems(), ...lastExtraItemsById.values()];
+    const item = feed.query({ extraItems }).items.find(entry => entry.id === id);
     if (!item) throw new CampusInputError('找不到该活动；请先查询资讯');
     // Only an official activity with a proven clock time can become an agenda
     // event. News publications and date-only rows are never auto-saved.
     const itemKind = FEED_SOURCES[item.source]?.kind;
-    if (itemKind !== 'event') {
+    if (itemKind && itemKind !== 'event') {
       throw new CampusInputError(itemKind === 'notice' ? '通知不是活动，不能保存为日程' : '新闻不是活动，不能保存为日程');
+    }
+    if (!itemKind && item.intent !== 'activity') {
+      throw new CampusInputError('通知或资讯不是活动，不能保存为日程');
     }
     if (!Number.isFinite(item.start) || typeof item.date !== 'string') {
       throw new CampusInputError('只有官方活动列表中时间明确的场次可保存；仅有日期或时间未注明的信息不会保存');
     }
     localMidnight(item.date);
-    const event = { id, kind: 'event', source: item.source === 'lug' ? '科大 LUG' : '官方活动', activitySource: item.source,
+    const event = { id, kind: 'event', source: item.source === 'lug' ? '科大 LUG' : item.source === 'youth-enrolling' ? '青春科大 · 第二课堂' : '官方活动', activitySource: item.source,
       title: item.title, date: item.date, time: item.time ?? null, start: item.start, end: item.end ?? item.start,
       location: item.location ?? '', url: item.url ?? null };
     const next = { ...saved, [id]: event };
@@ -243,7 +275,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     recommendationAgenda = undefined;
     recommender.recordFeedback(
       { action: 'save', itemId: id, item },
-      { getItem: (lookupId) => feed.getItemById(lookupId), getSourceMeta: (src) => FEED_SOURCES[src] ?? null }
+      { getItem: findAnyFeedItem, getSourceMeta: findAnySourceMeta }
     );
     return { status: 'saved', event, note: '仅保存到本地日程，未报名' };
   }
@@ -252,12 +284,31 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       throw new CampusInputError('反馈参数无效');
     }
     return recommender.recordFeedback(data, {
-      getItem: (lookupId) => feed.getItemById(lookupId),
-      getSourceMeta: (src) => FEED_SOURCES[src] ?? null
+      getItem: findAnyFeedItem,
+      getSourceMeta: findAnySourceMeta
     });
   }
   function feedProfile() {
     return recommender.getProfile();
+  }
+  function listCustomFeeds() {
+    return customFeeds.list();
+  }
+  function addCustomFeed(data) {
+    try {
+      return customFeeds.add(data);
+    } catch (error) {
+      if (error instanceof CustomFeedError) throw new CampusInputError(error.message);
+      throw error;
+    }
+  }
+  function removeCustomFeed(data) {
+    try {
+      return customFeeds.remove(data);
+    } catch (error) {
+      if (error instanceof CustomFeedError) throw new CampusInputError(error.message);
+      throw error;
+    }
   }
   function mutateItem(data, trusted = {}) {
     try {
@@ -283,7 +334,11 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
   }
   return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, mutateItem, findItems,
-    recordFeedFeedback, feedProfile,
-    refresh: options => feed.refresh(options), lookup: query => materials.lookup(query),
-    close() { feed.close(); materials.close(); } };
+    recordFeedFeedback, feedProfile, listCustomFeeds, addCustomFeed, removeCustomFeed,
+    refresh: async options => {
+      const [feedResult] = await Promise.all([feed.refresh(options), customFeeds.refresh(options)]);
+      return feedResult;
+    },
+    lookup: query => materials.lookup(query),
+    close() { feed.close(); customFeeds.close(); materials.close(); } };
 }

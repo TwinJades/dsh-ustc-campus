@@ -1171,12 +1171,42 @@ function itemDateEpoch(item) {
   return item.start ?? dayEpoch(item.date);
 }
 
-function sourceKind(sourceId) {
-  return FEED_SOURCES[sourceId]?.kind ?? 'news';
+const ACTIVITY_CUE_RE = /(?:讲座|学术报告|报告会|论坛|沙龙|宣讲|宣介会|培训|工作坊|研讨会|大赛|竞赛|挑战杯|比武|比赛|运动会|音乐会|晚会|演出|放映会|观影|桌游|小聚|招新|招募|夏令营|寒期学校|暑期学校|打卡|马拉松|体验课|开放日|征集)/;
+const POST_SUMMARY_RE = /(?:圆满举办|顺利召开|取得佳绩|获奖名单|总结|回顾|初评结果|拟推荐|名单公示|公示$)/;
+const REG_CUE_RE = /(?:报名|申报|预约|招募|征集|参赛|抢票)/;
+
+/**
+ * Separate actionable activities (events, second-classroom activities, lectures,
+ * competitions, club meetups) from general notices and campus news.
+ */
+export function classifyItemIntent(item, sourceMeta = null) {
+  const title = typeof item?.title === 'string' ? item.title : '';
+  let intent;
+  if (item?.intent === 'activity' || item?.intent === 'notice') {
+    intent = item.intent;
+  } else if (sourceMeta?.kind === 'event' || item?.source === 'youth-enrolling') {
+    intent = 'activity';
+  } else if (ACTIVITY_CUE_RE.test(title) && !POST_SUMMARY_RE.test(title)) {
+    intent = 'activity';
+  } else {
+    intent = 'notice';
+  }
+
+  const requiresRegistration = item?.requiresRegistration === true
+    || item?.source === 'youth-enrolling'
+    || (intent === 'activity' && REG_CUE_RE.test(title));
+
+  return { intent, requiresRegistration };
+}
+
+function itemKindOf(item) {
+  if (item?.source && FEED_SOURCES[item.source]) return FEED_SOURCES[item.source].kind;
+  if (item?.intent === 'activity' || item?.start != null) return 'event';
+  return 'news';
 }
 
 function computePast(item, nowMs) {
-  if (sourceKind(item.source) !== 'event') return false;
+  if (itemKindOf(item) !== 'event') return false;
   if (item.end != null) return item.end < nowMs;
   if (item.start != null) return item.start < nowMs;
   const day = dayEpoch(item.date);
@@ -1185,7 +1215,7 @@ function computePast(item, nowMs) {
 }
 
 function chronologicalRank(item) {
-  if (sourceKind(item.source) !== 'event') {
+  if (itemKindOf(item) !== 'event') {
     return item.date && dayEpoch(item.date) != null ? 2 : 4;
   }
   if (item.start != null) return item.past ? 3 : 0;
@@ -1218,7 +1248,7 @@ function buildReason(item, interests, agenda, coverage, nowMs) {
   const reasons = [];
   if (hits.length > 0) reasons.push(`兴趣匹配：${hits.slice(0, 3).join('、')}`);
 
-  const kind = sourceKind(item.source);
+  const kind = itemKindOf(item);
   if (kind === 'notice') {
     reasons.push('学校通知');
   } else if (kind === 'news') {
@@ -1250,7 +1280,7 @@ function scoreItem(item, interests, agenda, nowMs) {
     if (haystack.includes(term.toLowerCase())) score += 30;
   }
 
-  if (sourceKind(item.source) === 'event') {
+  if (itemKindOf(item) === 'event') {
     if (item.past) {
       score -= 100;
     } else if (item.start != null) {
@@ -1282,23 +1312,34 @@ function sortItems(items, sort, interests, agenda, nowMs) {
   return [...items].sort(compareChronological);
 }
 
-function publicItem(item, interests, agenda, nowMs, coverage) {
+function publicItem(item, interests, agenda, nowMs, coverage, sourceMeta = null) {
   const past = computePast(item, nowMs);
-  return {
+  const meta = sourceMeta ?? FEED_SOURCES[item.source] ?? null;
+  const { intent, requiresRegistration } = classifyItemIntent(item, meta);
+  const projected = {
     id: item.id,
     source: item.source,
-    category: FEED_SOURCES[item.source]?.category ?? 'campus',
+    category: item.category ?? meta?.category ?? 'campus',
+    intent,
+    requiresRegistration,
     title: item.title,
     url: item.url,
-    date: item.date,
-    time: item.time,
-    location: item.location,
-    start: item.start,
-    end: item.end,
+    date: item.date ?? null,
+    time: item.time ?? null,
+    location: item.location ?? null,
+    start: item.start ?? null,
+    end: item.end ?? null,
     secondClassroom: item.secondClassroom === true,
     reason: buildReason({ ...item, past }, interests, agenda, coverage, nowMs),
     past
   };
+  if (item.organizer) projected.organizer = item.organizer;
+  if (item.enrollmentRatio) projected.enrollmentRatio = item.enrollmentRatio;
+  if (item.remainingSlots !== undefined && item.remainingSlots !== null) projected.remainingSlots = item.remainingSlots;
+  if (item.hours !== undefined && item.hours !== null) projected.hours = item.hours;
+  if (item.youthItemId) projected.youthItemId = item.youthItemId;
+  if (item.registered !== undefined && item.registered !== null) projected.registered = item.registered;
+  return projected;
 }
 
 function memoryStore() {
@@ -1362,14 +1403,17 @@ export function createFeed(options = {}) {
     }
   }
 
-  function statuses(ids) {
-    return ids.map((id) => ({
-      id,
-      label: FEED_SOURCES[id].label,
-      category: FEED_SOURCES[id].category,
-      fetchedAt: cache.sources[id].fetchedAt ?? null,
-      error: cache.sources[id].error ?? null
-    }));
+  function statuses(ids, extraSources = []) {
+    return [
+      ...ids.map((id) => ({
+        id,
+        label: FEED_SOURCES[id].label,
+        category: FEED_SOURCES[id].category,
+        fetchedAt: cache.sources[id].fetchedAt ?? null,
+        error: cache.sources[id].error ?? null
+      })),
+      ...extraSources
+    ];
   }
 
   function isStale(id) {
@@ -1501,10 +1545,23 @@ export function createFeed(options = {}) {
     return null;
   }
 
+  function filterTokens(raw) {
+    if (raw == null || raw === '' || raw === 'all') return null;
+    return (Array.isArray(raw) ? raw : [raw])
+      .flatMap((v) => String(v).split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+  }
+
   function query(queryOptions = {}) {
     const selectedIds = normalizeSourceFilter(queryOptions?.source, queryOptions?.category);
     maybeAutoRefresh(selectedIds);
 
+    const sourceTokens = filterTokens(queryOptions?.source);
+    const categoryTokens = filterTokens(queryOptions?.category);
+    const intentFilter = queryOptions?.intent === 'activity' || queryOptions?.intent === 'notice'
+      ? queryOptions.intent
+      : null;
     const keyword = sanitizeText(String(queryOptions?.keyword ?? ''), 120).toLowerCase();
     const interests = normalizeInterests(queryOptions?.interests);
     const agenda = normalizeAgenda(queryOptions?.agenda);
@@ -1515,19 +1572,41 @@ export function createFeed(options = {}) {
         : 'time';
     const nowMs = now();
 
+    const extraSourceMap = new Map();
+    const matchedExtraSources = [];
+    for (const src of Array.isArray(queryOptions?.extraSources) ? queryOptions.extraSources : []) {
+      if (!src || typeof src !== 'object' || !src.id) continue;
+      extraSourceMap.set(src.id, src);
+      const srcOk = !sourceTokens || sourceTokens.includes(String(src.id).toLowerCase());
+      const catOk = !categoryTokens || categoryTokens.includes(String(src.category ?? 'campus').toLowerCase());
+      if (srcOk && catOk) matchedExtraSources.push(src);
+    }
+
     let items = [];
     for (const id of selectedIds) {
       items.push(...cache.sources[id].items);
     }
+    for (const extra of Array.isArray(queryOptions?.extraItems) ? queryOptions.extraItems : []) {
+      if (!extra || typeof extra !== 'object' || !extra.id || !extra.title) continue;
+      const sid = String(extra.source ?? '').toLowerCase();
+      const cat = String(extra.category ?? extraSourceMap.get(extra.source)?.category ?? 'activity').toLowerCase();
+      if (sourceTokens && !sourceTokens.includes(sid)) continue;
+      if (categoryTokens && !categoryTokens.includes(cat)) continue;
+      items.push(extra);
+    }
 
     if (keyword) {
       items = items.filter((item) => {
-        const haystack = `${item.title} ${item.location ?? ''} ${item.date ?? ''}`.toLowerCase();
+        const haystack = `${item.title} ${item.location ?? ''} ${item.organizer ?? ''} ${item.date ?? ''}`.toLowerCase();
         return haystack.includes(keyword);
       });
     }
 
-    const projected = items.map((item) => publicItem(item, interests, agenda, nowMs, coverage));
+    let projected = items.map((item) => publicItem(item, interests, agenda, nowMs, coverage, extraSourceMap.get(item.source) ?? null));
+    if (intentFilter) {
+      projected = projected.filter((item) => item.intent === intentFilter);
+    }
+
     let sorted;
     if (sort === 'recommend') {
       if (!queryOptions?.recommender && !fallbackRecommender) {
@@ -1543,7 +1622,7 @@ export function createFeed(options = {}) {
         explicitSourceFilter,
         explicitKeywordFilter,
         dedupe: queryOptions?.dedupe !== false,
-        getSourceMeta: (id) => FEED_SOURCES[id] ?? null,
+        getSourceMeta: (id) => FEED_SOURCES[id] ?? extraSourceMap.get(id) ?? null,
         agendaInfo: {
           hasAgenda: agenda.length > 0,
           overlaps: (item) => overlapsAgenda(item, agenda),
@@ -1556,7 +1635,7 @@ export function createFeed(options = {}) {
 
     return {
       items: sorted,
-      sources: statuses(selectedIds)
+      sources: statuses(selectedIds, matchedExtraSources)
     };
   }
 

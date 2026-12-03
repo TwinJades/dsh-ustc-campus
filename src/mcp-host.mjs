@@ -703,18 +703,26 @@ export function createHostHandlers(ctx) {
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.queryFeed === 'function') {
     handlers['feed-query'] = async (args = {}) => {
       const courseTitles = typeof ctx.ustcCampus.cachedCourseTitles === 'function' ? ctx.ustcCampus.cachedCourseTitles() : [];
+      const extra = typeof ctx.ustcCampus.getExtraFeedData === 'function'
+        ? await ctx.ustcCampus.getExtraFeedData(false)
+        : { extraItems: [], extraSources: [] };
       const queryArgs = {
         source: args.source,
         category: args.category,
+        intent: args.intent,
         keyword: args.keyword,
         sort: args.sort,
         interests: args.interests,
-        courseTitles
+        courseTitles,
+        ...extra
       };
       let feed = ctx.ustcCampus.queryFeed(queryArgs);
       if (feed.sources.length > 0 && feed.sources.every((entry) => entry.fetchedAt == null)) {
         await ctx.ustcCampus.refresh();
-        feed = ctx.ustcCampus.queryFeed(queryArgs);
+        const refreshedExtra = typeof ctx.ustcCampus.getExtraFeedData === 'function'
+          ? await ctx.ustcCampus.getExtraFeedData(true)
+          : extra;
+        feed = ctx.ustcCampus.queryFeed({ ...queryArgs, ...refreshedExtra });
       }
       const limit = Math.min(30, Math.max(1, Math.trunc(Number(args.limit) || 10)));
       const offset = Math.min(feed.items.length, Math.max(0, Math.trunc(Number(args.offset) || 0)));
@@ -734,6 +742,18 @@ export function createHostHandlers(ctx) {
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.feedProfile === 'function') {
     handlers['feed-profile'] = () => ctx.ustcCampus.feedProfile();
+  }
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.listCustomFeeds === 'function') {
+    handlers['feed-custom-list'] = () => ctx.ustcCampus.listCustomFeeds();
+    handlers['feed-custom-add'] = async (args = {}) => {
+      const added = ctx.ustcCampus.addCustomFeed(args);
+      await ctx.ustcCampus.refresh?.({ force: false }).catch(() => {});
+      return { ...added, subscriptions: ctx.ustcCampus.listCustomFeeds() };
+    };
+    handlers['feed-custom-remove'] = (args = {}) => ({
+      ...ctx.ustcCampus.removeCustomFeed(args),
+      subscriptions: ctx.ustcCampus.listCustomFeeds()
+    });
   }
   return handlers;
 }

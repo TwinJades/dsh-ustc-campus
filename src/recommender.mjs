@@ -194,6 +194,8 @@ const STOP_WORDS = new Set([
   '第一', '第二', '第三', '第四', '第五', '一批', '二批', '首批', '汇总', '常见'
 ]);
 
+const DRY_ADMIN_RE = /(?:预算|询价|采购|增值税|资金存放|竞争性选择|招投标|废旧|废弃非机动车)/;
+
 const DICT_TERMS = Object.freeze(
   [...new Set(Object.values(TOPIC_TAXONOMY).flatMap((topic) => topic.keywords.map((kw) => kw.toLowerCase())))]
 );
@@ -1002,6 +1004,25 @@ export function createRecommender(options = {}) {
         rawScore += 0.35 + Math.min(0.25, (meta.explicitHits.length - 1) * 0.12);
       }
 
+      const isActivity = item.intent === 'activity' || feat.kind === 'event' || item.source === 'youth-enrolling';
+      if (isActivity && !(feat.kind === 'event' && item.past)) {
+        rawScore += 0.12;
+        if (item.requiresRegistration && item.remainingSlots !== 0 && item.registered !== true) {
+          rawScore += 0.06;
+        }
+        if (item.source === 'youth-enrolling' && (item.registered === true || item.remainingSlots === 0)) {
+          rawScore -= 0.08;
+        }
+      } else if (
+        DRY_ADMIN_RE.test(item.title) &&
+        meta.shortHits === 0 &&
+        meta.longHits === 0 &&
+        meta.explicitHits.length === 0 &&
+        meta.sourcePositive < 1.5
+      ) {
+        rawScore -= 0.14;
+      }
+
       if (feat.kind === 'event' && item.past) {
         rawScore -= 1.2;
       } else if (meta.conflicts) {
@@ -1167,6 +1188,11 @@ export function createRecommender(options = {}) {
 
     if (feat.urgency >= 0.7 && feat.kind !== 'event') {
       reasons.push('近期重要通知');
+    }
+    if (item.source === 'youth-enrolling') {
+      reasons.push(item.enrollmentRatio ? `二课报名中（${item.enrollmentRatio}）` : '二课报名中');
+    } else if (item.requiresRegistration && item.intent === 'activity') {
+      reasons.push('需报名');
     }
 
     if (feat.kind === 'notice') {
