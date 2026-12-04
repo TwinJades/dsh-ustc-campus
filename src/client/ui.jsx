@@ -1,0 +1,368 @@
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { safeExternalUrl } from './api.mjs';
+import { CheckIcon, CloseIcon, ExternalLinkIcon, InfoIcon } from './icons.jsx';
+
+export function MdButton({
+  variant = 'tonal',
+  size = 'md',
+  type = 'button',
+  icon = null,
+  children,
+  className = '',
+  ...props
+}) {
+  const classes = [
+    'uc-btn',
+    `uc-btn--${variant}`,
+    size === 'sm' ? 'uc-btn--sm' : '',
+    className
+  ].filter(Boolean).join(' ');
+  return (
+    <button type={type} className={classes} {...props}>
+      {icon}
+      {children}
+    </button>
+  );
+}
+
+export function MdIconButton({
+  variant = 'standard',
+  type = 'button',
+  label,
+  children,
+  className = '',
+  ...props
+}) {
+  const classes = [
+    'uc-icon-btn',
+    variant !== 'standard' ? `uc-icon-btn--${variant}` : '',
+    className
+  ].filter(Boolean).join(' ');
+  return (
+    <button
+      type={type}
+      className={classes}
+      aria-label={label}
+      title={props.title ?? label}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function MdSegmentedButton({ options, value, onChange, ariaLabel }) {
+  return (
+    <div className="uc-segmented" role="group" aria-label={ariaLabel}>
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            className="uc-segmented-btn"
+            aria-pressed={active}
+            onClick={() => onChange(opt.value)}
+          >
+            {active ? <CheckIcon size={15} /> : opt.icon ?? null}
+            <span>{opt.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function MdChip({ selected = false, onClick, children, className = '', ...props }) {
+  return (
+    <button
+      type="button"
+      className={`uc-chip ${selected ? 'uc-chip--selected' : ''} ${className}`.trim()}
+      aria-pressed={selected}
+      onClick={onClick}
+      {...props}
+    >
+      {selected ? <CheckIcon size={14} /> : null}
+      {children}
+    </button>
+  );
+}
+
+export function MdBadge({ tone = 'neutral', children, className = '' }) {
+  return (
+    <span className={`uc-badge uc-badge--${tone} ${className}`.trim()}>
+      {children}
+    </span>
+  );
+}
+
+export function MdStatusBanner({ tone = 'info', icon = null, action = null, children }) {
+  return (
+    <div className={`uc-banner uc-banner--${tone}`} role="status">
+      <div className="uc-banner-body">
+        {icon ?? <InfoIcon size={16} />}
+        <span>{children}</span>
+      </div>
+      {action}
+    </div>
+  );
+}
+
+export function SafeLink({ href, children, className = 'uc-link', showIcon = true, onClick }) {
+  const safe = safeExternalUrl(href);
+  if (!safe) return <span className={className}>{children}</span>;
+  return (
+    <a
+      href={safe}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={className}
+      onClick={onClick}
+    >
+      <span>{children}</span>
+      {showIcon ? <ExternalLinkIcon size={14} /> : null}
+    </a>
+  );
+}
+
+export function MdDialog({
+  open,
+  onClose,
+  title,
+  size = 'md',
+  closedBy = 'any',
+  footer = null,
+  children
+}) {
+  const dialogRef = useRef(null);
+  const titleId = useId();
+  const pressedOutsideRef = useRef(false);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          /* ignore if already open or detached */
+        }
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const handleClose = () => {
+      dialog.returnValue = '';
+      onClose?.();
+    };
+    const handleCancel = (event) => {
+      if (closedBy === 'none') {
+        event.preventDefault();
+      }
+    };
+    dialog.addEventListener('close', handleClose);
+    dialog.addEventListener('cancel', handleCancel);
+
+    // Fallback light-dismiss for browsers without native dialog closedby="any"
+    const needsLightDismissFallback =
+      closedBy === 'any' && typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype);
+    const isOutside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onPointerDown = (e) => {
+      pressedOutsideRef.current = isOutside(e);
+    };
+    const onPointerUp = (e) => {
+      if (pressedOutsideRef.current && isOutside(e) && dialog.open) {
+        dialog.close();
+      }
+      pressedOutsideRef.current = false;
+    };
+    if (needsLightDismissFallback) {
+      dialog.addEventListener('pointerdown', onPointerDown);
+      dialog.addEventListener('pointerup', onPointerUp);
+    }
+
+    return () => {
+      dialog.removeEventListener('close', handleClose);
+      dialog.removeEventListener('cancel', handleCancel);
+      if (needsLightDismissFallback) {
+        dialog.removeEventListener('pointerdown', onPointerDown);
+        dialog.removeEventListener('pointerup', onPointerUp);
+      }
+    };
+  }, [onClose, closedBy]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={`uc-dialog ${size !== 'md' ? `uc-dialog--${size}` : ''}`.trim()}
+      aria-labelledby={titleId}
+      {...({ closedby: closedBy })}
+    >
+      <div className="uc-dialog-header">
+        <h2 id={titleId} className="uc-dialog-title">{title}</h2>
+        <MdIconButton label="关闭" onClick={() => onClose?.()}>
+          <CloseIcon size={18} />
+        </MdIconButton>
+      </div>
+      <div className="uc-dialog-body">
+        {open ? children : null}
+      </div>
+      {open && footer ? <div className="uc-dialog-footer">{footer}</div> : null}
+    </dialog>
+  );
+}
+
+export function MdMenu({
+  trigger,
+  align = 'end',
+  items,
+  label = '更多操作'
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef(null);
+  const menuRef = useRef(null);
+  const triggerId = useId();
+  const menuId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e) => {
+      if (anchorRef.current && !anchorRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+        const btn = anchorRef.current?.querySelector('button');
+        btn?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const handleMenuKeyDown = (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const buttons = Array.from(menuRef.current?.querySelectorAll('button:not(:disabled), a[href]') ?? []);
+    if (!buttons.length) return;
+    e.preventDefault();
+    const idx = buttons.indexOf(document.activeElement);
+    let next = 0;
+    if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = buttons.length - 1;
+    else if (e.key === 'ArrowDown') next = idx < 0 ? 0 : (idx + 1) % buttons.length;
+    else if (e.key === 'ArrowUp') next = idx <= 0 ? buttons.length - 1 : idx - 1;
+    buttons[next]?.focus();
+  };
+
+  return (
+    <div className="uc-menu-anchor" ref={anchorRef}>
+      {trigger({
+        id: triggerId,
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        'aria-controls': open ? menuId : undefined,
+        onClick: () => setOpen((v) => !v)
+      })}
+      {open ? (
+        <div
+          id={menuId}
+          ref={menuRef}
+          role="menu"
+          aria-labelledby={triggerId}
+          aria-label={label}
+          className={`uc-menu-surface ${align === 'start' ? 'uc-menu-surface--start' : ''}`.trim()}
+          onKeyDown={handleMenuKeyDown}
+        >
+          {items.map((item, idx) => {
+            if (item.divider) return <div key={`div-${idx}`} className="uc-menu-divider" role="separator" />;
+            if (item.href) {
+              const safe = safeExternalUrl(item.href);
+              if (!safe) return null;
+              return (
+                <a
+                  key={item.key ?? item.label}
+                  href={safe}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  role="menuitem"
+                  className="uc-menu-item"
+                  onClick={() => setOpen(false)}
+                >
+                  {item.icon ?? null}
+                  <span style={{ flex: 1 }}>{item.label}</span>
+                  <ExternalLinkIcon size={14} />
+                </a>
+              );
+            }
+            return (
+              <button
+                key={item.key ?? item.label}
+                type="button"
+                role="menuitem"
+                disabled={item.disabled}
+                className="uc-menu-item"
+                onClick={() => {
+                  setOpen(false);
+                  item.onSelect?.();
+                }}
+              >
+                {item.checked !== undefined ? (
+                  <span style={{ width: 16, display: 'inline-grid', placeItems: 'center' }}>
+                    {item.checked ? <CheckIcon size={15} /> : null}
+                  </span>
+                ) : (item.icon ?? null)}
+                <span style={{ flex: 1 }}>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function MdSnackbar({ snackbar, onDismiss }) {
+  if (!snackbar) return null;
+  return (
+    <div className="uc-snackbar-host" role="status" aria-live="polite">
+      <div className="uc-snackbar">
+        <span>{snackbar.message}</span>
+        {snackbar.actionLabel ? (
+          <button
+            type="button"
+            className="uc-snackbar-action"
+            onClick={() => {
+              snackbar.onAction?.();
+              onDismiss?.();
+            }}
+          >
+            {snackbar.actionLabel}
+          </button>
+        ) : null}
+        <MdIconButton
+          label="关闭提示"
+          onClick={onDismiss}
+          style={{ color: 'inherit', width: 28, height: 28 }}
+        >
+          <CloseIcon size={15} />
+        </MdIconButton>
+      </div>
+    </div>
+  );
+}
