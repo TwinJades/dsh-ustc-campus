@@ -360,7 +360,7 @@ test('overlaps and a changing total never skip the final advertised activity pag
   assert.equal(calls.filter(call=>call.url.includes('/scParticipateItem/list')).length,3);
 });
 
-test('undated or malformed rows and explicit non-enrollment do not poison the calendar', async () => {
+test('undated, malformed and explicitly cancelled records do not enter the calendar', async () => {
   const records = [
     {
       id: A_ID,
@@ -382,10 +382,10 @@ test('undated or malformed rows and explicit non-enrollment do not poison the ca
     },
     {
       id: 'd'.repeat(32),
-      itemName: '未报名',
+      itemName: '已取消活动',
       st: '2025-12-21 19:00:00',
       et: '2025-12-21 20:00:00',
-      booleanRegistration: 0, applyStatusName:'已报名', registrationStatus:1
+      booleanRegistration: 1, applyStatus_dictText: '已取消报名'
     },
     {
       id: 'e'.repeat(32),
@@ -403,13 +403,22 @@ test('undated or malformed rows and explicit non-enrollment do not poison the ca
   assert.deepEqual(output.entries.map(row => row.title), ['有效活动']);
 });
 
-test('participation rows need no registration flag when they have a date', async () => {
+test('the personal list is authoritative even when its registration flag is missing or zero', async () => {
   const row = { id: A_ID, itemName: '本人合成活动', st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00' };
   const { context, calls } = contextWith(connectedHandler({ records: [row, { ...row, id: B_ID, booleanRegistration: '0' }] }));
   const out = await readEnrolled({ context, now: () => NOW });
   assert.equal(out.complete, true);
-  assert.deepEqual(out.entries.map(entry => entry.id), [`youth_${A_ID}`]);
+  assert.deepEqual(out.entries.map(entry => entry.id).sort(), [`youth_${A_ID}`, `youth_${B_ID}`].sort());
   assert.equal(calls.filter(call => call.url.includes('/queryById')).length, 0);
+});
+
+test('only the personal activity list overrides a zero registration flag', async () => {
+  const row = { id: A_ID, itemName: '活动', st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00', booleanRegistration: 0 };
+  const { context } = contextWith(connectedHandler({ records: [row] }));
+  const youth = createYouth({ withSchoolContext: cb => cb(context), now: () => NOW });
+  assert.equal((await youth.listActivities({ mode: 'enrolled' })).items[0].registered, true);
+  const { youth: publicYouth } = fullYouthHarness({ publicRows: [row] });
+  assert.equal((await publicYouth.listActivities({ mode: 'enrolling' })).items[0].registered, false);
 });
 
 test('only relevant undated activities get a detail lookup; ended and series parents are skipped', async () => {
@@ -417,7 +426,7 @@ test('only relevant undated activities get a detail lookup; ended and series par
   const row = {id:A_ID,itemName:'本人活动',st:`${date} 19:00:00`,et:`${date} 20:00:00`};
   const old = { ...row, id: B_ID, itemStatus_dictText: '已结束', st: undefined, et: undefined };
   const series = { ...row, id: 'parent', itemCategory: 1, st: undefined, et: undefined };
-  const other = { ...row, id: 'other', booleanRegistration: 0 };
+  const other = { ...row, id: 'other', examineStatus: -3 };
   const {context,calls} = contextWith(connectedHandler({records:[old, { ...row, et: undefined }, series, other],details:{[A_ID]:row}}));
   const output = await readEnrolled({context,now:()=>NOW,from:date,through:date});
   assert.equal(output.complete,true);
@@ -796,7 +805,8 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         if (url.pathname.endsWith('/mobile/item/enrolmentList')) {
           const recs = (publicRows ?? [state.items[A_ID], state.items.extra_form, state.items.unlimited_item])
             .filter((r) => !payload.itemName || r.itemName.includes(payload.itemName))
-            .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName, peopleNum: r.peopleNum, applyNum: r.applyNum, tel: 'PRIVATE' }));
+            .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName,
+              peopleNum: r.peopleNum, applyNum: r.applyNum, booleanRegistration: r.booleanRegistration, tel: 'PRIVATE' }));
           const start = (payload.pageNo - 1) * payload.pageSize;
           return reply(rawUrl, { body: { success: true, result: { records: recs.slice(start, start + payload.pageSize), total: recs.length } } });
         }

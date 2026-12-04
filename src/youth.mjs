@@ -13,10 +13,9 @@
  *   - `https://young.ustc.edu.cn/login/sc-wisdom-group-learning/` is the
  *     registered CAS service used by the platform's own login page;
  *   - `cas/client/checkSsoLogin` exchanges a CAS ticket over GET;
- *   - `item/scParticipateItem/list` is the enrolled list, filtered by the
- *     token on the server side;
- *   - `item/scItem/queryById` confirms the viewer's enrollment when the
- *     listing does not carry an explicit registration flag.
+ *   - `item/scParticipateItem/list?queryCatelog=0` is the signed-in user's
+ *     «已参与项目» list; membership comes from that list, not its rows' flags;
+ *   - `item/scItem/queryById` can supply missing event times.
  * The names and envelope were cross-checked against pyustc v1.2.1 and the
  * platform's own browser bundle; no upstream source is copied here.
  *
@@ -27,7 +26,7 @@
  * The returned object has exactly three fields: `{ state, entries, complete }`.
  * `state` is one of `ok`, `empty`, `not_connected` or `failure`.  A row is
  * returned only when its upstream ID, title and both times are present and
- * unambiguous; anything else is dropped and marks `complete` false.
+ * unambiguous; undated rows are not scheduled.
  */
 
 import { createCipheriv } from 'node:crypto';
@@ -548,6 +547,11 @@ function registration(record) {
   }
 }
 
+function activeParticipation(record) {
+  return String(record.examineStatus) !== '-3'
+    && ![record.itemStatus_dictText, record.applyStatus_dictText].some(label => /已取消|取消报名|已终止/.test(label ?? ''));
+}
+
 function enrolledRow(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
 
@@ -555,7 +559,7 @@ function enrolledRow(record) {
   const title = cleanText(record.itemName ?? record.title, 200);
   if (!id || !title) return null;
 
-  if (registration(record) === false || String(record.itemCategory) === '1') return null;
+  if (String(record.itemCategory) === '1' || !activeParticipation(record)) return null;
 
   const start = localTime(record.st ?? record.startTime);
   const end = localTime(record.et ?? record.endTime);
@@ -678,7 +682,7 @@ export async function readEnrolled({
       const id = cleanId(record?.id ?? record?.itemId);
       if (!id || seen.has(id)) { complete = false; continue; }
       seen.add(id);
-      if (registration(record) === false || String(record.itemCategory) === '1') continue;
+      if (String(record.itemCategory) === '1' || !activeParticipation(record)) continue;
       const start = localTime(record.st ?? record.startTime);
       if (start && ((from && start.date < from) || (through && start.date > through))) continue;
       const row = enrolledRow(record);
@@ -779,7 +783,7 @@ function deriveCheckInInfo(record) {
   };
 }
 
-function mapActivitySummary(record) {
+function mapActivitySummary(record, ownParticipation = false) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
   const id = cleanId(record.id ?? record.itemId);
   const title = cleanText(record.itemName ?? record.title, 200);
@@ -814,7 +818,7 @@ function mapActivitySummary(record) {
     remainingSlots: enrolledCount !== null && capacity !== null && capacity > 0
       ? Math.max(0, capacity - enrolledCount)
       : null,
-    registered: registration(record),
+    registered: ownParticipation ? activeParticipation(record) : registration(record),
     isSeries,
     marathon: Number(record.marathon) === 1,
     needSignInfo: String(record.needSignInfo) === '1'
@@ -891,7 +895,8 @@ async function listActivityPage(context, session, normalizedMode, kw, pageNo, si
   if (!records || records.length > MAX_RESPONSE_ROWS) {
     return { state: 'failure', mode: normalizedMode, items: [], message: '暂时无法读取青春科大活动列表，请稍后重试。', untrustedContent: true };
   }
-  const items = records.map(mapActivitySummary).filter(Boolean).slice(0, size);
+  const ownParticipation = normalizedMode === 'enrolled';
+  const items = records.map(record => mapActivitySummary(record, ownParticipation)).filter(Boolean).slice(0, size);
   return {
     state: items.length > 0 ? 'ok' : 'empty',
     mode: normalizedMode,
