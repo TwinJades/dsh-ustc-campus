@@ -36,8 +36,9 @@ import { libraryPlanLink } from './result-links.mjs';
 
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
-const IPC_TIMEOUT_MS = 70_000;
-const SUMMARY_TIMEOUT_MS = 45_000;
+const IPC_CONNECTION_TIMEOUT_MS = 5_000;
+const READ_TIMEOUT_MS = 25_000;
+const BATCH_TIMEOUT_MS = 45_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_COUNT = 1_000_000;
 const RANGE_LIMIT_DAYS = 31;
@@ -582,7 +583,8 @@ const bbStatusMessages = {
   stopped_before_write: '已取消本次提交。',
   uncertain: '提交状态暂未核实，请查看 Blackboard 官方记录或用 bb_submission_status 复查。'
 };
-export function bbFeedback({ id, assignment, preparation: p, busy }) {
+export function bbFeedback({ id, assignment, preparation: p, busy, state: status, message }) {
+  if (status === 'not_found') return { state: status, id, message };
   const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
   return { id, assignment, state, message: bbStatusMessages[state], preparation: p ? {
     state: p.state,
@@ -702,27 +704,12 @@ export function createHostHandlers(ctx) {
   if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.queryFeed === 'function') {
     handlers['feed-query'] = async (args = {}) => {
-      const courseTitles = typeof ctx.ustcCampus.cachedCourseTitles === 'function' ? ctx.ustcCampus.cachedCourseTitles() : [];
-      const extra = typeof ctx.ustcCampus.getExtraFeedData === 'function'
-        ? await ctx.ustcCampus.getExtraFeedData(false)
-        : { extraItems: [], extraSources: [] };
-      const queryArgs = {
-        source: args.source,
-        category: args.category,
-        intent: args.intent,
-        keyword: args.keyword,
-        sort: args.sort,
-        interests: args.interests,
-        courseTitles,
-        ...extra
-      };
+      const queryArgs = { source: args.source, category: args.category, intent: args.intent,
+        keyword: args.keyword, sort: args.sort, interests: args.interests };
       let feed = ctx.ustcCampus.queryFeed(queryArgs);
       if (feed.sources.length > 0 && feed.sources.every((entry) => entry.fetchedAt == null)) {
         await ctx.ustcCampus.refresh();
-        const refreshedExtra = typeof ctx.ustcCampus.getExtraFeedData === 'function'
-          ? await ctx.ustcCampus.getExtraFeedData(true)
-          : extra;
-        feed = ctx.ustcCampus.queryFeed({ ...queryArgs, ...refreshedExtra });
+        feed = ctx.ustcCampus.queryFeed(queryArgs);
       }
       const limit = Math.min(30, Math.max(1, Math.trunc(Number(args.limit) || 10)));
       const offset = Math.min(feed.items.length, Math.max(0, Math.trunc(Number(args.offset) || 0)));
@@ -800,7 +787,7 @@ export async function createCampusPipe({ handlers } = {}) {
       sockets.delete(socket);
       socket.destroy();
     };
-    const timer = setTimeout(drop, IPC_TIMEOUT_MS);
+    let timer = setTimeout(drop, IPC_CONNECTION_TIMEOUT_MS);
     timer.unref?.();
 
     const reply = (payload) => {
@@ -855,15 +842,23 @@ export async function createCampusPipe({ handlers } = {}) {
         return;
       }
       processing = true;
+      clearTimeout(timer);
 
       let value;
       try {
-        const opTimeout = request.op === 'bb-submit' ? UPLOAD_TIMEOUT_MS : SUMMARY_TIMEOUT_MS;
+        const opTimeout = request.op === 'bb-submit' ? UPLOAD_TIMEOUT_MS
+          : request.op === 'bb-assignments' && args.checkStatus === true ? BATCH_TIMEOUT_MS : READ_TIMEOUT_MS;
+        timer = setTimeout(drop, opTimeout + 1_000);
+        timer.unref?.();
         value = await withTimeout(
           Promise.resolve().then(() => table.get(request.op)({ ...args })),
           opTimeout
         );
       } catch (error) {
+        if (error?.code === 'IPC_TIMEOUT' && request.op !== 'school-status') {
+          reply({ v: 1, ok: false, error: 'timeout' });
+          return;
+        }
         if (request.op === 'school-status') {
           reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: error?.code === 'IPC_TIMEOUT' ? 'unavailable' : 'error' }) });
           return;

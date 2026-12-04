@@ -24,6 +24,7 @@ import {
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { load } from 'cheerio';
+import { mapLimited } from './concurrency.mjs';
 
 export const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
 export const BB_PORTAL_PATH = '/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1';
@@ -61,8 +62,9 @@ const MAX_DESCRIPTION_CHARS = 3_000;
 const MAX_TITLE_CHARS = 300;
 const MAX_PREPARATION_MS = 24 * 60 * 60 * 1000;
 const APPROVAL_LEASE_MS = 120_000; // Longer than the conversation approval timeout.
-const REQUEST_TIMEOUT_MS = 30_000;
-const HISTORY_TIMEOUT_MS = 180_000;
+const REQUEST_TIMEOUT_MS = 12_000;
+const REVIEW_TIMEOUT_MS = 8_000;
+const HISTORY_TIMEOUT_MS = 30_000;
 const MAX_REDIRECTS = 5;
 const SENSITIVE_QUERY = ['nonce', 'csrf', 'session', 'password', 'ticket', 'token'];
 const PHASE_RANK = new Map(BB_PHASES.map((phase, index) => [phase, index]));
@@ -403,18 +405,17 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
       if (!visited.has(candidate) && !queue.includes(candidate)) queue.push(candidate);
     });
   }
-  const listed = assignments.slice(0, limit);
+  const listed = assignments;
   if (checkStatus) {
-    for (let i = 0; i < listed.length; i += 1) {
-      const item = listed[i];
+    const checked = await mapLimited(listed, 4, async item => {
       try {
         const target = reviewUrl(item, courseId, item.contentId);
-        const page = await fetchPage(context, target, { timeout: HISTORY_TIMEOUT_MS });
+        const page = await fetchPage(context, target, { timeout: REVIEW_TIMEOUT_MS });
         const review = parseReview(page.text, { includeAttachmentNames: false, assignment: item });
         const mergedDueText = [...(review.dueText ?? []), ...item.dueText]
           .filter((line, idx, arr) => line && arr.indexOf(line) === idx)
           .slice(0, 4);
-        listed[i] = {
+        return {
           ...item,
           pageKind: review.pageKind,
           submissionState: review.submissionState,
@@ -428,13 +429,18 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
         };
       } catch (error) {
         if (error instanceof BbError && error.code === 'authentication_required') throw error;
-        listed[i] = {
+        return {
           ...item,
           submissionState: 'unknown',
           attemptOpened: false,
           statusNote: error instanceof BbError ? error.message : '无法读取该作业的提交状态。'
         };
       }
+    });
+    for (let i = 0; i < checked.length; i++) {
+      const result = checked[i];
+      if (result.status === 'rejected') throw result.reason;
+      listed[i] = result.value;
     }
   }
   return {
@@ -1273,7 +1279,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
       return run(async (context) => {
         const assignment = await locate(context, courseId, contentId);
         const target = reviewUrl(assignment, courseId, contentId);
-        const page = await fetchPage(context, target, { timeout: HISTORY_TIMEOUT_MS });
+        const page = await fetchPage(context, target, { timeout: REVIEW_TIMEOUT_MS });
         return {
           courseId,
           contentId,

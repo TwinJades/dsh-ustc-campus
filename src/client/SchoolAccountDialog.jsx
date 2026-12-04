@@ -218,7 +218,7 @@ export function SchoolAccountDialog({
       )}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
-        学校浏览器平时最小化运行，遇到二次验证时可从任务栏打开。密码仅保存在本机 Windows 凭据管理器。
+        学校浏览器平时在后台静默运行，仅遇到二次验证或手动登录时才弹出学校窗口。密码仅保存在本机 Windows 凭据管理器。
       </p>
 
       {/* Current Status Card */}

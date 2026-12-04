@@ -48,6 +48,36 @@ test('reads courses and assignments within fixed paths without opening attempts'
   assert.equal(fake.sim.views, 0, 'listing must not open the assignment entry');
 });
 
+test('bulk status checks overlap four at a time and preserve catalogue order without writes', { timeout: 2500 }, async () => {
+  const ids = [CONTENT, '_21_1', '_22_1', '_23_1', '_24_1'];
+  const fake = createFake({ assignmentIds: ids });
+  const get = fake.context.request.get;
+  const gate = Promise.withResolvers();
+  const fourStarted = Promise.withResolvers();
+  let count = 0, active = 0, peak = 0;
+  fake.context.request.get = async (url, options) => {
+    if (new URL(url).pathname === '/webapps/assignment/uploadAssignment') {
+      assert.match(url, /mode=view/);
+      peak = Math.max(peak, ++active);
+      if (++count === 4) fourStarted.resolve();
+      await gate.promise;
+      active--;
+    }
+    return get(url, options);
+  };
+  const bb = createBb({ withSchoolContext: callback => callback(fake.context) });
+  const result = bb.listAssignments({ courseId: COURSE, checkStatus: true });
+  await fourStarted.promise;
+  assert.equal(count, 4);
+  gate.resolve();
+  const out = await result;
+  assert.deepEqual(out.assignments.map(row => row.contentId), ids);
+  assert.ok(out.assignments.every(row => row.submissionState === 'not_submitted'));
+  assert.equal(out.attemptsOpened, false);
+  assert.equal(peak, 4);
+  assert.equal(fake.sim.posts, 0);
+});
+
 test('inspect reports history without treating it as a new submission', async (t) => {
   const { bb, fake } = makeBb(t);
   fake.sim.history = true;

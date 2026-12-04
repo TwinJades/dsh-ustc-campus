@@ -526,7 +526,7 @@ export function parseExamTable(html, { from, through } = {}) {
   };
 }
 
-export function createExams({ withSchoolContext } = {}) {
+export function createExams({ withSchoolContext, cache } = {}) {
   if (typeof withSchoolContext !== 'function') {
     throw new TypeError('withSchoolContext must be a function');
   }
@@ -567,8 +567,7 @@ export function createExams({ withSchoolContext } = {}) {
     return value;
   }
 
-  async function read(input = {}) {
-    const range = readRange(input);
+  function load() {
     return run(async (context) => {
       const studentId = await discoverStudentId(context);
       const path = `${EXAM_INFO_PREFIX}${studentId}`;
@@ -578,11 +577,9 @@ export function createExams({ withSchoolContext } = {}) {
         (candidate) => candidate === path,
         '考试安排'
       );
-      const parsed = parseExamTable(page.text, range);
+      const parsed = parseExamTable(page.text);
       return {
         state: parsed.entries.length > 0 ? 'ok' : 'empty',
-        from: range.from,
-        through: range.through,
         timezone: 'Asia/Shanghai',
         source: EXAM_SOURCE,
         scope: 'current_semester',
@@ -601,5 +598,22 @@ export function createExams({ withSchoolContext } = {}) {
     });
   }
 
-  return Object.freeze({ read });
+  function snapshot({ force = false } = {}) {
+    return cache ? cache.refresh('exams', load, {
+      maxAge: 2 * 60 * 60_000,
+      force,
+      backoff: error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED'].includes(error?.code)
+    }) : load();
+  }
+
+  async function read(input = {}) {
+    const range = readRange(input);
+    const all = await snapshot();
+    if (!all) fail('学校会话已变化或暂不可用，请重新查询考试安排。', 'not_connected');
+    const entries = all.entries.filter(({ date }) => date >= range.from && date <= range.through);
+    return { ...all, ...range, state: entries.length ? 'ok' : 'empty', entries,
+      count: entries.length, outsideRange: all.entries.length - entries.length };
+  }
+
+  return Object.freeze({ read, snapshot });
 }

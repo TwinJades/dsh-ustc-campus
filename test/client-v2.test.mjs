@@ -217,3 +217,25 @@ test('date & url helpers format Asia/Shanghai dates and sanitize external URLs',
   assert.equal(safeExternalUrl('javascript:alert(1)'), null);
   assert.equal(safeExternalUrl('https://user:pass@example.com/'), null);
 });
+
+test('v0.3 frontend polish: AgendaView SWR & no demo, FeedView pagination, ServicesView streamlined & Grades dialog', () => {
+  const agendaSrc = readFileSync(join(ROOT, 'src', 'client', 'AgendaView.jsx'), 'utf8');
+  assert.equal(/\bshowDemo\b|\bincludeDemo\b|示例课表/.test(agendaSrc), false, 'AgendaView must remove demo schedule UI and state');
+  assert.ok(agendaSrc.includes('agenda?.stale') && agendaSrc.includes('agenda?.syncing'), 'AgendaView must handle SWR stale/syncing');
+  assert.ok(agendaSrc.includes('uc-icon-spin'), 'AgendaView must show subtle sync spin indicator');
+
+  const feedSrc = readFileSync(join(ROOT, 'src', 'client', 'FeedView.jsx'), 'utf8');
+  assert.ok(feedSrc.includes('PAGE_SIZE = 20'), 'FeedView must default pageSize to 20');
+  assert.ok(feedSrc.includes('uc-pagination'), 'FeedView must render MD3 pagination bar');
+  assert.ok(feedSrc.includes('feedData?.total'), 'FeedView must display backend total count');
+
+  const servicesSrc = readFileSync(join(ROOT, 'src', 'client', 'ServicesView.jsx'), 'utf8');
+  assert.equal(servicesSrc.includes('MdSegmentedButton'), false, 'ServicesView must remove workday/holiday segmented button');
+  assert.ok(servicesSrc.includes('dayBadge'), 'ServicesView must render backend dayBadge');
+  assert.ok(servicesSrc.includes('isVacationMonth'), 'ServicesView must support vacation month corner note');
+  assert.ok(servicesSrc.includes('<GradesDialog') && servicesSrc.includes('<MdDialog'), 'ServicesView must gate grades inside MdDialog');
+
+  assert.ok(material.includes('.uc-pagination'), 'material.mjs must style pagination bar');
+  assert.ok(material.includes('.uc-shuttle-date-group'), 'material.mjs must style shuttle date badge group');
+  assert.ok(material.includes('.uc-icon-spin'), 'material.mjs must style sync spin animation');
+});

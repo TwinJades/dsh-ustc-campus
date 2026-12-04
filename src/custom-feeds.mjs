@@ -340,12 +340,14 @@ export function createCustomFeeds(options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
 
   const store = loadStore(read);
+  let revision = 0;
   let refreshing = null;
   let lastAttempt = 0;
   let closed = false;
   let controller = null;
 
   function persist() {
+    revision++;
     try {
       write(STORE_KEY, store);
     } catch {
@@ -507,6 +509,7 @@ export function createCustomFeeds(options = {}) {
     add,
     remove,
     refresh,
+    revision: () => revision,
     getItems,
     getSourceStatuses,
     getItemById,

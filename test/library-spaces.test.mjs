@@ -227,6 +227,17 @@ test('navigation to an identity provider is reported as not connected', async ()
   assert.equal(fakePage.state.closed, true);
 });
 
+test('stable CAS login screens stop without polling the library API', async () => {
+  for (const host of ['id.ustc.edu.cn', 'passport.ustc.edu.cn']) {
+    let waits = 0;
+    const fakePage = page({ finalUrl: `https://${host}/login`, waitForTimeout: async () => { waits++; } });
+    const { context, calls } = contextWith(() => assert.fail('login wall must not be polled through userInfo'), { page: fakePage });
+    assert.equal((await reader(context).categories()).state, 'not_connected');
+    assert.deepEqual(paths(calls), []);
+    assert.equal(waits, 2);
+  }
+});
+
 test('an aborted navigation that lands on an identity host is not connected', async () => {
   const fakePage = page({
     finalUrl: 'https://id.ustc.edu.cn/cas/login?service=example',
@@ -789,5 +800,5 @@ test('openSession coalesces concurrent callers and allows an in-flight SSO redir
   assert.equal(cats.state, 'ok');
   assert.equal(avail.state, 'ok');
   assert.equal(newPageCalls, 1);
-  assert.ok(infoCalls >= 2);
+  assert.equal(infoCalls, 1);
 });

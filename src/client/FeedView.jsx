@@ -9,6 +9,8 @@ import {
 } from './api.mjs';
 import {
   BookmarkIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CloseIcon,
   PlusIcon,
   RefreshIcon,
@@ -30,6 +32,32 @@ import {
   MdStatusBanner,
   SafeLink
 } from './ui.jsx';
+
+const PAGE_SIZE = 20;
+
+function buildPageNumbers(current, total) {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages = new Set([1, total, current - 1, current, current + 1]);
+  if (current <= 3) {
+    pages.add(2);
+    pages.add(3);
+    pages.add(4);
+  }
+  if (current >= total - 2) {
+    pages.add(total - 3);
+    pages.add(total - 2);
+    pages.add(total - 1);
+  }
+  const sorted = Array.from(pages).filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+  const result = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) result.push('…');
+    result.push(sorted[i]);
+  }
+  return result;
+}
 
 function readStoredInterests() {
   try {
@@ -56,6 +84,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const [keywordInput, setKeywordInput] = useState('');
   const [keyword, setKeyword] = useState('');
   const [interests, setInterests] = useState(() => readStoredInterests());
+  const [page, setPage] = useState(1);
 
   const [feedData, setFeedData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -68,7 +97,9 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
 
+  const containerRef = useRef(null);
   const seqRef = useRef(0);
+  const prevAccountRef = useRef(accountVersion);
   const pendingDislikesRef = useRef(new Map());
 
   const buildQueryArgs = useCallback(() => ({
@@ -77,16 +108,27 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     intent: intent === 'all' ? undefined : intent,
     keyword: keyword.trim() || undefined,
     sort,
-    interests
-  }), [source, category, intent, keyword, sort, interests]);
+    interests,
+    page,
+    pageSize: PAGE_SIZE
+  }), [source, category, intent, keyword, sort, interests, page]);
+
+  const latestArgsRef = useRef(null);
+  latestArgsRef.current = buildQueryArgs();
 
   const loadFeed = useCallback(async () => {
     const seq = ++seqRef.current;
+    const args = buildQueryArgs();
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await campusApi('feed', buildQueryArgs());
-      if (seq === seqRef.current) setFeedData(data);
+      const data = await campusApi('feed', args);
+      if (seq === seqRef.current) {
+        setFeedData(data);
+        if (Number.isInteger(data?.page) && data.page >= 1 && data.page !== args.page) {
+          setPage(data.page);
+        }
+      }
     } catch (err) {
       if (seq === seqRef.current) setErrorMsg(err.message);
     } finally {
@@ -95,19 +137,32 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   }, [buildQueryArgs]);
 
   const syncFeed = useCallback(async (force = false) => {
+    const startSeq = seqRef.current;
     setRefreshing(true);
     if (force) setErrorMsg('');
     try {
-      const data = await campusApi('refresh', { force, ...buildQueryArgs() });
-      setFeedData(data);
+      const data = await campusApi('refresh', { force, ...(latestArgsRef.current ?? buildQueryArgs()) });
+      if (seqRef.current === startSeq) {
+        setFeedData(data);
+      } else {
+        void loadFeed();
+      }
     } catch (err) {
       if (force) setErrorMsg(err.message);
     } finally {
       setRefreshing(false);
     }
-  }, [buildQueryArgs]);
+  }, [buildQueryArgs, loadFeed]);
 
-  // Query whenever filters or account change
+  // Reset to page 1 when account changes
+  useEffect(() => {
+    if (prevAccountRef.current !== accountVersion) {
+      prevAccountRef.current = accountVersion;
+      setPage(1);
+    }
+  }, [accountVersion]);
+
+  // Query whenever filters, page, or account change
   useEffect(() => {
     void loadFeed();
   }, [loadFeed, accountVersion]);
@@ -218,19 +273,41 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const handleInterestsChanged = (nextList) => {
     setInterests(nextList);
     writeStoredInterests(nextList);
+    setPage(1);
+  };
+
+  const totalCount = feedData?.total ?? visibleItems.length;
+  const safeTotalPages = Math.max(1, feedData?.totalPages ?? 1);
+  const currentPage = Math.min(safeTotalPages, Math.max(1, feedData?.page ?? page));
+
+  const goToPage = (nextPage) => {
+    const target = Math.min(safeTotalPages, Math.max(1, nextPage));
+    if (target === currentPage) return;
+    setPage(target);
+    const reduceMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const behavior = reduceMotion ? 'auto' : 'smooth';
+    const scroller = containerRef.current?.closest('.uc-scroll-area');
+    if (scroller && typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({ top: 0, behavior });
+    } else {
+      containerRef.current?.scrollIntoView?.({ behavior, block: 'start' });
+    }
   };
 
   const failedSourcesCount = (feedData?.sources ?? []).filter((s) => s.error).length;
 
   return (
-    <div className="uc-page-container uc-page-container--narrow">
+    <div ref={containerRef} className="uc-page-container uc-page-container--narrow">
       {/* Controls & Filters */}
       <div className="uc-surface-card uc-feed-controls">
         <div className="uc-feed-bar-top">
           <MdSegmentedButton
             ariaLabel="内容意图筛选"
             value={intent}
-            onChange={setIntent}
+            onChange={(nextIntent) => {
+              setIntent(nextIntent);
+              setPage(1);
+            }}
             options={[
               { value: 'all', label: '全部' },
               { value: 'activity', label: '活动' },
@@ -263,6 +340,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
           onSubmit={(e) => {
             e.preventDefault();
             setKeyword(keywordInput);
+            setPage(1);
           }}
         >
           <div className="uc-search-bar">
@@ -274,7 +352,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
               value={keywordInput}
               onChange={(e) => {
                 setKeywordInput(e.target.value);
-                if (!e.target.value) setKeyword('');
+                if (!e.target.value && keyword) {
+                  setKeyword('');
+                  setPage(1);
+                }
               }}
             />
             {keywordInput ? (
@@ -283,6 +364,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                 onClick={() => {
                   setKeywordInput('');
                   setKeyword('');
+                  setPage(1);
                 }}
                 style={{ width: 28, height: 28 }}
               >
@@ -293,7 +375,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
           <MdChip
             selected={sort === 'recommended'}
-            onClick={() => setSort((s) => (s === 'recommended' ? 'time' : 'recommended'))}
+            onClick={() => {
+              setSort((s) => (s === 'recommended' ? 'time' : 'recommended'));
+              setPage(1);
+            }}
           >
             {sort === 'recommended' ? '为你推荐' : '按时间排序'}
           </MdChip>
@@ -303,7 +388,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
             className="uc-select"
             style={{ width: 'auto', minWidth: 136 }}
             value={category}
-            onChange={(e) => setCategory(e.target.value)}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="">全部分类</option>
             {Object.entries(FEED_CATEGORY_LABELS).map(([id, label]) => (
@@ -316,7 +404,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
             className="uc-select"
             style={{ width: 'auto', minWidth: 148, maxWidth: 220 }}
             value={source}
-            onChange={(e) => setSource(e.target.value)}
+            onChange={(e) => {
+              setSource(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="">全部来源 ({feedData?.sources?.length ?? 25})</option>
             {(feedData?.sources ?? []).map((s) => (
@@ -342,7 +433,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
             onClick={() => setShowSourcesSummary((v) => !v)}
           >
             <span className="uc-tabular">
-              共 {visibleItems.length} 条 · {(feedData?.sources ?? []).length} 个来源
+              共 {totalCount} 条 · {(feedData?.sources ?? []).length} 个来源
               {failedSourcesCount ? `（${failedSourcesCount} 个暂异常）` : ''}
             </span>
           </button>
@@ -387,6 +478,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                 setSource('');
                 setKeywordInput('');
                 setKeyword('');
+                setPage(1);
               }}
             >
               重置筛选条件
@@ -491,6 +583,51 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
           })}
         </div>
       )}
+
+      {totalCount > 0 ? (
+        <nav className="uc-pagination" aria-label="资讯分页">
+          <span className="uc-pagination-info uc-muted uc-tabular">
+            共 {totalCount} 条 · 第 {currentPage} / {safeTotalPages} 页
+          </span>
+          <div className="uc-pagination-controls">
+            <MdButton
+              variant="outlined"
+              size="sm"
+              icon={<ChevronLeftIcon size={15} />}
+              disabled={currentPage <= 1 || loading}
+              onClick={() => goToPage(currentPage - 1)}
+            >
+              上一页
+            </MdButton>
+            {buildPageNumbers(currentPage, safeTotalPages).map((entry, idx) => (
+              entry === '…' ? (
+                <span key={`ellipsis-${idx}`} className="uc-page-ellipsis" aria-hidden="true">…</span>
+              ) : (
+                <button
+                  key={entry}
+                  type="button"
+                  className="uc-page-btn uc-tabular"
+                  aria-current={entry === currentPage ? 'page' : undefined}
+                  aria-label={`第 ${entry} 页`}
+                  disabled={loading}
+                  onClick={() => goToPage(entry)}
+                >
+                  {entry}
+                </button>
+              )
+            ))}
+            <MdButton
+              variant="outlined"
+              size="sm"
+              disabled={currentPage >= safeTotalPages || loading}
+              onClick={() => goToPage(currentPage + 1)}
+            >
+              <span>下一页</span>
+              <ChevronRightIcon size={15} />
+            </MdButton>
+          </div>
+        </nav>
+      ) : null}
 
       {/* Recommender Profile Dialog */}
       <FeedProfileDialog

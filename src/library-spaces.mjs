@@ -44,11 +44,11 @@ const MAX_LIMIT = 50;
 const MAX_PAGE = 100;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 20_000;
-const NAVIGATION_TIMEOUT_MS = 25_000;
+const SESSION_TIMEOUT_MS = 8_000;
 const MAX_PAGE_ROWS = 500;
 const MAX_OCCUPIED_INTERVALS = 200;
-const SESSION_POLLS = 60;
 const SESSION_POLL_MS = 250;
+const LOGIN_SETTLE_POLLS = 3;
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
@@ -289,13 +289,13 @@ function parseEnvelope(text) {
   return { kind: 'ok', envelope: body };
 }
 
-async function getEnvelope(context, url) {
+async function getEnvelope(context, url, timeout = REQUEST_TIMEOUT_MS) {
   const request = context?.request;
   if (!request || typeof request.get !== 'function') return { kind: 'not_connected' };
   let response;
   try {
     response = await request.get(url, {
-      timeout: REQUEST_TIMEOUT_MS,
+      timeout,
       maxRedirects: 0,
       failOnStatusCode: false,
       headers: { accept: 'application/json' }
@@ -384,13 +384,13 @@ function checkPageSite(page) {
   return { kind: 'ok' };
 }
 
-async function navigateToEntry(page) {
+async function navigateToEntry(page, timeout) {
   if (!page || typeof page.goto !== 'function') return { kind: 'failure' };
   let response;
   try {
     response = await page.goto(ENTRY_URL, {
       waitUntil: 'commit',
-      timeout: NAVIGATION_TIMEOUT_MS
+      timeout
     });
   } catch {
     const failedUrl = currentUrl(page);
@@ -409,40 +409,41 @@ async function navigateToEntry(page) {
   }
   return site;
 }
-
-async function readUserInfo(context) {
-  const info = await getEnvelope(context, officialUrl(USER_INFO_PATH));
+async function readUserInfo(context, timeout) {
+  const info = await getEnvelope(context, officialUrl(USER_INFO_PATH), timeout);
   if (info.kind !== 'ok') return info;
   const data = info.envelope.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { kind: 'failure' };
   return { kind: 'ok' };
 }
 
-async function verifySession(context, page) {
-  let info = await readUserInfo(context);
-  if (info.kind === 'not_connected' && page && typeof page.waitForTimeout === 'function') {
-    // Allow automatic CAS SSO redirect chains to finish before treating identity host as a login wall.
-    for (let attempt = 0; attempt < SESSION_POLLS; attempt += 1) {
-      const url = currentUrl(page);
-      if (url && IDENTITY_HOSTS.has(url.hostname) && url.hostname === 'id.ustc.edu.cn' && typeof page.locator === 'function') {
+async function verifySession(context, page, deadline) {
+  let lastUrl;
+  let settled = 0;
+  let info = { kind: 'not_connected' };
+  while (Date.now() < deadline) {
+    const url = page && currentUrl(page);
+    if (url && IDENTITY_HOSTS.has(url.hostname)) {
+      if (typeof page.waitForTimeout !== 'function') return info;
+      if (typeof page.locator === 'function') {
         try {
-          if (await page.locator('input[type="password"]').count() > 0) {
-            return { kind: 'not_connected' };
-          }
-        } catch { /* ignore */ }
+          if (await page.locator('input[type="password"]').count() > 0) return info;
+        } catch { /* redirect may replace the document */ }
       }
-      try {
-        await page.waitForTimeout(SESSION_POLL_MS);
-      } catch {
-        break;
-      }
-      info = await readUserInfo(context);
-      if (info.kind !== 'not_connected') break;
+      settled = url.href === lastUrl ? settled + 1 : 1;
+      lastUrl = url.href;
+      if (settled >= LOGIN_SETTLE_POLLS) return info;
+    } else {
+      if (page && checkPageSite(page).kind !== 'ok') return { kind: 'failure' };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      info = await readUserInfo(context, Math.min(2_000, remaining));
+      if (info.kind !== 'not_connected' || typeof page?.waitForTimeout !== 'function') return info;
     }
-  }
-  if (page && info.kind !== 'ok') {
-    const site = checkPageSite(page);
-    if (site.kind !== 'ok') return site;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try { await page.waitForTimeout(Math.min(SESSION_POLL_MS, remaining)); }
+    catch { break; }
   }
   return info;
 }
@@ -457,7 +458,8 @@ async function openSession(context) {
   if (active) return active;
 
   const run = (async () => {
-    if (typeof context.newPage !== 'function') return verifySession(context, null);
+    const deadline = Date.now() + SESSION_TIMEOUT_MS;
+    if (typeof context.newPage !== 'function') return verifySession(context, null, deadline);
     let page;
     try {
       page = await context.newPage();
@@ -466,9 +468,11 @@ async function openSession(context) {
     }
     try {
       await installNavigationGuard(page);
-      const navigation = await navigateToEntry(page);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { kind: 'failure' };
+      const navigation = await navigateToEntry(page, Math.min(3_000, remaining));
       if (navigation.kind !== 'ok') return navigation;
-      return await verifySession(context, page);
+      return await verifySession(context, page, deadline);
     } finally {
       await closePage(page);
     }
@@ -753,7 +757,7 @@ export function createLibrarySpaces({ withSchoolContext } = {}) {
       const returned = await withSchoolContext(async (context) => {
         captured = await operation(context);
         return captured;
-      });
+      }, { refreshCas: false });
       if (isResult(returned)) return returned;
       if (isResult(captured)) return captured;
       return fallback('failure');

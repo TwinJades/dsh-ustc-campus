@@ -8,6 +8,7 @@ import {
   shanghaiEpoch
 } from './public-fetch.mjs';
 import { createRecommender } from './recommender.mjs';
+import { mapLimited } from './concurrency.mjs';
 
 export const FEED_CATEGORY_LABELS = Object.freeze({
   campus: '学校要闻与综合公告',
@@ -1273,44 +1274,6 @@ function buildReason(item, interests, agenda, coverage, nowMs) {
   return reasons.join('；');
 }
 
-function scoreItem(item, interests, agenda, nowMs) {
-  const haystack = `${item.title} ${item.location ?? ''}`.toLowerCase();
-  let score = 0;
-  for (const term of interests) {
-    if (haystack.includes(term.toLowerCase())) score += 30;
-  }
-
-  if (itemKindOf(item) === 'event') {
-    if (item.past) {
-      score -= 100;
-    } else if (item.start != null) {
-      score += 20;
-      if (item.start - nowMs <= 7 * 24 * 60 * 60 * 1000) score += 10;
-      if (overlapsAgenda(item, agenda)) score -= 50;
-    } else {
-      score -= 5;
-    }
-  } else {
-    score += 5;
-  }
-  return score;
-}
-
-function sortItems(items, sort, interests, agenda, nowMs) {
-  if (sort === 'recommend') {
-    const withScore = items.map((item) => ({
-      item,
-      score: scoreItem(item, interests, agenda, nowMs)
-    }));
-    withScore.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return compareChronological(a.item, b.item);
-    });
-    return withScore.map((entry) => entry.item);
-  }
-
-  return [...items].sort(compareChronological);
-}
 
 function publicItem(item, interests, agenda, nowMs, coverage, sourceMeta = null) {
   const past = computePast(item, nowMs);
@@ -1352,33 +1315,13 @@ function memoryStore() {
 
 const REFRESH_CONCURRENCY = 6;
 
-async function mapWithConcurrency(items, concurrency, worker) {
-  const results = new Array(items.length);
-  let nextIndex = 0;
-  async function runWorker() {
-    while (nextIndex < items.length) {
-      const idx = nextIndex;
-      nextIndex += 1;
-      try {
-        const value = await worker(items[idx], idx);
-        results[idx] = { status: 'fulfilled', value };
-      } catch (reason) {
-        results[idx] = { status: 'rejected', reason };
-      }
-    }
-  }
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runWorker());
-  await Promise.all(workers);
-  return results;
-}
 
 /**
  * createFeed({read, write, fetch, now})
  *
  * `read`/`write` are synchronous key/value storage supplied by the host,
- * `fetch` and `now` are injectable for tests.  `query` is synchronous and
- * returns the last good cache immediately; a stale cache is refreshed in the
- * background (call `refresh({force:true})` when the caller wants to await it).
+ * `fetch` and `now` are injectable for tests. `query` is strictly local;
+ * callers use `refresh` when they want to check the network.
  */
 export function createFeed(options = {}) {
   const fallback = memoryStore();
@@ -1388,6 +1331,7 @@ export function createFeed(options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
 
   const cache = loadCache(read);
+  let revision = 0;
   let fallbackRecommender = null;
   let refreshing = null;
   let lastAttempt = 0;
@@ -1395,6 +1339,7 @@ export function createFeed(options = {}) {
   let controller = null;
 
   function writeCache() {
+    revision++;
     try {
       write(CACHE_KEY, cache);
     } catch {
@@ -1438,7 +1383,7 @@ export function createFeed(options = {}) {
     lastAttempt = refreshNow;
     const signal = controller.signal;
 
-    const results = await mapWithConcurrency(SOURCE_IDS, REFRESH_CONCURRENCY, async (id) => {
+    const results = await mapLimited(SOURCE_IDS, REFRESH_CONCURRENCY, async (id) => {
       const source = FEED_SOURCES[id];
       const html = await fetchText(source.url, {
         fetch: fetchImpl,
@@ -1528,14 +1473,6 @@ export function createFeed(options = {}) {
     return refreshing;
   }
 
-  function maybeAutoRefresh(selectedIds) {
-    if (closed || refreshing) return;
-    if (!selectedIds.some((id) => isStale(id))) return;
-    if (lastAttempt > 0 && now() - lastAttempt < RETRY_AFTER_FAILURE_MS) return;
-    refresh().catch(() => {
-      /* surfaced through source metadata on the next query */
-    });
-  }
 
   function getItemById(id) {
     for (const srcId of SOURCE_IDS) {
@@ -1555,7 +1492,6 @@ export function createFeed(options = {}) {
 
   function query(queryOptions = {}) {
     const selectedIds = normalizeSourceFilter(queryOptions?.source, queryOptions?.category);
-    maybeAutoRefresh(selectedIds);
 
     const sourceTokens = filterTokens(queryOptions?.source);
     const categoryTokens = filterTokens(queryOptions?.category);
@@ -1594,6 +1530,8 @@ export function createFeed(options = {}) {
       if (categoryTokens && !categoryTokens.includes(cat)) continue;
       items.push(extra);
     }
+    const seenIds = new Set();
+    items = items.filter(item => !seenIds.has(item.id) && seenIds.add(item.id));
 
     if (keyword) {
       items = items.filter((item) => {
@@ -1630,7 +1568,7 @@ export function createFeed(options = {}) {
         }
       });
     } else {
-      sorted = sortItems(projected, sort, interests, agenda, nowMs);
+      sorted = projected.sort(compareChronological);
     }
 
     return {
@@ -1650,5 +1588,5 @@ export function createFeed(options = {}) {
     refreshing = null;
   }
 
-  return { query, refresh, close, getItemById };
+  return { query, refresh, close, getItemById, revision: () => revision };
 }

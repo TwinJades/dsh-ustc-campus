@@ -11,6 +11,8 @@ import { sanitizeText } from './public-fetch.mjs';
 
 export const MAX_ICS = 1024 * 1024;
 const MAX_SCHOOL_ENTRIES = 2000;
+const FEED_SNAPSHOT_LIMIT = 12;
+const NO_EXTRA_ITEMS = [];
 const localKinds = new Set(['course', 'exam']);
 const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
 export class CampusInputError extends Error {}
@@ -41,13 +43,26 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   };
   const feed = createFeed({ read, write, now, fetch });
   const customFeeds = createCustomFeeds({ read, write, now, fetch });
-  const recommender = createRecommender({ read, write, now });
+  let feedbackVersion = 0;
+  const recommender = createRecommender({ read, now, write(key, value) {
+    feedbackVersion++;
+    write(key, value);
+  } });
   const lastExtraItemsById = new Map();
   const materials = createMaterials({ read, write, now, fetch });
   const localItems = createLocalItems({ read, write, now });
   let schedule = read('schedule') ?? {};
   let saved = read('saved') ?? {};
   let recommendationAgenda;
+  const feedSnapshots = new Map();
+  let snapshotsVersion;
+  let indexedExtras;
+
+  function clearExtraFeedData() {
+    lastExtraItemsById.clear();
+    indexedExtras = undefined;
+    feedSnapshots.clear();
+  }
   const range = (from, through) => {
     let start, last;
     try { start = localMidnight(from); last = localMidnight(through); }
@@ -196,12 +211,46 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     return customFeeds.getSourceMeta(srcId) ?? null;
   }
   function queryFeed(options = {}) {
-    const from = shDate(now());
-    if (options.sort === 'recommended' && recommendationAgenda?.from !== from) {
+    const nowMs = now();
+    const from = shDate(nowMs);
+    const recommended = options.sort === 'recommended' || options.sort === 'recommend';
+    if (recommended && recommendationAgenda?.from !== from) {
       recommendationAgenda = agenda({ from, through: shDate(localMidnight(from) + 30 * DAY) });
     }
-    const coverage = options.sort === 'recommended' ? recommendationAgenda : null;
-    const interests = Array.isArray(options.interests) ? options.interests.slice(0, 12).map(x => String(x).slice(0, 64)) : [];
+    const coverage = recommended ? recommendationAgenda : null;
+    const hostExtraItems = Array.isArray(options.extraItems) ? options.extraItems : NO_EXTRA_ITEMS;
+    if (hostExtraItems !== indexedExtras) {
+      clearExtraFeedData();
+      indexedExtras = hostExtraItems;
+      for (const item of hostExtraItems) if (item?.id) lastExtraItemsById.set(item.id, item);
+    }
+    const version = `${feed.revision()}/${customFeeds.revision()}/${feedbackVersion}/${Math.floor(nowMs / 60_000)}`;
+    if (snapshotsVersion !== version) {
+      snapshotsVersion = version;
+      feedSnapshots.clear();
+    }
+    const key = JSON.stringify([options.source, options.category, options.intent, options.keyword, recommended,
+      options.interests, options.courseTitles]);
+    let snapshot = feedSnapshots.get(key);
+    if (!snapshot || snapshot.coverage !== coverage || snapshot.extraSources !== options.extraSources || snapshot.saved !== saved) {
+      snapshot = { coverage, extraSources: options.extraSources, saved, result: computeFeed(options, coverage, hostExtraItems) };
+      feedSnapshots.delete(key);
+      if (feedSnapshots.size >= FEED_SNAPSHOT_LIMIT) feedSnapshots.delete(feedSnapshots.keys().next().value);
+      feedSnapshots.set(key, snapshot);
+    }
+    const { items, sources } = snapshot.result;
+    const total = items.length;
+    const paginated = options.page != null || options.pageSize != null;
+    const rawSize = options.pageSize == null ? 20 : Number(options.pageSize);
+    const pageSize = paginated ? Math.min(100, Math.max(1, Number.isNaN(rawSize) ? 20 : Math.trunc(rawSize))) : Math.max(1, total);
+    const totalPages = Math.ceil(total / pageSize);
+    const page = paginated ? Math.max(1, Math.min(totalPages, Math.trunc(Number(options.page) || 1))) : 1;
+    const visible = paginated ? items.slice((page - 1) * pageSize, page * pageSize) : items;
+    return { sources, total, page, pageSize, totalPages, hasMore: page < totalPages,
+      items: visible.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
+  }
+
+  function computeFeed(options, coverage, hostExtraItems) {
     const importedTitles = (coverage?.entries ?? [])
       .filter(entry => entry.kind === 'course' || entry.kind === 'exam')
       .map(entry => entry.title)
@@ -211,25 +260,18 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       : [];
     const courseTitles = [...new Set([...hostCourseTitles, ...importedTitles])].slice(0, 40);
     const savedTitles = Object.values(saved).map(item => item.title).filter(Boolean).slice(0, 20);
-    const hostExtraItems = Array.isArray(options.extraItems) ? options.extraItems : [];
-    for (const item of hostExtraItems) {
-      if (item && typeof item === 'object' && item.id) {
-        if (lastExtraItemsById.size >= 400) lastExtraItemsById.clear();
-        lastExtraItemsById.set(item.id, item);
-      }
-    }
     const extraItems = [...customFeeds.getItems(), ...hostExtraItems];
     const extraSources = [
       ...customFeeds.getSourceStatuses(),
       ...(Array.isArray(options.extraSources) ? options.extraSources : [])
     ];
-    const result = feed.query({
+    return feed.query({
       source: options.source,
       category: options.category,
       intent: options.intent,
       keyword: options.keyword,
       sort: options.sort,
-      interests,
+      interests: Array.isArray(options.interests) ? options.interests.slice(0, 12).map(x => String(x).slice(0, 64)) : [],
       extraItems,
       extraSources,
       recommender,
@@ -239,7 +281,6 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         ...range(coverage.from, coverage.through), complete: coverage.imported.length > 0 && !coverage.truncated && !coverage.warnings.length,
       } : undefined
     });
-    return { ...result, items: result.items.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
   function saveEvent({ id, action = 'save' } = {}) {
     if (typeof id !== 'string' || !id || id.length > 200 || !['save', 'remove'].includes(action)) throw new CampusInputError('无效的活动 ID 或操作');
@@ -335,6 +376,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   }
   return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, mutateItem, findItems,
     recordFeedFeedback, feedProfile, listCustomFeeds, addCustomFeed, removeCustomFeed,
+    validateAgendaRange: range, clearExtraFeedData,
     refresh: async options => {
       const [feedResult] = await Promise.all([feed.refresh(options), customFeeds.refresh(options)]);
       return feedResult;

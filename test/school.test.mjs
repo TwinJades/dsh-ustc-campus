@@ -12,6 +12,7 @@ import {
   SCHOOL_SOURCE,
   SCHOOL_STATUS_FILE
 } from '../src/school.mjs';
+import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 
 const INFO_URL = 'https://jw.ustc.edu.cn/for-std/course-table/info/123456';
 const PASSPORT_URL = 'https://passport.ustc.edu.cn/login?service=https%3A%2F%2Fjw.ustc.edu.cn';
@@ -231,6 +232,9 @@ test('login opens the official page and returns pending without waiting for auth
   assert.equal(pending.count, null);
   assert.equal(page.gotos[0], SCHOOL_LOGIN_URL);
   assert.equal(launcher.launches[0].options.headless, false);
+  assert.equal(launcher.launches[0].options.timeout, 20_000);
+  assert.ok(launcher.launches[0].options.args.includes('--disable-session-crashed-bubble'));
+  assert.ok(launcher.launches[0].options.args.includes('--hide-crash-restore-bubble'));
   assert.ok(launcher.launches[0].profileDir.startsWith(dir));
   assert.ok(launcher.launches[0].profileDir.includes(SCHOOL_PROFILE_DIR));
 
@@ -242,14 +246,23 @@ test('login opens the official page and returns pending without waiting for auth
   assert.equal((await school.status()).state, 'unavailable');
 });
 
-test('login completes in the background and keeps the authenticated context for live summaries', async (t) => {
+test('manual login closes the window and transfers only school cookies to headless summaries', async (t) => {
   const dir = tempDir(t);
   const calls = [];
   const page = fakePage();
   const launcher = makeLauncher({
-    context: () => fakeContext({ page, request: mockRequest({ calls }) })
+    context: index => fakeContext({ ...(index === 0 ? { page } : {}), request: mockRequest({ calls }) })
   });
-  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
+  const schoolCookie = { name: 'school', value: 'session', domain: '.ustc.edu.cn', path: '/' };
+  const imported = [];
+  const launch = async (...args) => {
+    if (launcher.contexts.length) assert.equal(launcher.contexts[0].closed, true);
+    const ctx = await launcher(...args);
+    ctx.cookies = () => [schoolCookie, { ...schoolCookie, domain: 'foreign.example' }];
+    ctx.addCookies = cookies => imported.push(...cookies);
+    return ctx;
+  };
+  const school = createSchool({ dir, launcher: launch, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
   assert.equal((await school.login({manual:true})).state, 'pending');
   page.advance(INFO_URL);
@@ -263,7 +276,9 @@ test('login completes in the background and keeps the authenticated context for 
   assert.equal(status.source, SCHOOL_SOURCE);
   assert.equal(Number.isInteger(status.count), true);
 
-  assert.equal(launcher.contexts[0].closed, false, 'authenticated browser must stay open');
+  assert.deepEqual(imported, [schoolCookie]);
+  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [false, true]);
+  assert.equal(launcher.contexts[1].closed, false);
   assert.deepEqual(calls, [
     SCHOOL_SOURCE,
     `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
@@ -273,12 +288,12 @@ test('login completes in the background and keeps the authenticated context for 
   assert.equal(liveSummary.state, 'connected');
   assert.equal(liveSummary.count, 2);
   assert.equal(liveSummary.scheduleAvailable, true);
-  assert.equal(launcher.launches.length, 1, 'live summary must reuse the authenticated browser');
+  assert.equal(launcher.launches.length, 2, 'live summary must reuse the headless browser');
   assert.equal(calls.length, 6, 'live summary must use the retained cookie jar');
   summaryLeakCheck(liveSummary);
   summaryLeakCheck(status);
   await school.close();
-  assert.equal(launcher.contexts[0].closed, true, 'close must release the retained browser');
+  assert.equal(launcher.contexts[1].closed, true, 'close must release the retained headless browser');
 });
 
 test('summary verifies read-only fixed paths and returns only derived counts', async (t) => {
@@ -297,8 +312,7 @@ test('summary verifies read-only fixed paths and returns only derived counts', a
   assert.equal(summary.scheduleAvailable, true);
   assert.equal(summary.source, SCHOOL_SOURCE);
   assert.equal(launcher.launches.length, 1);
-  assert.equal(launcher.launches[0].options.headless, false);
-  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
+  assert.equal(launcher.launches[0].options.headless, true);
   assert.deepEqual(calls, [
     SCHOOL_SOURCE,
     `${DATA_PREFIX}bizTypeId=7&semesterId=42&dataId=123456`,
@@ -743,6 +757,7 @@ test('simultaneous login calls share a single browser initialization', async (t)
 
   const first = school.login({manual:true});
   const second = school.login({manual:true});
+  await waitFor(() => launches.length === 1);
   assert.equal(launches.length, 1);
   release();
   const [a, b] = await Promise.all([first, second]);
@@ -858,9 +873,7 @@ test('agenda reuses the authenticated browser and serializes with summary', asyn
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
-  await school.login({manual:true});
-  page.advance(INFO_URL);
-  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  await school.summary();
   calls.length = 0;
 
   let release;
@@ -893,6 +906,19 @@ test('agenda reuses the authenticated browser and serializes with summary', asyn
   assert.equal(context.closed, true);
 });
 
+test('one printed schedule captures separate weeks and preserves unmapped-date warnings', async t => {
+  const calls = [];
+  const launcher = makeLauncher({ context: () => fakeContext({ request: mockRequest({ calls, data: DATED_LESSONS, print: DATED_ACTIVITIES }) }) });
+  const school = createSchool({ dir: tempDir(t), launcher });
+  t.after(() => school.close());
+  const snapshot = await school.semesterAgenda();
+  const slice = date => school.sliceAgenda(snapshot, { from: date, through: date });
+  assert.deepEqual(slice('2026-09-11').entries.map(row => row.title), ['秘密课程甲']);
+  assert.deepEqual(slice('2026-09-16').entries.map(row => row.title), ['秘密课程乙']);
+  assert.deepEqual(slice('2026-10-01').warnings, ['no_mapped_dates_in_range']);
+  assert.equal(calls.filter(url => url === PRINT_URL).length, 1);
+});
+
 test('agenda returns only platform-dated rows inside the requested range', async (t) => {
   const dir = tempDir(t);
   const launcher = makeLauncher({
@@ -921,7 +947,7 @@ test('agenda returns only platform-dated rows inside the requested range', async
   for (const internal of ['lessonId', 'courseCode', 'CS1001', 'CS1002', '1001', '1002', '123456']) {
     assert.ok(!serialized.includes(internal), `agenda leaked internal field ${internal}`);
   }
-  assert.equal(existsSync(join(dir, SCHOOL_STATUS_FILE)), false, 'agenda must not persist timetable rows');
+  summaryLeakCheck(JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8')));
   await school.close();
 });
 
@@ -1024,7 +1050,7 @@ test('summary drops the retained browser when the session has expired', async (t
   const dir = tempDir(t);
   const page = fakePage();
   const context = fakeContext({ page, request: mockRequest() });
-  const launcher = makeLauncher({ context: () => context });
+  const launcher = makeLauncher({ context: index => index === 0 ? fakeContext({ page, request: mockRequest() }) : context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
   await school.login({manual:true});
@@ -1065,12 +1091,12 @@ test('agenda is complete when every requested week is mapped', async (t) => {
 test('logout clears only the dedicated profile and returns signed_out', async (t) => {
   const dir = tempDir(t);
   const page = fakePage();
-  const context = fakeContext({ page, request: mockRequest() });
+  const context = fakeContext({ request: mockRequest() });
   let clears = 0;
   context.clearCookies = async () => { clears += 1; };
   context.cookies = () => assert.fail('logout must not export cookies');
   context.storageState = () => assert.fail('logout must not export storage state');
-  const launcher = makeLauncher({ context: () => context });
+  const launcher = makeLauncher({ context: index => index === 0 ? fakeContext({ page, request: mockRequest() }) : context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
   await school.login({manual:true});
@@ -1084,7 +1110,7 @@ test('logout clears only the dedicated profile and returns signed_out', async (t
   assert.equal(result.cookiesCleared, true);
   assert.equal(clears, 1);
   assert.equal(context.closed, true);
-  assert.equal(launcher.launches.length, 1);
+  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [false, true]);
   assert.ok(launcher.launches.every((entry) => entry.profileDir === join(dir, SCHOOL_PROFILE_DIR)));
 
   const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
@@ -1173,9 +1199,9 @@ test('logout is unavailable after close and never reopens the profile', async (t
 test('login reuses a retained session instead of opening the profile twice', async (t) => {
   const dir = tempDir(t);
   const page = fakePage();
-  const context = fakeContext({ page, request: mockRequest() });
+  const context = fakeContext({ request: mockRequest() });
   context.clearCookies = async () => {};
-  const launcher = makeLauncher({ context: () => context });
+  const launcher = makeLauncher({ context: index => index === 0 ? fakeContext({ page, request: mockRequest() }) : context });
   const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 1000 });
 
   await school.login({manual:true});
@@ -1184,7 +1210,7 @@ test('login reuses a retained session instead of opening the profile twice', asy
   const repeated = await school.login();
   assert.equal(repeated.state, 'connected');
   assert.equal(repeated.count, 2);
-  assert.equal(launcher.launches.length, 1);
+  assert.equal(launcher.launches.length, 2);
   assert.equal(context.closed, false);
   await school.close();
 });
@@ -1387,7 +1413,7 @@ test('manual login never fills or reads a password field', async (t) => {
   await school.close();
 });
 
-test('saved sign-in submits once in a minimized browser', async (t) => {
+test('saved sign-in submits once in a headless browser', async (t) => {
   const dir = tempDir(t);
   const vault = fakeVault({ username: 'PB000002', password: 'saved-password' });
   const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
@@ -1396,8 +1422,7 @@ test('saved sign-in submits once in a minimized browser', async (t) => {
 
   const pending = await school.login();
   assert.equal(pending.state, 'pending');
-  assert.equal(launcher.launches[0].options.headless, false);
-  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
+  assert.equal(launcher.launches[0].options.headless, true);
   await waitFor(async () => (await school.status()).state === 'connected', 'stored login did not connect');
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills, [
@@ -1422,21 +1447,22 @@ test('initial sign-in keeps the browser available while MFA is pending', async t
   const dir = tempDir(t);
   const cas = fakeCasPage({afterSubmit:async()=>cas.setBody('请输入验证码')});
   const context = fakeContext({page:cas});
-  const launcher = makeLauncher({context:()=>context});
+  const headed = fakeContext({ page: fakeCasPage() });
+  const launcher = makeLauncher({ context: index => index === 0 ? context : headed });
   const school = createSchool({dir,launcher,vault:fakeVault({username:'PB000002',password:'synthetic'}),pollIntervalMs:1,loginTimeoutMs:200});
   t.after(()=>school.close());
   assert.equal((await school.login()).reason,'auto');
   await waitFor(()=>school.status().reason==='mfa','Separate user verification was not announced');
   const after = school.status();
   assert.equal(after.state,'pending');
-  assert.equal(context.closed,false);
+  assert.equal(context.closed, true);
+  assert.equal(headed.closed, false);
   assert.match(after.message,/任务栏/);
   assert.equal(cas.clicks,1);
-  assert.equal(launcher.launches.length,1);
-  assert.equal(launcher.launches[0].options.headless,false);
+  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [true, false]);
 });
 
-test('an expired session reconnects once in a minimized browser', async (t) => {
+test('an expired session reconnects once in a headless browser', async (t) => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);
   const vault = fakeVault({ username: 'PB000003', password: 'auto-password' });
@@ -1453,8 +1479,7 @@ test('an expired session reconnects once in a minimized browser', async (t) => {
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000003', 'auto-password']);
   assert.equal(vault.state.reads, 1);
-  assert.equal(launcher.launches[1].options.headless, false);
-  assert.ok(launcher.launches[1].options.args.includes('--start-minimized'));
+  assert.equal(launcher.launches[1].options.headless, true);
   assert.equal(loginContext.closed, false, 'the reconnected context is retained');
 
   const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
@@ -1535,43 +1560,43 @@ test('a changed form action is never submitted to', async (t) => {
   await school.close();
 });
 
-test('MFA hands off the same browser without submitting again and resumes after verification', async (t) => {
+test('MFA transfers the challenge and then closes the interactive window without submitting again', async (t) => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);
   const vault = fakeVault({ username: 'PB000007', password: 'mfa-password' });
   const cas = fakeCasPage({ afterSubmit: async () => cas.setBody('请输入验证码') });
   const context = fakeContext({ page: cas, request: mockRequest() });
-  let windowState = 'normal';
-  const states = [];
+  const interactive = fakeCasPage();
+  const headed = fakeContext({ page: interactive, request: mockRequest() });
+  const headless = fakeContext();
+  const challenge = { name: 'cas', value: 'pending', domain: 'id.ustc.edu.cn', path: '/' };
+  context.cookies = () => [challenge];
   let shown = 0;
-  cas.bringToFront = async () => { shown += 1; };
-  context.newCDPSession = async () => ({
-    async send(method, params) {
-      if (method === 'Browser.getWindowForTarget') return { windowId:1, bounds:{windowState} };
-      assert.equal(method,'Browser.setWindowBounds');
-      assert.equal(params.windowId,1);
-      states.push(windowState=params.bounds.windowState);
-    },
-    async detach() {}
-  });
-  const launcher = makeLauncher({context:index=>index===1?context:expiredContext()});
+  interactive.bringToFront = async () => { shown++; };
+  headed.addCookies = cookies => assert.deepEqual(cookies, [challenge]);
+  const launcher = makeLauncher({ context: index => {
+    if (index === 0) return expiredContext();
+    if (index === 1) return context;
+    if (index === 2) { assert.equal(context.closed, true); return headed; }
+    assert.equal(headed.closed, true);
+    return headless;
+  } });
   const school = createSchool({dir,launcher,vault,pollIntervalMs:1,loginTimeoutMs:500});
   t.after(()=>school.close());
 
   await school.summary();
   await waitFor(()=>school.status().reason==='mfa','MFA handoff did not become available');
-  assert.equal(context.closed,false);
-  assert.deepEqual(states,['minimized']);
-  assert.equal(shown,0,'the verification page is not brought forward automatically');
+  assert.equal(headed.closed, false);
+  assert.deepEqual(interactive.gotos, [CAS_SERVICE]);
   assert.equal((await school.login({manual:true})).reason,'mfa');
   assert.equal(shown,1);
-  assert.deepEqual(states,['minimized','normal']);
-  cas.advance(INFO_URL); // The user, not the plugin, completes the challenge.
+  interactive.advance(INFO_URL); // The user, not the plugin, completes the challenge.
   await waitFor(()=>school.status().state==='connected','verified session did not connect');
-  assert.deepEqual(states,['minimized','normal','minimized']);
   assert.equal(cas.clicks,1);
   assert.deepEqual(cas.fills.map(entry=>entry.field),['username','password']);
-  assert.equal(launcher.launches.length,2,'showing verification must not relaunch the browser');
+  assert.equal(interactive.clicks, 0);
+  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [true, true, false, true]);
+  assert.equal(headless.closed, false);
 });
 
 test('saving a different account is refused while the old session is live', async (t) => {
@@ -1580,7 +1605,7 @@ test('saving a different account is refused while the old session is live', asyn
   const page = fakePage();
   const context = fakeContext({ page, request: mockRequest() });
   context.clearCookies = async () => {};
-  const launcher = makeLauncher({ context: () => context });
+  const launcher = makeLauncher({ context: index => index === 0 ? fakeContext({ page, request: mockRequest() }) : context });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
 
   await school.login({ manual: true });
@@ -1670,8 +1695,7 @@ test('stored login follows the official unified-login anchor once and submits th
   assert.equal(cas.anchorClicks, 1, 'the official entry is followed once');
   assert.equal(cas.clicks, 1, 'the live-shaped form is submitted once');
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000011', 'entry-password']);
-  assert.equal(launcher.launches[0].options.headless, false);
-  assert.ok(launcher.launches[0].options.args.includes('--start-minimized'));
+  assert.equal(launcher.launches[0].options.headless, true);
   await school.close();
 });
 
@@ -1747,6 +1771,31 @@ test('saving a different account clears old cookies without deleting the profile
   await school.close();
 });
 
+test('saving another account purges disk and rejects late old-account snapshots before saving credentials', async t => {
+  const dir = tempDir(t);
+  const file = join(dir, 'school-cache.json');
+  const cache = createSnapshotCache(file);
+  await cache.refresh('grades', () => ({ grade: 'prior account' }));
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({ version: 1, state: 'expired', connectedAt: Date.now() }));
+  const vault = fakeVault({ username: 'old', password: 'old-password' });
+  const originalSave = vault.save;
+  vault.save = async data => {
+    assert.equal(existsSync(file), false);
+    await originalSave(data);
+  };
+  const school = createSchool({ dir, vault, invalidateAccountData: cache.clear });
+  t.after(() => school.close());
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const oldRequest = cache.refresh('timetable', () => { entered.resolve(); return gate.promise; });
+  await entered.promise;
+  assert.equal((await school.saveCredentials({ username: 'new', password: 'new-password' })).saved, true);
+  gate.resolve({ title: 'prior account' });
+  assert.equal(await oldRequest, undefined);
+  assert.equal(existsSync(file), false);
+  assert.equal(createSnapshotCache(file).get('grades'), undefined);
+});
+
 test('withSchoolContext allows concurrent readers without serial deadlock', async (t) => {
   const dir = tempDir(t);
   const page = fakePage();
@@ -1754,9 +1803,7 @@ test('withSchoolContext allows concurrent readers without serial deadlock', asyn
   const launcher = makeLauncher({ context: () => context });
   const school = createSchool({ dir, launcher, vault: fakeVault() });
 
-  await school.login({ manual: true });
-  page.advance(INFO_URL);
-  await waitFor(async () => (await school.status()).state === 'connected', 'login did not connect');
+  await school.summary();
 
   let markSecondStarted;
   const secondStarted = new Promise((resolve) => { markSecondStarted = resolve; });

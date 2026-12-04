@@ -147,7 +147,9 @@ export function createBbActions({bb}) {
     }
   }
   async function status(id) {
-    const row=item(id);
+    prune();
+    const row = drafts.get(id);
+    if (!row) return { state: 'not_found', id, message: '找不到此 BB 请求，或请求已过期' };
     if(row.preparation?.state==='uncertain' && !row.busy) {
       row.busy=true;
       try { row.preparation=await bb.submissionStatus({preparationId:row.preparation.preparationId,verify:true}); }

@@ -290,7 +290,8 @@ function charBigrams(str) {
 function jaccardSet(a, b) {
   if (!a || !b || a.size === 0 || b.size === 0) return 0;
   let intersection = 0;
-  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  const small = a.size <= b.size ? a : b;
+  const large = small === a ? b : a;
   for (const key of small) {
     if (large.has(key)) intersection += 1;
   }
@@ -1066,26 +1067,56 @@ export function createRecommender(options = {}) {
     let deduped = candidates;
     if (dedupe && candidates.length > 1) {
       deduped = [];
+      const buckets = new Map();
+      const undated = new Map();
+      const allDates = new Map();
+      const span = 7 * DAY_MS;
+      // Rare grams first. A Jaccard match at 0.75 must share a token in
+      // both prefixes of length |grams| - ceil(0.75 * |grams|) + 1.
+      const counts = new Map();
+      for (const { feat } of candidates) for (const gram of feat.dedupBigrams) counts.set(gram, (counts.get(gram) ?? 0) + 1);
+      const index = (lookup, grams, id) => {
+        for (const gram of grams) {
+          let posting = lookup.get(gram);
+          if (!posting) lookup.set(gram, posting = []);
+          posting.push(id);
+        }
+      };
       for (const cand of candidates) {
-        let merged = false;
-        if (cand.feat.dedupKey.length >= 6) {
-          for (const kept of deduped) {
-            if (kept.feat.sourceId === cand.feat.sourceId) continue;
-            if (kept.feat.itemEpoch != null && cand.feat.itemEpoch != null) {
-              if (Math.abs(kept.feat.itemEpoch - cand.feat.itemEpoch) > 7 * DAY_MS) continue;
-            }
-            const sim = jaccardSet(kept.feat.dedupBigrams, cand.feat.dedupBigrams);
-            if (sim >= 0.75) {
-              const otherLabel = cand.sourceMeta?.label ?? cand.feat.sourceId;
-              if (otherLabel && !kept.alsoIn.includes(otherLabel)) {
-                kept.alsoIn.push(otherLabel);
-              }
-              merged = true;
-              break;
+        const { dedupKey, dedupBigrams: grams, itemEpoch, sourceId } = cand.feat;
+        const week = itemEpoch == null ? null : Math.floor(itemEpoch / span);
+        const prefix = [...grams].sort((a, b) => counts.get(a) - counts.get(b) || (a < b ? -1 : a > b ? 1 : 0))
+          .slice(0, grams.size - Math.ceil(0.75 * grams.size) + 1);
+        let match = Infinity;
+        if (dedupKey.length >= 6) {
+          const checked = new Set();
+          const tables = week === null ? [allDates] : [undated, buckets.get(week - 1), buckets.get(week), buckets.get(week + 1)];
+          for (const table of tables) if (table) {
+            for (const gram of prefix) for (const id of table.get(gram) ?? []) {
+              if (id >= match || checked.has(id)) continue;
+              checked.add(id);
+              const feat = deduped[id].feat;
+              if (feat.sourceId === sourceId) continue;
+              if (itemEpoch != null && feat.itemEpoch != null && Math.abs(itemEpoch - feat.itemEpoch) > span) continue;
+              if (jaccardSet(grams, feat.dedupBigrams) >= 0.75) match = id;
             }
           }
         }
-        if (!merged) deduped.push(cand);
+        if (match !== Infinity) {
+          const kept = deduped[match];
+          const label = cand.sourceMeta?.label ?? sourceId;
+          if (label && !kept.alsoIn.includes(label)) kept.alsoIn.push(label);
+        } else {
+          const id = deduped.length;
+          deduped.push(cand);
+          index(allDates, prefix, id);
+          if (week === null) index(undated, prefix, id);
+          else {
+            let bucket = buckets.get(week);
+            if (!bucket) buckets.set(week, bucket = new Map());
+            index(bucket, prefix, id);
+          }
+        }
       }
     }
 
@@ -1094,28 +1125,37 @@ export function createRecommender(options = {}) {
     const remaining = [...deduped];
     const lambda = 0.78;
     const mmrWindow = Math.min(remaining.length, 60);
+    const similarities = [];
+    for (let i = 0; i < remaining.length; i++) remaining[i].rankIndex = i;
 
     while (remaining.length > 0 && selected.length < mmrWindow) {
       let bestIdx = 0;
       let bestMmr = -Infinity;
-      const recentWindow = selected.slice(-6);
-      const prev = selected[selected.length - 1] ?? null;
+      const prev = selected[selected.length - 1];
+      const sourceCounts = new Map();
+      for (let i = Math.max(0, selected.length - 6); i < selected.length; i++) {
+        const id = selected[i].feat.sourceId;
+        sourceCounts.set(id, (sourceCounts.get(id) ?? 0) + 1);
+      }
+      let latest;
+      if (prev) {
+        const slot = (selected.length - 1) % 6;
+        latest = similarities[slot] ??= new Float64Array(deduped.length);
+      }
 
       for (let i = 0; i < remaining.length; i += 1) {
         const cand = remaining[i];
         const isPast = cand.feat.kind === 'event' && cand.item.past;
         let maxSim = 0;
-        for (const chosen of recentWindow) {
-          const tokSim = jaccardSet(cand.feat.tokenSet, chosen.feat.tokenSet);
-          if (tokSim > maxSim) maxSim = tokSim;
-        }
+        if (latest) latest[cand.rankIndex] = jaccardSet(cand.feat.tokenSet, prev.feat.tokenSet);
+        for (const scores of similarities) maxSim = Math.max(maxSim, scores[cand.rankIndex]);
 
         let streakPenalty = 0;
         if (!isPast) {
           if (prev && prev.feat.sourceId === cand.feat.sourceId) {
             streakPenalty += 0.18;
           }
-          const sameSourceCount = recentWindow.filter((c) => c.feat.sourceId === cand.feat.sourceId).length;
+          const sameSourceCount = sourceCounts.get(cand.feat.sourceId) ?? 0;
           if (sameSourceCount >= 2) {
             streakPenalty += 0.22 * (sameSourceCount - 1);
           }

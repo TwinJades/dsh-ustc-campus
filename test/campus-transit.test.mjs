@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { createCampusTransit, TRANSIT_SOURCE } from '../src/campus-transit.mjs';
 
@@ -321,7 +324,7 @@ test('without scheduleType returns both classes instead of guessing from weekday
   assert.equal(weekend.weekdayHint.dayType, 'holiday');
 });
 
-test('an explicit class overrides the weekday hint and says so', async () => {
+test('an explicit class overrides the calendar without a conflict warning', async () => {
   const fetchImpl = makeFetch(byDayType());
   const transit = createCampusTransit({ fetch: fetchImpl, now: () => NOW });
 
@@ -338,9 +341,10 @@ test('an explicit class overrides the weekday hint and says so', async () => {
   assert.equal(out.scheduleTypeBasis, 'explicit');
   assert.equal(out.source.dayTypeBasis, 'explicit');
   assert.equal(out.weekdayRuleDayType, 'holiday');
-  assert.ok(
-    out.warnings.some((warning) => warning.code === 'explicit_overrides_weekday')
-  );
+  assert.equal(out.autoScheduleType, 'holiday');
+  assert.equal(out.dayBasis, 'manual_override');
+  assert.equal(out.dayBadge, '工作日');
+  assert.ok(!out.warnings.some(warning => warning.code === 'explicit_overrides_weekday'));
   verifyWorkdayWestbound(out);
 
   const called = new URL(fetchImpl.calls[0]);
@@ -564,7 +568,7 @@ test('falls back to the last good page when a refresh fails', async () => {
   });
   assert.equal(first.state, 'ok');
 
-  time.advance(11 * MINUTE);
+  time.advance(24 * 60 * MINUTE);
   fetchImpl.state.mode = 'network';
   const second = await transit.read({
     fromCampus: '东区',
@@ -575,7 +579,7 @@ test('falls back to the last good page when a refresh fails', async () => {
   assert.equal(second.state, 'ok');
   assert.equal(second.cached, true);
   assert.equal(second.stale, true);
-  assert.equal(second.errorCode, 'NETWORK');
+  assert.equal(second.errorCode, null, 'the stale result is returned before the refresh completes');
   assert.ok(second.warnings.some((warning) => warning.code === 'stale_cache'));
   assert.equal(second.source.fetchedAt, NOW);
   assert.deepEqual(
@@ -618,7 +622,7 @@ test('a changed page does not overwrite the last good timetable', async () => {
   });
   assert.equal(first.state, 'ok');
 
-  time.advance(11 * MINUTE);
+  time.advance(24 * 60 * MINUTE);
   fetchImpl.state.mode = 'bad';
   const second = await transit.read({
     fromCampus: '东区',
@@ -629,7 +633,7 @@ test('a changed page does not overwrite the last good timetable', async () => {
   assert.equal(second.state, 'ok');
   assert.equal(second.cached, true);
   assert.equal(second.stale, true);
-  assert.equal(second.errorCode, 'BAD_SOURCE');
+  assert.equal(second.errorCode, null);
   assert.deepEqual(
     second.departures.map((departure) => departure.time),
     first.departures.map((departure) => departure.time)
@@ -644,6 +648,49 @@ test('a changed page does not overwrite the last good timetable', async () => {
   });
   assert.equal(unavailable.state, 'unavailable');
   assert.equal(unavailable.errorCode, 'BAD_SOURCE');
+});
+
+test('auto resolution follows both published years, make-up days and the out-of-range weekday rule', async () => {
+  const fetch = makeFetch(byDayType());
+  const transit = createCampusTransit({ fetch, now: () => NOW });
+  const cases = [
+    ['2026-01-04', 'workday', '调休班', 'makeup_workday', true],
+    ['2026-09-25', 'holiday', '中秋节', 'holiday_calendar', false],
+    ['2026-10-07', 'holiday', '国庆节', 'holiday_calendar', false],
+    ['2027-02-13', 'holiday', '春节', 'holiday_calendar', true],
+    ['2027-02-14', 'workday', '调休班', 'makeup_workday', true],
+    ['2027-06-09', 'holiday', '端午节', 'holiday_calendar', false],
+    ['2027-10-09', 'workday', '调休班', 'makeup_workday', false],
+    ['2028-01-03', 'workday', '工作日', 'weekend_rule', true],
+    ['2028-01-09', 'holiday', '节假日', 'weekend_rule', true]
+  ];
+  for (const [date, type, badge, basis, vacation] of cases) {
+    const result = await transit.read({ fromCampus: '东区', toCampus: '西区', date, autoResolve: true });
+    assert.deepEqual([result.dayType, result.autoScheduleType, result.dayBadge, result.dayBasis, result.isVacationMonth],
+      [type, type, badge, basis, vacation], date);
+    assert.equal(result.schedules, null);
+  }
+  assert.equal(fetch.calls.length, 2);
+});
+
+test('a restarted shuttle cache returns trips while the daily check is blocked', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-transit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const time = clock();
+  const query = { fromCampus: '东区', toCampus: '西区', date: '2026-12-04', autoResolve: true };
+  const fetch = makeFetch(byDayType());
+  const first = await createCampusTransit({ dir, fetch, now: time.now }).read(query);
+  time.advance(24 * 60 * MINUTE);
+  const started = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const reopened = createCampusTransit({ dir, now: time.now, fetch: async () => { started.resolve(); await gate.promise; throw new Error('offline'); } });
+  try {
+    const second = await reopened.read(query);
+    assert.equal(second.cached, true);
+    assert.equal(second.stale, true);
+    assert.deepEqual(second.departures, first.departures);
+    await started.promise;
+  } finally { gate.resolve(); }
 });
 
 test('an empty transit list is an empty answer, not a parse failure', async () => {

@@ -11,7 +11,7 @@ import {
   AccountIcon,
   BusIcon,
   CalendarIcon,
-  ChevronDownIcon,
+  ChevronRightIcon,
   ExternalLinkIcon,
   GradeIcon,
   RefreshIcon,
@@ -20,8 +20,8 @@ import {
 import {
   MdBadge,
   MdButton,
+  MdDialog,
   MdIconButton,
-  MdSegmentedButton,
   MdStatusBanner,
   SafeLink
 } from './ui.jsx';
@@ -68,21 +68,15 @@ function formatCountdown(diffMin) {
 }
 
 export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoolDialog }) {
+  const [gradesOpen, setGradesOpen] = useState(false);
+
   return (
     <div className="uc-page-container">
       <div className="uc-services-grid">
         <div className="uc-col-span-12">
           <ShuttleSection active={active} />
         </div>
-        <div className="uc-col-span-6">
-          <GradesSection
-            active={active}
-            accountVersion={accountVersion}
-            schoolStatus={schoolStatus}
-            onOpenSchoolDialog={onOpenSchoolDialog}
-          />
-        </div>
-        <div className="uc-col-span-6">
+        <div className="uc-col-span-12">
           <ExamsSection
             active={active}
             accountVersion={accountVersion}
@@ -91,9 +85,20 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
           />
         </div>
         <div className="uc-col-span-12">
-          <QuickLinksSection />
+          <QuickLinksSection onOpenGrades={() => setGradesOpen(true)} />
         </div>
       </div>
+
+      <GradesDialog
+        open={gradesOpen}
+        onClose={() => setGradesOpen(false)}
+        accountVersion={accountVersion}
+        schoolStatus={schoolStatus}
+        onOpenSchoolDialog={() => {
+          setGradesOpen(false);
+          onOpenSchoolDialog?.();
+        }}
+      />
     </div>
   );
 }
@@ -102,7 +107,7 @@ function ShuttleSection({ active }) {
   const [fromCampus, setFromCampus] = useState('东区');
   const [toCampus, setToCampus] = useState('西区');
   const [date, setDate] = useState(() => shIsoDate());
-  const [scheduleType, setScheduleType] = useState(() => (isWeekendIso(shIsoDate()) ? 'holiday' : 'workday'));
+  const [manualScheduleType, setManualScheduleType] = useState(null);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -126,7 +131,7 @@ function ShuttleSection({ active }) {
         fromCampus,
         toCampus,
         date,
-        scheduleType
+        ...(manualScheduleType ? { scheduleType: manualScheduleType } : {})
       });
       setData(res);
     } catch (err) {
@@ -134,7 +139,7 @@ function ShuttleSection({ active }) {
     } finally {
       setLoading(false);
     }
-  }, [fromCampus, toCampus, date, scheduleType]);
+  }, [fromCampus, toCampus, date, manualScheduleType]);
 
   useEffect(() => {
     if (active) void queryShuttle();
@@ -146,10 +151,34 @@ function ShuttleSection({ active }) {
     return data.departures.find((d) => d.minutes >= nowMin) ?? null;
   }, [isToday, data?.departures, nowMin]);
 
+  const activeScheduleType = data?.dayType ?? manualScheduleType ?? data?.autoScheduleType
+    ?? (isWeekendIso(date) ? 'holiday' : 'workday');
+  const dayBadgeText = data?.dayBadge ?? (activeScheduleType === 'holiday' ? '节假日' : '工作日');
+  const dayBadgeTone = data?.dayBasis === 'holiday_calendar'
+    ? 'tertiary'
+    : data?.dayBasis === 'makeup_workday'
+      ? 'primary'
+      : data?.dayBasis === 'manual_override'
+        ? 'secondary'
+        : 'neutral';
+
+  const handleToggleSchedule = () => {
+    const next = activeScheduleType === 'holiday' ? 'workday' : 'holiday';
+    if (data?.autoScheduleType && next === data.autoScheduleType) {
+      setManualScheduleType(null);
+    } else {
+      setManualScheduleType(next);
+    }
+  };
+
   const handleSwap = () => {
     setFromCampus(toCampus);
     setToCampus(fromCampus);
   };
+
+  const showMiddleNote = Boolean(data?.transferNotice && data?.state === 'ok');
+  const showStaleNote = Boolean(data?.stale && data?.error);
+  const showFooter = showMiddleNote || showStaleNote || Boolean(data?.isVacationMonth);
 
   return (
     <section className="uc-surface-card" aria-label="校园班车速查">
@@ -185,51 +214,35 @@ function ShuttleSection({ active }) {
           </select>
         </label>
 
-        <label className="uc-field" style={{ minWidth: 146 }}>
-          <span className="uc-field-label">乘车日期</span>
-          <input
-            type="date"
-            className="uc-input"
-            value={date}
-            onChange={(e) => {
-              const next = e.target.value;
-              setDate(next);
-              if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
-                setScheduleType(isWeekendIso(next) ? 'holiday' : 'workday');
-              }
-            }}
-          />
-        </label>
-
         <div className="uc-field">
-          <span className="uc-field-label">运行时刻表</span>
-          <MdSegmentedButton
-            ariaLabel="班车运行类型"
-            value={scheduleType}
-            onChange={setScheduleType}
-            options={[
-              { value: 'workday', label: '工作日' },
-              { value: 'holiday', label: '节假日' }
-            ]}
-          />
+          <span className="uc-field-label">乘车日期</span>
+          <div className="uc-shuttle-date-group">
+            <input
+              type="date"
+              aria-label="乘车日期"
+              className="uc-input"
+              style={{ width: 146 }}
+              value={date}
+              onChange={(e) => {
+                setDate(e.target.value);
+                setManualScheduleType(null);
+              }}
+            />
+            <MdBadge tone={dayBadgeTone}>{dayBadgeText}</MdBadge>
+            <button
+              type="button"
+              className="uc-shuttle-switch-btn"
+              disabled={loading}
+              title={activeScheduleType === 'holiday' ? '切换为工作日时刻表' : '切换为节假日时刻表'}
+              onClick={handleToggleSchedule}
+            >
+              切换
+            </button>
+          </div>
         </div>
       </div>
 
       {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
-
-      {data?.transferNotice ? (
-        <div style={{ marginBottom: 10 }}>
-          <MdStatusBanner tone="info">{data.transferNotice}</MdStatusBanner>
-        </div>
-      ) : null}
-
-      {data?.warnings?.length ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
-          {data.warnings.map((w, idx) => (
-            <MdStatusBanner key={idx} tone="warning">{w.message ?? String(w)}</MdStatusBanner>
-          ))}
-        </div>
-      ) : null}
 
       {/* Next Departure Highlight */}
       {data?.state === 'ok' && isToday ? (
@@ -307,23 +320,35 @@ function ShuttleSection({ active }) {
           ))}
         </div>
       ) : null}
+
+      {showFooter ? (
+        <div className="uc-shuttle-footer">
+          <span className="uc-shuttle-note uc-muted">
+            {[showMiddleNote ? '中区按就近东/西区站点显示' : '', showStaleNote ? '暂用上次缓存' : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+          {data?.isVacationMonth ? (
+            <span className="uc-shuttle-vacation uc-muted">寒暑假以公告为准</span>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }
 
-function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog }) {
+function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoolDialog }) {
   const [termsData, setTermsData] = useState(null);
   const [semesterId, setSemesterId] = useState('0');
   const [trainTypeId, setTrainTypeId] = useState('');
   const [gradeData, setGradeData] = useState(null);
-  const [showDetails, setShowDetails] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
 
-  const loadTermsAndGrades = useCallback(async (withDetails = showDetails, selSem = semesterId, selType = trainTypeId) => {
+  const loadTermsAndGrades = useCallback(async (selSem = semesterId, selType = trainTypeId) => {
     setLoading(true);
     setErrorMsg('');
     setNotConnected(false);
@@ -339,7 +364,7 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
       const res = await campusApi('grade-read', {
         semesterId: Number(selSem) || 0,
         ...(effectiveType ? { trainTypeId: Number(effectiveType) } : {}),
-        includeDetails: withDetails
+        includeDetails: true
       });
       setGradeData(res);
     } catch (err) {
@@ -351,7 +376,7 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
     } finally {
       setLoading(false);
     }
-  }, [termsData, showDetails, semesterId, trainTypeId]);
+  }, [termsData, semesterId, trainTypeId]);
 
   useEffect(() => {
     setTermsData(null);
@@ -359,40 +384,30 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
   }, [accountVersion]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!open) return;
     if (!isConnected) {
       setNotConnected(true);
       return;
     }
     void loadTermsAndGrades();
-  }, [active, isConnected, accountVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, isConnected, accountVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleFilterChange = (nextSem, nextType, nextDetails) => {
+  const handleFilterChange = (nextSem, nextType) => {
     setSemesterId(nextSem);
     setTrainTypeId(nextType);
-    setShowDetails(nextDetails);
     if (isConnected) {
-      void loadTermsAndGrades(nextDetails, nextSem, nextType);
+      void loadTermsAndGrades(nextSem, nextType);
     }
   };
 
   return (
-    <section className="uc-surface-card" aria-label="成绩与学分概览" style={{ height: '100%' }}>
-      <div className="uc-section-head">
-        <h2 className="uc-section-title">
-          <GradeIcon size={20} />
-          <span>成绩与绩点</span>
-        </h2>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <SafeLink href="https://jw.ustc.edu.cn/for-std/grade/sheet">教务成绩单</SafeLink>
-          {isConnected ? (
-            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades()}>
-              <RefreshIcon size={17} />
-            </MdIconButton>
-          ) : null}
-        </div>
-      </div>
-
+    <MdDialog
+      open={open}
+      onClose={onClose}
+      size="lg"
+      title="成绩与绩点"
+      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
+    >
       {notConnected || !isConnected ? (
         <div className="uc-empty-state">
           <AccountIcon size={28} />
@@ -403,13 +418,13 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             <select
               aria-label="选择学期"
               className="uc-select"
               style={{ flex: 1, minWidth: 160 }}
               value={semesterId}
-              onChange={(e) => handleFilterChange(e.target.value, trainTypeId, showDetails)}
+              onChange={(e) => handleFilterChange(e.target.value, trainTypeId)}
             >
               <option value="0">全部学期汇总</option>
               {(termsData?.semesters ?? []).map((s) => (
@@ -423,13 +438,18 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
                 className="uc-select"
                 style={{ width: 'auto', minWidth: 120 }}
                 value={trainTypeId}
-                onChange={(e) => handleFilterChange(semesterId, e.target.value, showDetails)}
+                onChange={(e) => handleFilterChange(semesterId, e.target.value)}
               >
                 {termsData.types.map((t) => (
                   <option key={t.id} value={String(t.id)}>{t.name}</option>
                 ))}
               </select>
             ) : null}
+
+            <SafeLink href="https://jw.ustc.edu.cn/for-std/grade/sheet">教务成绩单</SafeLink>
+            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades()}>
+              <RefreshIcon size={17} />
+            </MdIconButton>
           </div>
 
           {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
@@ -456,22 +476,8 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
             </div>
           ) : null}
 
-          {gradeData ? (
-            <div>
-              <MdButton
-                variant="outlined"
-                size="sm"
-                icon={<ChevronDownIcon size={15} />}
-                disabled={loading}
-                onClick={() => handleFilterChange(semesterId, trainTypeId, !showDetails)}
-              >
-                {showDetails ? '收起课程明细' : `查看课程明细（${gradeData.totalInScope ?? 0} 门）`}
-              </MdButton>
-            </div>
-          ) : null}
-
-          {showDetails && gradeData?.grades?.length ? (
-            <div className="uc-table-wrap" style={{ maxHeight: 320, overflowY: 'auto' }}>
+          {gradeData?.grades?.length ? (
+            <div className="uc-table-wrap" style={{ maxHeight: 360, overflowY: 'auto' }}>
               <table className="uc-table">
                 <thead>
                   <tr>
@@ -498,10 +504,12 @@ function GradesSection({ active, accountVersion, schoolStatus, onOpenSchoolDialo
                 </tbody>
               </table>
             </div>
+          ) : !loading && gradeData ? (
+            <p className="uc-muted" style={{ margin: 0 }}>当前所选学期暂无已公布成绩。</p>
           ) : null}
         </div>
       )}
-    </section>
+    </MdDialog>
   );
 }
 
@@ -549,7 +557,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   }, [active, isConnected, accountVersion, loadExams]);
 
   return (
-    <section className="uc-surface-card" aria-label="近期考试安排" style={{ height: '100%' }}>
+    <section className="uc-surface-card" aria-label="近期考试安排">
       <div className="uc-section-head">
         <h2 className="uc-section-title">
           <CalendarIcon size={20} />
@@ -591,7 +599,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
           ) : null}
 
           {examsData?.entries?.length ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360, overflowY: 'auto' }}>
+            <div className="uc-exams-grid">
               {examsData.entries.map((exam, idx) => (
                 <div key={`${exam.title}-${exam.date}-${idx}`} className="uc-tool-item">
                   <div style={{ minWidth: 0, flex: 1 }}>
@@ -624,13 +632,30 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   );
 }
 
-function QuickLinksSection() {
+function QuickLinksSection({ onOpenGrades }) {
   return (
-    <section className="uc-surface-card" aria-label="校内常用直达">
+    <section className="uc-surface-card" aria-label="成绩与校内常用直达">
       <div className="uc-section-head">
-        <h2 className="uc-section-title">校内常用直达</h2>
+        <h2 className="uc-section-title">个人查询与校内常用直达</h2>
       </div>
       <div className="uc-quick-links">
+        <button
+          type="button"
+          className="uc-quick-link-card uc-quick-link-card--action"
+          onClick={onOpenGrades}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div className="uc-quick-card-head">
+              <GradeIcon size={16} />
+              <span>成绩与绩点</span>
+            </div>
+            <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
+              点击查看
+            </div>
+          </div>
+          <ChevronRightIcon size={16} />
+        </button>
+
         {QUICK_LINKS.map((item) => (
           <a
             key={item.url}

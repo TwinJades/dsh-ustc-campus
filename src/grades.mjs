@@ -141,14 +141,13 @@ function parseOverview(value) {
   };
 }
 
-function parseGradeRows(data, keyword, allowedSemesterIds) {
+function parseGradeRows(data, allowedSemesterIds) {
   requireValue(isPlainObject(data), '成绩接口结构已变化。', 'incompatible');
   requireValue(Array.isArray(data.semesters), '成绩学期列表结构已变化。', 'incompatible');
 
   const rows = [];
   let totalInScope = 0;
   let skipped = 0;
-  const needle = keyword.toLowerCase();
 
   for (const semester of data.semesters) {
     if (!isPlainObject(semester) || !validId(semester.id) || !Array.isArray(semester.scores)) {
@@ -174,7 +173,6 @@ function parseGradeRows(data, keyword, allowedSemesterIds) {
         continue;
       }
       totalInScope += 1;
-      if (needle && !courseName.toLowerCase().includes(needle)) continue;
 
       const visible = score.canSee !== false;
       const row = {
@@ -395,7 +393,7 @@ function emptyRead(type, selected, keyword, includeDetails) {
   };
 }
 
-export function createGrades({ withSchoolContext } = {}) {
+export function createGrades({ withSchoolContext, cache } = {}) {
   if (typeof withSchoolContext !== 'function') {
     throw new TypeError('withSchoolContext must be a function');
   }
@@ -436,8 +434,21 @@ export function createGrades({ withSchoolContext } = {}) {
     return value;
   }
 
-  async function terms() {
-    return run(async (context) => {
+  async function cached(key, load) {
+    const maxAge = 2 * 60 * 60_000;
+    const backoff = error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED'].includes(error?.code);
+    const snapshot = cache?.get(key);
+    if (snapshot) {
+      if (cache.due(key, maxAge)) cache.refresh(key, load, { maxAge, backoff }).catch(() => {});
+      return snapshot.value;
+    }
+    const result = await (cache ? cache.refresh(key, load, { maxAge, backoff }) : load());
+    if (!result) fail('学校会话已变化或暂不可用，请重新查询成绩。', 'not_connected');
+    return result;
+  }
+
+  function terms() {
+    return cached('grade-terms', () => run(async (context) => {
       const { semesters, types, defaultTrainTypeId } = await discover(context);
       return {
         semesters,
@@ -445,7 +456,7 @@ export function createGrades({ withSchoolContext } = {}) {
         defaultTrainTypeId,
         contentIsUntrusted: true
       };
-    });
+    }));
   }
 
   async function read(input = {}) {
@@ -466,7 +477,8 @@ export function createGrades({ withSchoolContext } = {}) {
     requireValue(!CONTROL_CHAR.test(rawKeyword), '课程关键词包含无效字符。');
     const keyword = cleanText(rawKeyword, MAX_KEYWORD_CHARS);
 
-    return run(async (context) => {
+    const key = `grades:${JSON.stringify([semesterId, trainTypeId])}`;
+    const result = await cached(key, () => run(async (context) => {
       const { semesters, types, defaultTrainTypeId } = await discover(context);
 
       const type = trainTypeId == null
@@ -480,7 +492,7 @@ export function createGrades({ withSchoolContext } = {}) {
       }
 
       const selected = selectSemesters(semesters, semesterId);
-      if (selected.length === 0) return emptyRead(type, selected, keyword, includeDetails);
+      if (selected.length === 0) return emptyRead(type, selected, '', true);
 
       const selectedIds = selected.map((semester) => semester.id);
       const semesterIds = selectedIds.join(',');
@@ -491,9 +503,7 @@ export function createGrades({ withSchoolContext } = {}) {
         trainTypeId: type.id,
         semesterIds
       });
-      const { rows, totalInScope, skipped } = parseGradeRows(
-        data, keyword, new Set(selectedIds)
-      );
+      const { rows, totalInScope, skipped } = parseGradeRows(data, new Set(selectedIds));
       return {
         state: rows.length > 0 ? 'ok' : 'empty',
         trainTypeId: type.id,
@@ -501,15 +511,19 @@ export function createGrades({ withSchoolContext } = {}) {
         semesters: selected.map(({ id, name }) => ({ id, name })),
         overview: parseOverview(data.overview),
         overviewScope: '所请求学期的完整成绩；关键词只筛选课程行。',
-        keyword,
+        keyword: '',
         count: rows.length,
         totalInScope,
-        detailsOmitted: !includeDetails,
-        grades: includeDetails ? rows : [],
+        detailsOmitted: false,
+        grades: rows,
         complete: skipped === 0,
         contentIsUntrusted: true
       };
-    });
+    }));
+    const needle = keyword.toLowerCase();
+    const rows = needle ? result.grades.filter(row => row.courseName.toLowerCase().includes(needle)) : result.grades;
+    return { ...result, keyword, state: rows.length ? 'ok' : 'empty', count: rows.length,
+      detailsOmitted: !includeDetails, grades: includeDetails ? rows : [] };
   }
 
   return Object.freeze({ terms, read });

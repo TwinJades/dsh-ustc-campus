@@ -153,6 +153,19 @@ test('5. cross-source near-duplicate titles collapse and attach alsoIn', () => {
   assert.match(kept.reason, /同步见于/);
 });
 
+test('cross-source dedup respects the seven-day boundary and still matches undated notices', () => {
+  const rec = createRecommender({ now: () => NOW });
+  const title = '合成留学奖学金申报结果';
+  const item = (id, source, date) => ({ ...makeItem(id, source, title), date });
+  const a = item('a', 'ustc', '2026-12-02');
+  const sevenDays = item('b', 'oic', '2026-12-09');
+  const eightDays = item('c', 'teach', '2026-12-10');
+  assert.equal(rec.rank([a, sevenDays], { getSourceMeta }).length, 1);
+  assert.equal(rec.rank([a, eightDays], { getSourceMeta }).length, 2);
+  assert.equal(rec.rank([a, item('d', 'oic', null)], { getSourceMeta }).length, 1);
+  assert.equal(rec.rank([a, item('e', 'ustc', a.date)], { getSourceMeta }).length, 2);
+});
+
 test('6. MMR and sliding-window diversity prevent consecutive same-source flooding', () => {
   const rec = createRecommender({ now: () => NOW });
   const items = [

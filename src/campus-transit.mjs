@@ -18,13 +18,13 @@
  *   - 中区 (中校区) has no standalone stop; queries map to nearest 东区/西区 hub stops with explicit guidance.
  *   - 国金院 is not available on the mobile timetable selector.
  *
- * The module never writes anything and never accepts a user-supplied URL.
- * It keeps a bounded per-process cache of the last good page per
- * (day type, origin), which is what makes offline reads honest: the result
- * says that it is cached and when it was fetched.
+ * Only fixed official URLs are read. The last good timetable for each
+ * (day type, origin) persists locally when the Host supplies a data directory.
  */
 
 import { load } from 'cheerio';
+import { join } from 'node:path';
+import { createSnapshotCache } from './snapshot-cache.mjs';
 
 import { errorText, fetchText, sanitizeText } from './public-fetch.mjs';
 
@@ -48,7 +48,7 @@ export const TRANSIT_SOURCE = Object.freeze({
 });
 
 const SOURCE_HOSTS = [TRANSIT_SOURCE.host];
-const FRESH_MS = 10 * 60 * 1000;
+const FRESH_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_BYTES = 512 * 1024;
 const MAX_CACHE_ENTRIES = 16;
@@ -63,6 +63,27 @@ const SCHEDULE_DATE_PATTERN =
   /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*运行/;
 const TIME_PATTERN = /^(\d{1,2}):(\d{2})(?:\s*(#))?$/;
 
+// 国办发明电〔2025〕7号、〔2026〕10号；日期用通知正文，不推算农历。
+const HOLIDAYS = {
+  '2026': [['01-01', '01-03', '元旦'], ['02-15', '02-23', '春节'], ['04-04', '04-06', '清明节'],
+    ['05-01', '05-05', '劳动节'], ['06-19', '06-21', '端午节'], ['09-25', '09-27', '中秋节'], ['10-01', '10-07', '国庆节']],
+  '2027': [['01-01', '01-03', '元旦'], ['02-05', '02-13', '春节'], ['04-03', '04-05', '清明节'],
+    ['05-01', '05-05', '劳动节'], ['06-09', '06-09', '端午节'], ['09-15', '09-15', '中秋节'], ['10-01', '10-07', '国庆节']]
+};
+const MAKEUP_WORKDAYS = new Set([
+  '2026-01-04', '2026-02-14', '2026-02-28', '2026-05-09', '2026-09-20', '2026-10-10',
+  '2027-01-31', '2027-02-14', '2027-05-08', '2027-09-26', '2027-10-09'
+]);
+
+function calendarDayType({ date, weekdayRuleDayType }) {
+  const monthDay = date.slice(5);
+  const holiday = HOLIDAYS[date.slice(0, 4)]?.find(([from, through]) => monthDay >= from && monthDay <= through);
+  const isVacationMonth = ['01', '02', '07', '08'].includes(date.slice(5, 7));
+  if (holiday) return { autoScheduleType: 'holiday', dayBadge: holiday[2], dayBasis: 'holiday_calendar', isVacationMonth };
+  if (MAKEUP_WORKDAYS.has(date)) return { autoScheduleType: 'workday', dayBadge: '调休班', dayBasis: 'makeup_workday', isVacationMonth };
+  return { autoScheduleType: weekdayRuleDayType, dayBadge: weekdayRuleDayType === 'holiday' ? '节假日' : '工作日',
+    dayBasis: 'weekend_rule', isVacationMonth };
+}
 const WEEKDAY_LABELS = Object.freeze([
   '星期日',
   '星期一',
@@ -691,16 +712,10 @@ export function createCampusTransit(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const fetchImpl = typeof opts.fetch === 'function' ? opts.fetch : globalThis.fetch;
   const now = typeof opts.now === 'function' ? opts.now : Date.now;
-  const cache = new Map();
-  const inflight = new Map();
-
-  function remember(key, entry) {
-    if (cache.size >= MAX_CACHE_ENTRIES && !cache.has(key)) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, entry);
-  }
+  const cache = createSnapshotCache(opts.dir && join(opts.dir, 'transit-cache.json'), {
+    now: () => nowValue(now), limit: MAX_CACHE_ENTRIES, retryMs: FRESH_MS
+  });
+  const failures = new Map();
 
   async function fetchSchedule(url, dayType, parser = 'campus') {
     const html = await fetchText(url, {
@@ -749,29 +764,16 @@ export function createCampusTransit(options = {}) {
   }
 
   async function load(url, dayType, key, parser = 'campus') {
-    const cached = cache.get(key);
-    if (cached && nowValue(now) - cached.fetchedAt < FRESH_MS) {
-      return { entry: cached, cached: true, stale: false, error: null };
+    const cached = cache.get(key)?.value;
+    if (cached) {
+      if (cache.due(key, FRESH_MS)) {
+        cache.refresh(key, () => fetchSchedule(url, dayType, parser)).then(() => failures.delete(key), error => failures.set(key, error));
+      }
+      return { entry: cached, cached: true, stale: nowValue(now) - cached.fetchedAt >= FRESH_MS, error: failures.get(key) ?? null };
     }
-    const pending = inflight.get(key);
-    if (pending) return pending;
-
-    const request = fetchSchedule(url, dayType, parser)
-      .then((entry) => {
-        remember(key, entry);
-        return { entry, cached: false, stale: false, error: null };
-      })
-      .catch((error) => {
-        if (cached) {
-          return { entry: cached, cached: true, stale: true, error };
-        }
-        throw error;
-      })
-      .finally(() => {
-        inflight.delete(key);
-      });
-    inflight.set(key, request);
-    return request;
+    // With no usable snapshot, report the actual upstream error to this caller.
+    const entry = await cache.refresh(key, () => fetchSchedule(url, dayType, parser), { force: true });
+    return { entry, cached: false, stale: false, error: null };
   }
 
   function dedupeGaoxinRoutes(routes) {
@@ -819,13 +821,9 @@ export function createCampusTransit(options = {}) {
     if (stale) {
       warnings.push({
         code: 'stale_cache',
-        message: `无法刷新官方时刻表，显示 ${isoFromEpoch(entry.fetchedAt)} 读取的缓存：${errorText(error)}`
-      });
-    }
-    if (explicit && entry.dayType !== weekdayRuleDayType) {
-      warnings.push({
-        code: 'explicit_overrides_weekday',
-        message: `指定 ${entry.dayType} 与按星期给出的 ${weekdayRuleDayType} 提示不同，已按指定类型返回`
+        message: error
+          ? `无法刷新官方时刻表，显示 ${isoFromEpoch(entry.fetchedAt)} 读取的缓存：${errorText(error)}`
+          : '正在后台校对官方时刻表，暂显示上次成功缓存'
       });
     }
 
@@ -846,8 +844,8 @@ export function createCampusTransit(options = {}) {
       source: sourceFromEntry(entry, basis),
       cached,
       stale,
-      errorCode: stale ? (error?.code ?? 'REFRESH_FAILED') : null,
-      error: stale ? errorText(error) : null,
+      errorCode: error?.code ?? null,
+      error: error ? errorText(error) : null,
       warnings,
       ...(transferNotice ? { transferNotice } : {})
     };
@@ -1131,6 +1129,14 @@ export function createCampusTransit(options = {}) {
     if (!parsedDate) {
       return invalid('invalid_date', '日期必须是有效的 YYYY-MM-DD 公历日期');
     }
+    const day = calendarDayType(parsedDate);
+    const requested = scheduleTypeFrom(query?.scheduleType ?? query?.dayType);
+    const manual = requested != null && requested !== day.autoScheduleType;
+    const out = await readDate(query, parsedDate, requested, day.autoScheduleType);
+    return { ...out, ...day, ...(manual ? { dayBasis: 'manual_override', dayBadge: requested === 'holiday' ? '节假日' : '工作日' } : {}) };
+  }
+
+  async function readDate(query, parsedDate, requested, autoScheduleType) {
     const { date, weekday, weekdayLabel, weekdayRuleDayType } = parsedDate;
     const weekdayHint = {
       dayType: weekdayRuleDayType,
@@ -1165,7 +1171,7 @@ export function createCampusTransit(options = {}) {
         toCampus
       });
     }
-    const requested = scheduleTypeFrom(query?.scheduleType ?? query?.dayType);
+    const selected = requested ?? (query.autoResolve === true ? autoScheduleType : null);
     if (requested === undefined) {
       return invalid(
         'invalid_schedule_type',
@@ -1189,21 +1195,21 @@ export function createCampusTransit(options = {}) {
         date,
         weekday,
         weekdayLabel,
-        dayType: requested ?? null,
+        dayType: selected,
         weekdayRuleDayType,
         weekdayHint,
-        scheduleTypeBasis: requested ? 'explicit' : 'unspecified',
+        scheduleTypeBasis: requested ? 'explicit' : selected ? 'class' : 'unspecified',
         fromCampus,
         toCampus,
-        source: emptySource(TRANSIT_SOURCE.baseUrl, requested ?? null, requested ? 'explicit' : 'unspecified'),
+        source: emptySource(TRANSIT_SOURCE.baseUrl, selected, requested ? 'explicit' : selected ? 'class' : 'unspecified'),
         reason: 'adjacent_campus_walk',
         transferNotice: strategy.transferNotice,
         message: '中校区与东区/西区/北区相邻，可步行经通道直达，无需校车。'
       });
     }
 
-    if (requested) {
-      return evaluateStrategy(strategy, requested, parsedDate, fromCampus, toCampus, true);
+    if (selected) {
+      return evaluateStrategy(strategy, selected, parsedDate, fromCampus, toCampus, Boolean(requested));
     }
 
     const dayTypes = ['workday', 'holiday'];

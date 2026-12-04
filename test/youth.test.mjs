@@ -75,7 +75,7 @@ function contextWith(handler) {
   return { context, calls };
 }
 
-function connectedHandler({ records = [], total = records.length, onPage = null, details = {} } = {}) {
+function connectedHandler({ records = [], total = records.length, onPage = null, details = {}, onDetail = null } = {}) {
   return call => {
     const url = new URL(call.url);
     if (url.hostname === 'passport.ustc.edu.cn') {
@@ -106,6 +106,7 @@ function connectedHandler({ records = [], total = records.length, onPage = null,
     if (url.pathname.endsWith('/item/scItem/queryById')) {
       const { payload } = envelopeOf(call);
       assert.equal(payload._t, NOW);
+      if (onDetail) return onDetail(payload, call);
       return reply(call.url, { body: { success: true, result: details[payload.id] ?? {} } });
     }
     assert.fail(`unexpected request ${call.url}`);
@@ -359,7 +360,7 @@ test('overlaps and a changing total never skip the final advertised activity pag
   assert.equal(calls.filter(call=>call.url.includes('/scParticipateItem/list')).length,3);
 });
 
-test('rows with missing or ambiguous times, titles or registration are dropped', async () => {
+test('undated or malformed rows and explicit non-enrollment do not poison the calendar', async () => {
   const records = [
     {
       id: A_ID,
@@ -398,22 +399,26 @@ test('rows with missing or ambiguous times, titles or registration are dropped',
   const output = await readEnrolled({ context, now: () => NOW });
 
   assert.equal(output.state, 'ok');
-  assert.equal(output.complete, false);
+  assert.equal(output.complete, true);
   assert.deepEqual(output.entries.map(row => row.title), ['有效活动']);
 });
 
-test('a populated participation response never counts rows without affirmative enrollment', async () => {
-  const row={id:A_ID,itemName:'未确认的合成活动',st:'2025-12-21 19:00:00',et:'2025-12-21 20:00:00'};
-  const {context}=contextWith(connectedHandler({records:[row,{...row,id:B_ID,booleanRegistration:0}]}));
-  assert.deepEqual(await readEnrolled({context,now:()=>NOW}), {state:'failure',entries:[],complete:false});
+test('participation rows need no registration flag when they have a date', async () => {
+  const row = { id: A_ID, itemName: '本人合成活动', st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00' };
+  const { context, calls } = contextWith(connectedHandler({ records: [row, { ...row, id: B_ID, booleanRegistration: '0' }] }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(out.complete, true);
+  assert.deepEqual(out.entries.map(entry => entry.id), [`youth_${A_ID}`]);
+  assert.equal(calls.filter(call => call.url.includes('/queryById')).length, 0);
 });
 
-test('verifies only relevant ambiguous activities against their own official detail', async () => {
+test('only relevant undated activities get a detail lookup; ended and series parents are skipped', async () => {
   const date = '2025-12-21';
   const row = {id:A_ID,itemName:'本人活动',st:`${date} 19:00:00`,et:`${date} 20:00:00`};
-  const old = {...row,id:B_ID,st:'2025-12-01 19:00:00',et:'2025-12-01 20:00:00'};
-  const other = {...row,id:'other',booleanRegistration:0};
-  const {context,calls}=contextWith(connectedHandler({records:[old,row,other],details:{[A_ID]:{id:A_ID,booleanRegistration:1}}}));
+  const old = { ...row, id: B_ID, itemStatus_dictText: '已结束', st: undefined, et: undefined };
+  const series = { ...row, id: 'parent', itemCategory: 1, st: undefined, et: undefined };
+  const other = { ...row, id: 'other', booleanRegistration: 0 };
+  const {context,calls} = contextWith(connectedHandler({records:[old, { ...row, et: undefined }, series, other],details:{[A_ID]:row}}));
   const output = await readEnrolled({context,now:()=>NOW,from:date,through:date});
   assert.equal(output.complete,true);
   assert.deepEqual(output.entries.map(entry=>entry.id),[`youth_${A_ID}`]);
@@ -424,9 +429,32 @@ test('verifies only relevant ambiguous activities against their own official det
   assert.ok(!disjoint.calls.some(call=>call.url.includes('/queryById')));
 });
 
+test('missing event times are recovered in waves of four without failing the entire list', { timeout: 2500 }, async () => {
+  const records = Array.from({ length: 6 }, (_, i) => ({ id: `missing_${i}`, itemName: `活动 ${i}` }));
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let requests = 0;
+  const { context } = contextWith(connectedHandler({ records, async onDetail({ id }, call) {
+    if (++requests === 4) entered.resolve();
+    await gate.promise;
+    return reply(call.url, { body: { success: true, result: id.endsWith('5') ? { id } : {
+      id, st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00'
+    } } });
+  } }));
+  const result = readEnrolled({ context, now: () => NOW });
+  await entered.promise;
+  assert.equal(requests, 4);
+  gate.resolve();
+  const out = await result;
+  assert.deepEqual(out.entries.map(row => row.id), records.slice(0, 5).map(row => `youth_${row.id}`));
+  assert.equal(out.complete, true);
+});
+
 test('does not treat a mismatched detail or contradictory total as proof', async () => {
-  const row={id:A_ID,itemName:'未核实活动',st:'2025-12-21 19:00:00',et:'2025-12-21 20:00:00'};
-  for(const inputs of [{records:[row],details:{[A_ID]:{id:B_ID,booleanRegistration:1}}},{records:[row],total:0}]) {
+  const row = { id:A_ID, itemName:'未核实活动' };
+  const mismatched = contextWith(connectedHandler({ records: [row], details: { [A_ID]: { ...row, id: B_ID, st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00' } } }));
+  assert.deepEqual(await readEnrolled({ context: mismatched.context, now: () => NOW }), { state: 'ok', entries: [], complete: true });
+  for(const inputs of [{records:[row],total:0}]) {
     const {context}=contextWith(connectedHandler(inputs));
     assert.deepEqual(await readEnrolled({context,now:()=>NOW}),{state:'failure',entries:[],complete:false});
   }
@@ -638,7 +666,7 @@ test('a ticket exchange rejection is not mistaken for a data failure', async () 
   assert.equal(calls.length, 3);
 });
 
-function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), verifyLag = 0, volunteerTotal = 1 } = {}) {
+function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), verifyLag = 0, volunteerTotal = 1, publicRows } = {}) {
   const posts = [];
   const state = {
     enrolled: new Set([B_ID]),
@@ -766,13 +794,16 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         }
         const payload = decryptEnvelope(url.searchParams.get('requestParams'), ACCESS_TOKEN);
         if (url.pathname.endsWith('/mobile/item/enrolmentList')) {
-          const recs = [state.items[A_ID], state.items.extra_form, state.items.unlimited_item]
+          const recs = (publicRows ?? [state.items[A_ID], state.items.extra_form, state.items.unlimited_item])
             .filter((r) => !payload.itemName || r.itemName.includes(payload.itemName))
             .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName, peopleNum: r.peopleNum, applyNum: r.applyNum, tel: 'PRIVATE' }));
-          return reply(rawUrl, { body: { success: true, result: { records: recs, total: recs.length } } });
+          const start = (payload.pageNo - 1) * payload.pageSize;
+          return reply(rawUrl, { body: { success: true, result: { records: recs.slice(start, start + payload.pageSize), total: recs.length } } });
         }
         if (url.pathname.endsWith('/item/scParticipateItem/list')) {
           state.verifyPolls += 1;
+          assert.equal(payload.pageNo, 1);
+          if (verifyLag > 0) assert.ok(payload.itemName, 'fallback uses the activity title');
           const recs = [...state.enrolled].map((id) => ({
             ...state.items[id],
             booleanRegistration: 1
@@ -856,10 +887,18 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
   return { youth, actions, state, posts };
 }
 
+test('the feed reader incorporates public activities beyond the first upstream page', async () => {
+  const publicRows = Array.from({ length: 123 }, (_, i) => ({ id: `event${i}`, itemName: `公开活动 ${i}` }));
+  const { youth } = fullYouthHarness({ publicRows });
+  const out = await youth.enrollingFeed();
+  assert.deepEqual(out.items.map(row => row.id), publicRows.map(row => row.id));
+});
+
 test('youth lists activities, fetches detail with check-in/cancel info, and reads credits without leaking private IDs', async () => {
   const { youth } = fullYouthHarness();
   const list = await youth.listActivities({ mode: 'enrolling', keyword: '宣介' });
   assert.equal(list.state, 'ok');
+  assert.match(list.note, /enrolledCount \/ remainingSlots.*上游缓存.*实时校验/);
   assert.equal(list.items.length, 1);
   assert.equal(list.items[0].id, A_ID);
   assert.equal(list.items[0].enrollmentRatio, '50/130');
@@ -912,7 +951,7 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
 });
 
 test('youth enroll & cancel enforce fail-closed checks, in-chat approval, single POST, and readback verification', async () => {
-  const { actions, posts } = fullYouthHarness();
+  const { actions, posts, state } = fullYouthHarness();
 
   assert.equal((await actions.prepareEnroll({ itemId: 'extra_form' })).state, 'requires_portal_form');
   assert.equal((await actions.prepareEnroll({ itemId: 'full_item' })).state, 'full');
@@ -953,6 +992,7 @@ test('youth enroll & cancel enforce fail-closed checks, in-chat approval, single
   });
   assert.equal(uncancelled.state, 'verified');
   assert.equal(posts.length, 2);
+  assert.equal(state.verifyPolls, 0, 'current detail makes personal-list scanning unnecessary');
 });
 
 test('youth async queue leaves state uncertain without re-POSTing and recovers via read-only status()', async () => {
@@ -961,6 +1001,7 @@ test('youth async queue leaves state uncertain without re-POSTing and recovers v
   const pending = await actions.confirm({ planId: plan.planId }, async () => 'approved');
   assert.equal(pending.state, 'uncertain');
   assert.equal(pending.requestSent, true);
+  assert.equal(state.verifyPolls, 2, 'verification issues at most two first-page checks');
   assert.equal(posts.length, 1);
 
   state.enrolled.add(A_ID);

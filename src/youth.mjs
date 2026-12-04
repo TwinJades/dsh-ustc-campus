@@ -32,6 +32,7 @@
 
 import { createCipheriv } from 'node:crypto';
 import { shanghaiEpoch } from './public-fetch.mjs';
+import { mapLimited } from './concurrency.mjs';
 
 export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
 export const YOUTH_LOGIN_URL = `${YOUTH_ORIGIN}/login`;
@@ -46,9 +47,9 @@ const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
 const MAX_REDIRECT_HOPS = 8;
 const MAX_BODY_CHARS = 2_000_000;
 const MAX_RESPONSE_ROWS = 5_000;
-const DEFAULT_PAGE_SIZE = 50;
-const DEFAULT_MAX_PAGES = 4;
-const MAX_DETAIL_CHECKS = 12;
+const DEFAULT_PAGE_SIZE = 100;
+const DEFAULT_MAX_PAGES = 20;
+const MAX_DETAIL_CHECKS = 24;
 const DETAIL_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_TOTAL = 2_000;
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -554,7 +555,7 @@ function enrolledRow(record) {
   const title = cleanText(record.itemName ?? record.title, 200);
   if (!id || !title) return null;
 
-  if (registration(record) !== true) return null;
+  if (registration(record) === false || String(record.itemCategory) === '1') return null;
 
   const start = localTime(record.st ?? record.startTime);
   const end = localTime(record.et ?? record.endTime);
@@ -570,6 +571,12 @@ function enrolledRow(record) {
     source: '青春科大 · 第二课堂',
     kind: 'event'
   };
+}
+
+function explicitlyEnded(record, now) {
+  const end = localTime(record.et ?? record.endTime);
+  return (end && end.epoch < now) || /已结束|已终止|已取消|已完结/.test(record.itemStatus_dictText ?? record.applyStatus_dictText ?? '')
+    || String(record.examineStatus) === '-3';
 }
 
 function sortRows(rows) {
@@ -589,11 +596,10 @@ function sortRows(rows) {
  * never accepts a token, cookie or username from its caller.
  *
  * @param {object} options
- * @param {object} options.context dedicated authenticated browser context
  * @param {Function} [options.now] clock seam returning epoch milliseconds
  * @param {number} [options.requestTimeoutMs]
- * @param {number} [options.pageSize] 1..100, default 50
- * @param {number} [options.maxPages] 1..10, default 4
+ * @param {number} [options.pageSize] 1..100, default 100
+ * @param {number} [options.maxPages] 1..100, default 20
  * @param {number} [options.maxTotal] safety cap for upstream `total`
  * @param {string} [options.from] inclusive Shanghai date of the first requested day
  * @param {string} [options.through] inclusive Shanghai date of the last requested day
@@ -613,7 +619,7 @@ export async function readEnrolled({
     now: typeof now === 'function' ? now : Date.now,
     timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000),
     pageSize: boundedInteger(pageSize, DEFAULT_PAGE_SIZE, 1, 100),
-    maxPages: boundedInteger(maxPages, DEFAULT_MAX_PAGES, 1, 10),
+    maxPages: boundedInteger(maxPages, DEFAULT_MAX_PAGES, 1, 100),
     maxTotal: boundedInteger(maxTotal, DEFAULT_MAX_TOTAL, 1, 10_000)
   };
 
@@ -639,7 +645,11 @@ export async function readEnrolled({
   let lastPage = 1;
   let complete = true;
   let page = 1;
-  let detailChecks = 0;
+  const missingTimes = [];
+  const nowMs = clockValue(options.now);
+  const collect = row => {
+    if (row && (!from || row.date >= from) && (!through || row.date <= through)) entries.push(row);
+  };
 
   while (page <= options.maxPages) {
     let pageResult;
@@ -650,8 +660,9 @@ export async function readEnrolled({
     }
 
     if (pageResult.kind !== 'page') {
-      if (entries.length > 0) return result('ok', sortRows(entries), false);
-      return result(pageResult.kind === 'not_connected' ? 'not_connected' : 'failure');
+      if (total === null) return result(pageResult.kind === 'not_connected' ? 'not_connected' : 'failure');
+      complete = false;
+      break;
     }
 
     if (total === null) {
@@ -663,25 +674,17 @@ export async function readEnrolled({
     lastPage = Math.max(lastPage, Math.ceil(pageResult.total / options.pageSize));
     if (pageResult.records.length !== Math.min(options.pageSize, Math.max(0, pageResult.total - (page - 1) * options.pageSize))) complete = false;
 
-    for (let record of pageResult.records) {
+    for (const record of pageResult.records) {
       const id = cleanId(record?.id ?? record?.itemId);
       if (!id || seen.has(id)) { complete = false; continue; }
       seen.add(id);
+      if (registration(record) === false || String(record.itemCategory) === '1') continue;
       const start = localTime(record.st ?? record.startTime);
       if (start && ((from && start.date < from) || (through && start.date > through))) continue;
-      if (registration(record) === false) continue;
-      if (registration(record) == null && detailChecks < MAX_DETAIL_CHECKS) {
-        detailChecks += 1;
-        const detail = await youthQuery(context, token, 'item/scItem/queryById', {id}, detailOptions);
-        if (detail.kind === 'ok' && cleanId(detail.value.id) === id && registration(detail.value) !== null) {
-          record = { ...record, ...detail.value };
-        }
-      }
-      if (registration(record) === false) continue;
       const row = enrolledRow(record);
-      if (!row) { complete = false; continue; }
-      if ((from && row.date < from) || (through && row.date > through)) continue;
-      entries.push(row);
+      if (row) collect(row);
+      else if (missingTimes.length < MAX_DETAIL_CHECKS && !explicitlyEnded(record, nowMs)
+        && (!start || !localTime(record.et ?? record.endTime))) missingTimes.push({ id, record });
     }
 
     if (page >= lastPage) break;
@@ -692,9 +695,15 @@ export async function readEnrolled({
     page += 1;
   }
 
+  const details = await mapLimited(missingTimes, 4, async ({ id, record }) => {
+    const detail = await youthQuery(context, token, 'item/scItem/queryById', { id }, detailOptions);
+    if (detail.kind === 'ok' && cleanId(detail.value.id ?? detail.value.itemId) === id) {
+      return enrolledRow({ ...record, ...detail.value });
+    }
+  });
+  for (const detail of details) if (detail.status === 'fulfilled') collect(detail.value);
   complete &&= seen.size === total;
   if (total === 0) return complete ? result('empty') : result('failure');
-  if (entries.length === 0 && !complete) return result('failure');
   return result('ok', sortRows(entries), complete);
 }
 
@@ -845,6 +854,10 @@ export async function listYouthActivities({
   const opts = { now, timeout: boundedInteger(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000) };
 
   const session = await obtainYouthSession(context, opts);
+  return listActivityPage(context, session, normalizedMode, kw, pageNo, size, opts);
+}
+
+async function listActivityPage(context, session, normalizedMode, kw, pageNo, size, opts) {
   if (session.kind !== 'token') {
     const isNotConn = session.kind === 'not_connected';
     return {
@@ -886,7 +899,7 @@ export async function listYouthActivities({
     pageSize: size,
     total: total ?? items.length,
     items,
-    note: '列表中的 applyStart/applyEnd 为报名起止时间；若未含举办时间，查看详情可获取具体时间。',
+    note: 'applyStart/applyEnd 为报名起止时间；举办时间缺失时请看详情。公开列表的 enrolledCount / remainingSlots 为上游缓存，余量以详情或报名草稿的实时校验为准。',
     untrustedContent: true
   };
 }
@@ -1144,12 +1157,28 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
     return fn(context);
   }
 
+  async function enrollmentPages(context) {
+    const opts = { now: options.now ?? Date.now, timeout: options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS };
+    const session = await obtainYouthSession(context, opts);
+    const size = 50;
+    const read = page => listActivityPage(context, session, 'enrolling', '', page, size, opts);
+    const first = await read(1);
+    if (first.state !== 'ok' || first.total <= size) return first;
+    const pages = Array.from({ length: Math.min(50, Math.ceil(first.total / size)) - 1 }, (_, i) => i + 2);
+    const results = await mapLimited(pages, 4, read);
+    if (results.some(r => r.status !== 'fulfilled' || !['ok', 'empty'].includes(r.value.state))) return result('failure');
+    return { ...first, items: first.items.concat(...results.map(r => r.value.items)) };
+  }
+
   return Object.freeze({
     read({ from, through } = {}) {
       return runScoped(
         (context) => readEnrolled({ context, ...options, from, through }),
         (state) => result(state)
       );
+    },
+    enrollingFeed() {
+      return runScoped(enrollmentPages, state => result(state));
     },
     listActivities(args = {}) {
       return runScoped(

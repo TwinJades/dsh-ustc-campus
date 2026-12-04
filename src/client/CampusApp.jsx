@@ -100,17 +100,19 @@ export function CampusApp() {
     }, 2000);
   }, [showSnackbar, stopWatchingPending]);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const status = await campusApi('school-status');
-        setSchoolStatus(status);
-        if (status.state === 'pending') startWatchingPending();
-      } catch {
-        /* ignore initial status failure */
-      }
-    })();
+  const syncSchoolStatus = useCallback(async () => {
+    try {
+      const status = await campusApi('school-status');
+      setSchoolStatus(status);
+      if (status.state === 'pending') startWatchingPending();
+    } catch {
+      /* ignore status refresh failure */
+    }
   }, [startWatchingPending]);
+
+  useEffect(() => {
+    void syncSchoolStatus();
+  }, [activeTab, syncSchoolStatus]);
 
   const handleOpenResult = useCallback((target) => {
     if (!target) return;
@@ -195,6 +197,9 @@ export function CampusApp() {
               schoolStatus={schoolStatus}
               onOpenSchoolDialog={() => setSchoolDialogOpen(true)}
               onWatchPending={startWatchingPending}
+              onSchoolStateHint={(state) => {
+                if (state && state !== schoolStatus?.state) void syncSchoolStatus();
+              }}
               onShowSnackbar={showSnackbar}
               focusTarget={focusTarget}
               onFocusHandled={() => setFocusTarget(null)}

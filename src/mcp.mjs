@@ -32,7 +32,7 @@ import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_L
 const SERVER_NAME = 'dsh-ustc-campus-mcp';
 const SERVER_VERSION = '0.3.0';
 const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
-const IPC_TIMEOUT_MS = 50_000;
+const IPC_TIMEOUT_MS = 26_000;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
 const MAX_COUNT = 1_000_000;
 const RANGE_LIMIT_DAYS = 31;
@@ -214,7 +214,7 @@ function requestHost(op, args = {}) {
     }
 
     socket.setEncoding('utf8');
-    const timeoutMs = op === 'bb-submit' ? 65_000 : IPC_TIMEOUT_MS;
+    const timeoutMs = op === 'bb-submit' ? 61_000 : op === 'bb-assignments' && args?.checkStatus === true ? 46_000 : IPC_TIMEOUT_MS;
     timer = setTimeout(() => finish({ ok: false, code: 'unavailable', message: '请求超时，请稍后重试。' }), timeoutMs);
     timer.unref?.();
 
@@ -243,13 +243,13 @@ function requestHost(op, args = {}) {
         finish({ ok: true, value: reply.result });
         return;
       }
-      const code = ['invalid', 'failed', 'forbidden', 'bad-request', 'too-large'].includes(reply.error)
+      const code = ['invalid', 'failed', 'forbidden', 'bad-request', 'too-large', 'timeout'].includes(reply.error)
         ? reply.error
         : 'failed';
       finish({
         ok: false,
         code,
-        message: code === 'invalid' ? safePublicMessage(reply.message) : null
+        message: code === 'invalid' ? safePublicMessage(reply.message) : code === 'timeout' ? '请求超时，请稍后重试。' : null
       });
     });
     socket.on('error', () => finish({ ok: false, code: 'unavailable' }));

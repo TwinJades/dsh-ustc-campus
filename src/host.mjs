@@ -3,8 +3,8 @@ import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
-import { createYouth, YOUTH_SERVICE } from './youth.mjs';
-import { shanghaiEpoch } from './public-fetch.mjs';
+import { createYouth } from './youth.mjs';
+import { createAccountData } from './account-data.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
 import { createBbActions, openBbSession } from './bb-actions.mjs';
@@ -53,152 +53,39 @@ export const inject = ['profileContext'];
 export function apply(ctx) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
   const campus = openCampus(dir);
-  const school = createSchool({ dir, vault:createSchoolVault(dir) });
+  const school = createSchool({ dir, vault:createSchoolVault(dir), invalidateAccountData });
   const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
-  const grades = createGrades({withSchoolContext:school.withSchoolContext});
+  const personal = createAccountData({ dir, school, youth,
+    createExams: cache => createExams({ withSchoolContext: school.withSchoolContext, cache }) });
+  const { exams } = personal;
+  const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
-  const exams = createExams({withSchoolContext:school.withSchoolContext});
-  const transit = createCampusTransit();
+  const transit = createCampusTransit({ dir });
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
-  const youthWeeks = new Map();
-  let youthEnrollingCache = { at: 0, items: [], source: null, inFlight: null };
-  let cachedSchoolCourseTitles = [];
   let accountEpoch = 0;
   function invalidateAccountData() {
     accountEpoch++;
     accountSignal.abort();
     accountSignal = new AbortController();
-    schoolWeeks.clear();
-    examWeeks.clear();
-    youthWeeks.clear();
-    youthEnrollingCache = { at: 0, items: [], source: null, inFlight: null };
-    cachedSchoolCourseTitles = [];
     bbActions.clear();
     libraryApprovals.clear();
     hsLibrary.clear();
+    youthActions.clear();
+    campus.clearExtraFeedData();
+    personal.invalidate();
   }
-  function parseHoldDateTime(raw) {
-    if (typeof raw !== 'string') return { date: null, time: null, epoch: null };
-    const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?$/);
-    if (!m) return { date: null, time: null, epoch: null };
-    const [y, mo, d] = m[1].split('-').map(Number);
-    const [h, mi] = m[2].split(':').map(Number);
-    const epoch = shanghaiEpoch(y, mo, d, h, mi, m[3] ? Number(m[3]) : 0);
-    return { date: m[1], time: m[2], epoch };
-  }
-  async function getYouthEnrollingFeed(forceRefresh = false) {
-    if (school.status().state !== 'connected') {
-      return { extraItems: [], extraSources: [] };
-    }
-    const nowMs = Date.now();
-    if (!forceRefresh && youthEnrollingCache.source && nowMs - youthEnrollingCache.at < 5 * 60_000) {
-      return { extraItems: youthEnrollingCache.items, extraSources: [youthEnrollingCache.source] };
-    }
-    if (youthEnrollingCache.inFlight) return youthEnrollingCache.inFlight;
-    const epoch = accountEpoch;
-    youthEnrollingCache.inFlight = youth.listActivities({ mode: 'enrolling', page: 1, pageSize: 50 })
-      .then((res) => {
-        if (epoch !== accountEpoch || !res || res.state !== 'ok' || !Array.isArray(res.activities)) {
-          return { extraItems: youthEnrollingCache.items, extraSources: youthEnrollingCache.source ? [youthEnrollingCache.source] : [] };
-        }
-        const items = res.activities.map((act) => {
-          const st = parseHoldDateTime(act.holdStart);
-          const et = parseHoldDateTime(act.holdEnd);
-          const timeStr = st.time ? (et.time ? `${st.time}-${et.time}` : st.time) : null;
-          return {
-            id: `youth-enrolling:${act.id}`,
-            youthItemId: act.id,
-            source: 'youth-enrolling',
-            category: 'activity',
-            intent: 'activity',
-            requiresRegistration: true,
-            title: act.title,
-            url: YOUTH_SERVICE,
-            date: st.date,
-            time: timeStr,
-            location: act.location ?? null,
-            start: st.epoch,
-            end: et.epoch,
-            secondClassroom: true,
-            organizer: act.organizer ?? null,
-            enrollmentRatio: act.enrollmentRatio ?? null,
-            remainingSlots: act.remainingSlots ?? null,
-            hours: act.hours ?? null,
-            registered: act.registered ?? null,
-            reason: '',
-            past: false
-          };
-        });
-        const source = {
-          id: 'youth-enrolling',
-          label: '青春科大 · 报名中二课',
-          category: 'activity',
-          fetchedAt: Date.now(),
-          error: null
-        };
-        youthEnrollingCache = { at: Date.now(), items, source, inFlight: null };
-        return { extraItems: items, extraSources: [source] };
-      })
-      .catch(() => ({
-        extraItems: youthEnrollingCache.items,
-        extraSources: youthEnrollingCache.source ? [youthEnrollingCache.source] : []
-      }))
-      .finally(() => {
-        if (youthEnrollingCache) youthEnrollingCache.inFlight = null;
-      });
-    return youthEnrollingCache.inFlight;
-  }
-  function youthAgenda(from, through, refresh=false) {
-    const key = `${from}/${through}`;
-    const cached = youthWeeks.get(key);
-    if (cached && (!cached.finished || (!refresh && Date.now() - cached.at < 5 * 60_000))) return cached.request;
-    if (youthWeeks.size >= 8) youthWeeks.delete(youthWeeks.keys().next().value);
-    const entry = { at: Date.now(), finished:false, request: youth.read({from,through}).then(result => {
-      entry.finished = true;
-      if (youthWeeks.get(key) === entry && !result.complete) youthWeeks.delete(key);
-      return result;
-    }) };
-    youthWeeks.set(key,entry);
-    return entry.request;
-  }
-  const schoolWeeks = new Map();
-  const examWeeks = new Map();
-  function examWeek(from, through, refresh) {
-    const key=`${from}/${through}`;
-    const cached=examWeeks.get(key);
-    if(!refresh && cached && Date.now()-cached.at<5*60_000) return cached.request;
-    if(examWeeks.size>=8) examWeeks.delete(examWeeks.keys().next().value);
-    const request=exams.read({from,through}).catch(error=>{
-      if(examWeeks.get(key)?.request===request) examWeeks.delete(key);
-      return {state:error?.code==='not_connected'||error?.code==='authentication_required'?'not_connected':'unavailable',complete:false,entries:[]};
-    });
-    examWeeks.set(key,{at:Date.now(),request});
-    return request;
-  }
-  async function schoolWeek(from, through, refresh = false) {
-    const status = school.status();
-    if (status.state === 'pending') return {schoolEntries:[],state:'pending',complete:false};
-    if (status.state !== 'connected' && !(await school.credentialStatus()).enabled) return {schoolEntries:[],state:status.state,complete:false};
-    const key = `${from}/${through}`;
-    const cached = schoolWeeks.get(key);
-    if(status.state==='connected' && !refresh && cached && Date.now() - cached.at < 5 * 60_000) return cached.request;
-    if (schoolWeeks.size >= 8) schoolWeeks.delete(schoolWeeks.keys().next().value);
-    const request = school.agenda({from,through}).then(out => {
-      if(out.state!=='ok' && schoolWeeks.get(key)?.request === request) schoolWeeks.delete(key);
-      if(out.state==='ok' && Array.isArray(out.entries)) {
-        const titles = out.entries.map(e => typeof e?.title === 'string' ? e.title.trim() : '').filter(Boolean);
-        if (titles.length > 0) cachedSchoolCourseTitles = [...new Set([...cachedSchoolCourseTitles, ...titles])].slice(0, 40);
-      }
-      const state = school.status().state === 'pending' ? 'pending' : out.state;
-      return {schoolEntries:out.entries,state,complete:out.complete};
-    });
-    schoolWeeks.set(key,{at:Date.now(),request}); return request;
+  const queryFeed = (data = {}) => campus.queryFeed({ ...data, courseTitles: personal.courseTitles(), ...personal.feed() });
+  async function refreshFeed(options = {}) {
+    const [result] = await Promise.all([
+      campus.refresh(options), personal.refreshFeed(options.force === true)
+    ]);
+    return result;
   }
   async function readBooking(read) {
     const epoch=accountEpoch;
@@ -260,65 +147,44 @@ export function apply(ctx) {
   async function dispatchOwner(op,data) {
     if(op==='agenda-local') return campus.agenda(data);
     if(op==='agenda') {
+      campus.validateAgendaRange(data.from, data.through);
       const epoch = accountEpoch;
-      const local=campus.agenda(data);
-      const refresh = data.refresh === true;
-      const schoolData=await schoolWeek(data.from,data.through,refresh);
-      const secondary = {state:'not_connected',complete:false,entries:[]};
-      const [enrollment, examData] = schoolData.state==='ok'
-        ? await Promise.all([youthAgenda(data.from,data.through,refresh),examWeek(data.from,data.through,refresh)])
-        : [secondary,secondary];
+      const { schoolEntries, ...metadata } = await personal.agenda(data);
       if (epoch !== accountEpoch) {
-        const unavailable={state:'not_connected',complete:false};
-        return { ...local,school:{state:school.status().state,complete:false},exams:unavailable,youth:unavailable };
+        const unavailable = { state: 'not_connected', complete: false };
+        return { ...campus.agenda(data), school: { state: school.status().state, complete: false },
+          exams: unavailable, youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
-      const schoolEntries=[...schoolData.schoolEntries,...examData.entries,...(enrollment.state==='ok' ? enrollment.entries : [])];
-      const merged=schoolEntries.length ? campus.agenda(data,{schoolEntries}) : local;
-      return {...merged, school:{state:schoolData.state,complete:schoolData.complete}, exams:{state:examData.state,complete:examData.complete}, youth:{state:enrollment.state,complete:enrollment.complete,verifiedCount:enrollment.entries.length}};
+      return { ...campus.agenda(data, { schoolEntries }), ...metadata };
     }
     if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth)_/.test(data.id)) {
       const epoch = accountEpoch;
       localMidnight(data.date);
-      const rows=await schoolWeek(data.date,data.date);
-      const enrollment=data.id.startsWith('youth_') ? await youthAgenda(data.date,data.date) : {entries:[]};
-      const examData=rows.state==='ok' && data.id.startsWith('school_') && !rows.schoolEntries.some(row=>row.id===data.id) ? await examWeek(data.date,data.date,false) : {entries:[]};
+      const { schoolEntries } = await personal.agenda({ from: data.date, through: data.date });
       if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新打开日程');
-      return campus.mutateItem(data,{schoolEntries:[...rows.schoolEntries,...examData.entries,...enrollment.entries],includeSchool:true});
+      return campus.mutateItem(data,{schoolEntries,includeSchool:true});
     }
     if(op==='item-find') return campus.findItems(data,{includeSchool:true});
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
-    if(op==='school-logout') { invalidateAccountData(); return school.logout(); }
-    if(op==='school-login') {
-      if(data.manual===true && school.status().state!=='pending') invalidateAccountData();
-      return school.login({manual:data.manual===true});
-    }
-    if(op==='school-credentials-save') {
-      const result = await school.saveCredentials(data);
-      if (result.saved) invalidateAccountData();
-      return result;
-    }
+    if(op==='school-logout') return school.logout();
+    if(op==='school-login') return school.login({manual:data.manual===true});
+    if(op==='school-credentials-save') return school.saveCredentials(data);
     if(op==='bb-requests') return bbActions.list();
     if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
     if(op==='school-exams') return exams.read(data);
-    if(op==='campus-shuttle') return transit.read(data);
+    if(op==='campus-shuttle') return transit.read({ ...data, autoResolve: true });
     if(op==='library-space-categories') return librarySpaces.categories();
     if(op==='library-space-availability') return librarySpaces.availability(data);
     if(op==='library-booking-prepare') return prepareBooking(data);
     if(op==='library-booking-status') return bookingStatus(data);
     if(op==='library-booking-reservations') return reservations(data);
     if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
-    if(op==='feed') {
-      const extra = await getYouthEnrollingFeed(false);
-      return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles, ...extra });
-    }
+    if(op==='feed') return queryFeed(data);
     if(op==='refresh') {
-      const [_, extra] = await Promise.all([
-        campus.refresh({ force: data.force === true }),
-        getYouthEnrollingFeed(data.force === true)
-      ]);
-      return campus.queryFeed({ ...data, courseTitles: cachedSchoolCourseTitles, ...extra });
+      await refreshFeed({ force: data.force === true });
+      return queryFeed(data);
     }
     if(op==='feed-feedback') return campus.recordFeedFeedback(data);
     if(op==='feed-profile') return campus.feedProfile();
@@ -333,10 +199,13 @@ export function apply(ctx) {
   }
   ctx.provide('ustcCampus', {
     ...campus,
-    cachedCourseTitles: () => [...cachedSchoolCourseTitles],
-    getExtraFeedData: (force = false) => getYouthEnrollingFeed(force)
+    queryFeed,
+    refresh: refreshFeed
   });
-  ctx.provide('ustcSchool', school);
+  ctx.provide('ustcSchool', { ...school, async agenda(data) {
+    campus.validateAgendaRange(data?.from, data?.through);
+    return personal.timetableFor(data);
+  } });
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
     confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal])),
     submitDirect:(data,signal)=>bbActions.submitDirect(data,signal?AbortSignal.any([signal,accountSignal.signal]):accountSignal.signal)});
@@ -361,7 +230,7 @@ export function apply(ctx) {
   });
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
-  ctx.effect(() => async () => { accountSignal.abort(); campus.close(); await school.close(); });
+  ctx.effect(() => async () => { accountSignal.abort(); personal.close(); campus.close(); await school.close(); });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
@@ -395,8 +264,6 @@ function dispatch(campus, school, op, data) {
   switch (op) {
     case 'import': return campus.importCalendar(data);
     case 'forget': return campus.forgetCalendar(data);
-    case 'feed': return campus.queryFeed(data);
-    case 'refresh': return campus.refresh({ force: data.force === true }).then(() => campus.queryFeed(data));
     case 'materials': return campus.lookup(data.query);
     case 'save': return campus.saveEvent(data);
     case 'school-status': return school.status();

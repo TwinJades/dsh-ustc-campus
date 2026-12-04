@@ -22,13 +22,9 @@ import { join } from 'node:path';
  * supplied URL is ever fetched, and the public summary returns only a derived
  * course count and availability, never timetable rows, internal IDs or logs.
  *
- * After a successful login the headed context is retained in memory and all
- * reads are serialized through it, because the school may issue session
- * cookies that disappear when the browser closes.  Persistence across a Host
- * restart is therefore NOT promised: it depends on Chromium's persistent
- * cookie policy for this dedicated profile, not on this module.  `logout()`
- * clears cookies only in that dedicated profile and never touches a normal
- * Chrome/Edge profile.
+ * Background work retains a headless context. Mode changes transfer only
+ * school cookies in memory, after closing the old context on the same profile.
+ * Logout clears only the dedicated profile, never the user's usual browser.
  */
 
 export const SCHOOL_ORIGIN = 'https://jw.ustc.edu.cn';
@@ -68,6 +64,7 @@ const DEFAULT_LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_AUTO_LOGIN_TIMEOUT_MS = 2 * 60 * 1000;
 const DEFAULT_POLL_INTERVAL_MS = 750;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_LAUNCH_TIMEOUT_MS = 20_000;
 
 
 const MAX_AGENDA_DAYS = 31;
@@ -276,15 +273,6 @@ async function defaultLauncher(profileDir, options) {
   throw new LaunchError('browser');
 }
 
-async function setSchoolWindowState(context, page, windowState) {
-  const cdp = await context.newCDPSession(page);
-  try {
-    const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
-    if (bounds.windowState !== windowState) {
-      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
-    }
-  } finally { await cdp.detach(); }
-}
 
 async function locatorCount(locator) {
   try {
@@ -502,7 +490,8 @@ export function createSchool({
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
-  vault = null
+  vault = null,
+  invalidateAccountData = () => {}
 } = {}) {
   if (typeof dir !== 'string' || !dir) throw new TypeError('dir must be a non-empty string');
   if (typeof launcher !== 'function') throw new TypeError('launcher must be a function');
@@ -533,6 +522,8 @@ export function createSchool({
   let draining = null;
   let loggingOut = null;
   let autoStarting = false;
+  let savingCredentials = null;
+  let changingAccount = false;
   let autoTask = null;
   let autoWanted = false;
 
@@ -744,7 +735,20 @@ export function createSchool({
     return credentialView({ saved });
   }
 
-  async function saveCredentials(data) {
+  function ownsCachedData() {
+    return !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt);
+  }
+
+  function saveCredentials(data) {
+    if (savingCredentials) return savingCredentials;
+    savingCredentials = storeCredentials(data).finally(() => {
+      changingAccount = false;
+      savingCredentials = null;
+    });
+    return savingCredentials;
+  }
+
+  async function storeCredentials(data) {
     if (!credentialsVault || !vaultAvailable()) {
       return { saved: false, available: false, enabled: false, requiresLogout: false };
     }
@@ -771,6 +775,8 @@ export function createSchool({
     }
     const sameAccount = Boolean(previous && previous.username === credentials.username);
     if (!sameAccount) {
+      changingAccount = true;
+      invalidateAccountData();
       // Invalidate the old owned session without deleting the user's browser
       // profile: clear cookies in the dedicated profile and require success.
       autoWanted = false;
@@ -831,7 +837,7 @@ export function createSchool({
    * or a successful login clears it.
    */
   function maybeAutoReconnect() {
-    if (closed || loggingOut || activeLogin || loginStarting || verifying || autoStarting) return null;
+    if (closed || loggingOut || changingAccount || activeLogin || loginStarting || verifying || autoStarting) return null;
     if (!credentialsVault || !vaultAvailable()) return null;
     if (!record || record.state !== 'expired' || record.credentialPause === true) return null;
     if (!Number.isFinite(record.connectedAt) || record.autoFor === record.connectedAt) return null;
@@ -851,32 +857,48 @@ export function createSchool({
     return autoTask;
   }
 
-  async function launch(mode) {
+  async function launch(headless = true) {
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     let context;
     try {
       context = await launcher(profileDir, {
-        headless: mode === 'cleanup',
-        acceptDownloads: false,
+        headless,
+        timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
         locale: 'zh-CN',
         timezoneId: 'Asia/Shanghai',
         viewport: { width: 1100, height: 780 },
-        args: ['--no-first-run', '--no-default-browser-check', ...(mode === 'minimized' ? ['--start-minimized'] : [])]
+        args: ['--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble']
       });
     } catch (error) {
       throw new LaunchError(error?.reason === 'network' ? 'network' : 'browser');
     }
     if (!context || typeof context.close !== 'function') throw new LaunchError('browser');
-    if (mode === 'minimized' && typeof context.newCDPSession === 'function') {
-      try { await setSchoolWindowState(context, await pickPage(context), 'minimized'); }
-      catch (error) { await closeQuietly(context); throw new LaunchError('browser'); }
-    }
     return context;
   }
 
   async function closeQuietly(context) {
     if (!context) return;
     try { await context.close(); } catch { /* already closed */ }
+  }
+
+  // Chromium may discard session cookies on close. Carry just the school jar
+  // across modes; never export browser storage or persist this transfer.
+  async function switchMode(context, headless) {
+    const cookies = (await context.cookies?.() ?? []).filter(cookie => officialHost(cookie.domain.replace(/^\./, '')));
+    await context.close();
+    if (closed || loggingOut) return null;
+    const next = await launch(headless);
+    try {
+      if (closed || loggingOut) {
+        await closeQuietly(next);
+        return null;
+      }
+      if (cookies.length) await next.addCookies(cookies);
+      return next;
+    } catch (error) {
+      await closeQuietly(next);
+      throw error;
+    }
   }
 
   async function pickPage(context) {
@@ -1082,23 +1104,28 @@ export function createSchool({
     return { kind: 'connected', studentId, semesterId: currentSemesterId, data };
   }
 
-  async function inspect(context, { priorConnected = Boolean(record?.connectedAt) } = {}) {
-    const course = await readCourseData(context, priorConnected);
-    if (course.kind !== 'connected') return course;
-    const { data, studentId, semesterId } = course;
+  function countLessons(lessons) {
     const selectedIds = new Set();
-    for (const lesson of data.lessons) {
-      if (!lesson || typeof lesson !== 'object') return { kind: 'unavailable', reason: 'incompatible' };
+    for (const lesson of lessons) {
+      if (!lesson || typeof lesson !== 'object') return null;
       const numericId = typeof lesson.id === 'string' && /^\d+$/.test(lesson.id) ? Number(lesson.id) : lesson.id;
       const key = Number.isInteger(numericId) && numericId > 0
         ? `id:${numericId}`
         : typeof lesson.code === 'string' && lesson.code
           ? `code:${lesson.code}`
           : null;
-      if (key === null) return { kind: 'unavailable', reason: 'incompatible' };
+      if (key === null) return null;
       selectedIds.add(key);
     }
-    const count = selectedIds.size;
+    return selectedIds.size;
+  }
+
+  async function inspect(context, { priorConnected = Boolean(record?.connectedAt) } = {}) {
+    const course = await readCourseData(context, priorConnected);
+    if (course.kind !== 'connected') return course;
+    const { data, studentId, semesterId } = course;
+    const count = countLessons(data.lessons);
+    if (count === null) return { kind: 'unavailable', reason: 'incompatible' };
 
     let scheduleAvailable = false;
     const printUrl = new URL(`${READ_CONTEXT_PATH}/semester/${semesterId}/print-data/${studentId}`, SCHOOL_ORIGIN);
@@ -1123,14 +1150,9 @@ export function createSchool({
     return { kind: 'connected', count, scheduleAvailable };
   }
 
-  /**
-   * Local-only agenda for a bounded date range.  Dates come solely from the
-   * platform's `oddWeekIndex2dayOfWeek2Date` week/weekday map (the contract
-   * used by the upstream public parser); calendar weeks are never inferred.
-   * Unmapped days are reported, not guessed.  Rows never leave the Host: the
-   * MCP bridge and status file continue to carry aggregates only.
-   */
-  async function readAgenda(context, { fromDay, throughDay, priorConnected }) {
+  // Dates come solely from the upstream week/weekday mapping. Keep the whole
+  // semester so changing the requested window never requires another fetch.
+  async function readAgenda(context, priorConnected) {
     const course = await readCourseData(context, priorConnected);
     if (course.kind !== 'connected') return course;
     const { data, studentId, semesterId } = course;
@@ -1165,8 +1187,6 @@ export function createSchool({
       : null;
 
     const allDates = new Map();
-    const dates = new Map();
-    const mappedWeeks = new Set();
     const mappingWeeks = new Set();
     for (const [weekKey, days] of Object.entries(mapping)) {
       const week = Number(weekKey);
@@ -1175,27 +1195,13 @@ export function createSchool({
       if (!days || typeof days !== 'object' || Array.isArray(days)) continue;
       for (let weekday = 1; weekday <= 7; weekday += 1) {
         const raw = days[String(weekday)];
-        if (raw === undefined) continue;
-        const stamp = dayStart(raw);
-        if (stamp === null) continue;
+        if (dayStart(raw) === null) continue;
         allDates.set(`${week}:${weekday}`, raw);
         mappingWeeks.add(week);
-        if (stamp < fromDay || stamp > throughDay) continue;
-        dates.set(`${week}:${weekday}`, raw);
-        mappedWeeks.add(week);
       }
     }
     if (allDates.size === 0) {
       return { kind: 'unavailable', reason: 'date_mapping' };
-    }
-    if (mappedWeeks.size === 0) {
-      return {
-        kind: 'ok',
-        complete: false,
-        events: [],
-        warnings: ['no_mapped_dates_in_range'],
-        checkedAt: now()
-      };
     }
     const weeks = [...mappingWeeks];
     const firstWeek = Math.min(...weeks);
@@ -1223,23 +1229,21 @@ export function createSchool({
         continue;
       }
 
+      const title = boundedText(activity.courseName);
+      const room = boundedText(activity.room, 120);
+      const building = boundedText(activity.building, 120);
+      const campus = boundedText(activity.campus, 120);
+      const start = clockTime(activity.startDate);
+      const end = clockTime(activity.endDate);
+      const startUnit = periodNumber(activity.startUnit);
+      const endUnit = periodNumber(activity.endUnit);
       for (const week of weeksArray) {
         if (week < firstWeek || week > lastWeek) continue;
-        const fullDate = allDates.get(`${week}:${weekday}`);
-        if (fullDate === undefined) {
+        const date = allDates.get(`${week}:${weekday}`);
+        if (date === undefined) {
           missing += 1;
           continue;
         }
-        const date = dates.get(`${week}:${weekday}`);
-        if (date === undefined) continue;
-        const title = boundedText(activity.courseName);
-        const room = boundedText(activity.room, 120);
-        const building = boundedText(activity.building, 120);
-        const campus = boundedText(activity.campus, 120);
-        const start = clockTime(activity.startDate);
-        const end = clockTime(activity.endDate);
-        const startUnit = periodNumber(activity.startUnit);
-        const endUnit = periodNumber(activity.endUnit);
         const key = [date, start, end, startUnit, endUnit, title, campus, building, room].join('|');
         if (seen.has(key)) continue;
         seen.add(key);
@@ -1278,7 +1282,9 @@ export function createSchool({
     return {
       kind: 'ok',
       complete: missing === 0 && unmappedWeeks === 0 && custom === 0 && invalid === 0,
-      events,
+      count: countLessons(data.lessons),
+      entries: events,
+      mappedDates: [...new Set(allDates.values())].sort(),
       warnings,
       checkedAt: now()
     };
@@ -1385,7 +1391,11 @@ export function createSchool({
             return true;
           }
           const body = await pageBodyText(page);
-          if ((submitted && CAS_BAD_CREDENTIALS.test(body)) || CAS_MFA.test(body)) {
+          if ((submitted || !exactLoginUrl(current) || /图形验证码|滑块/.test(body)) && CAS_MFA.test(body)) {
+            beginCasMfa(liveRef, current);
+            return false;
+          }
+          if (submitted && CAS_BAD_CREDENTIALS.test(body)) {
             return false;
           }
           if (!submitted && exactLoginUrl(current)) {
@@ -1417,6 +1427,38 @@ export function createSchool({
     return liveRef.casRefreshing;
   }
 
+  async function showChallenge(session, url) {
+    const next = await switchMode(session.context, false);
+    if (!next) return;
+    session.context = next;
+    if (session.stopped) return;
+    session.page = await pickPage(next);
+    await session.page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: requestMs });
+    session.reason = 'mfa';
+    await runLogin(session);
+  }
+
+  function beginCasMfa(liveRef, url) {
+    if (activeLogin || closed || loggingOut || live !== liveRef) return;
+    const session = { context: liveRef.context, reason: 'auto', stopped: false };
+    activeLogin = session;
+    // Do not wait for readers inside their CAS refresh. Drain them before
+    // reopening the persistent profile, and block new readers meanwhile.
+    session.task = serialized(async () => {
+      await waitForReaders();
+      if (closed || loggingOut || session.stopped || live !== liveRef) return false;
+      live = null;
+      return true;
+    }).then(async detached => {
+      if (!detached) return;
+      try { await showChallenge(session, url); }
+      catch { if (!closed && !loggingOut && !session.stopped) saveUnavailable('browser'); }
+      finally { if (!session.retained) await closeQuietly(session.context); }
+    }).finally(() => {
+      if (activeLogin === session) activeLogin = null;
+    });
+  }
+
   async function runLogin(session) {
     const deadline = now() + loginMs;
     let last = null;
@@ -1440,8 +1482,16 @@ export function createSchool({
         if (current.hostname === JW_HOST) {
           const inspected = await serialized(() => inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
           if (inspected.kind === 'connected') {
-            const saved = saveConnected(inspected);
-            if (!closed && saved.state === 'connected') retainSession(session);
+            if (closed || loggingOut || session.stopped) return;
+            try {
+              session.context = await switchMode(session.context, true);
+            } catch {
+              saveUnavailable('browser');
+              return;
+            }
+            if (closed || loggingOut || session.stopped || !session.context) return;
+            retainSession(session);
+            saveConnected(inspected);
             return;
           }
           if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
@@ -1458,7 +1508,7 @@ export function createSchool({
         }
         await sleep(pollMs);
       }
-      if (closed) return;
+      if (closed || loggingOut || session.stopped) return;
       if (last === 'window_closed') {
         saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
       } else if (last === 'network' && networkFailures > 0) {
@@ -1471,7 +1521,7 @@ export function createSchool({
         saveNotConnected(Boolean(record?.connectedAt), 'timeout');
       }
     } catch {
-      if (!closed) saveUnavailable('network');
+      if (!closed && !loggingOut && !session.stopped) saveUnavailable('network');
     } finally {
       if (!session.retained) await closeQuietly(session.context);
       if (activeLogin === session) activeLogin = null;
@@ -1479,7 +1529,7 @@ export function createSchool({
   }
 
   async function runStoredLogin(session, credentials) {
-    let deadline = now() + autoMs;
+    const deadline = now() + autoMs;
     let submitted = false;
     let last = null;
     let formMisses = 0;
@@ -1504,17 +1554,16 @@ export function createSchool({
         if (session.reason !== 'mfa' && (current.hostname === CAS_HOST || submitted && current.hostname !== JW_HOST)) {
           const text = await pageBodyText(session.page);
           if (CAS_BAD_CREDENTIALS.test(text) && submitted) {
+            if (closed || loggingOut || session.stopped) return;
             saveNotConnected(Boolean(record?.connectedAt), 'credentials');
             return;
           }
-          if (CAS_MFA.test(text) && (submitted || !exactLoginUrl(current))) {
-            session.reason = 'mfa';
-            deadline = now() + loginMs;
-            credentials = null;
+          if (CAS_MFA.test(text) && (submitted || !exactLoginUrl(current) || /(?:图形验证码|拖动.{0,6}滑块)/.test(text))) {
+            return await showChallenge(session, current);
           }
         }
         if (current.hostname === JW_HOST) {
-          if (session.reason !== 'mfa' && current.pathname === '/login' && !session.followedUnified) {
+          if (current.pathname === '/login' && !session.followedUnified) {
             const followed = await followUnifiedLogin(session.page, current);
             if (closed || loggingOut || record?.credentialPause === true) return;
             if (followed.kind === 'clicked') {
@@ -1544,9 +1593,6 @@ export function createSchool({
           const inspected = await serialized(() => inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
           if (closed || loggingOut || record?.credentialPause === true) return;
           if (inspected.kind === 'connected') {
-            if (typeof session.context.newCDPSession === 'function') {
-              await setSchoolWindowState(session.context, session.page, 'minimized').catch(() => {});
-            }
             if (closed || loggingOut || session.stopped) return;
             const saved = saveConnected(inspected);
             if (saved.state === 'connected') retainSession(session);
@@ -1560,7 +1606,7 @@ export function createSchool({
           await sleep(pollMs);
           continue;
         }
-        if (session.reason === 'mfa' || !exactLoginUrl(current)) {
+        if (!exactLoginUrl(current)) {
           last = 'timeout';
           await sleep(pollMs);
           continue;
@@ -1610,20 +1656,32 @@ export function createSchool({
 
   async function startLogin(credentials = null) {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
-    if (live) return summary();
+    if (live && credentials) return summary();
     if (verifying) {
       try { await verifying; } catch { /* verification reports its own state */ }
       if (closed) return view('unavailable', { reason: 'closed' });
       if (loggingOut) return view('signed_out', { reason: 'logout' });
-      if (live) return viewRecord();
+      if (live && credentials) return viewRecord();
+    }
+    if (!credentials) {
+      invalidateAccountData();
+      await serialized(async () => {
+        if (!closed && !loggingOut) await dropLive();
+      });
+      if (closed || loggingOut) return status();
+    } else {
+      await serialized(() => undefined);
+      if (closed) return view('unavailable', { reason: 'closed' });
+      if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
+      if (live) return summary();
     }
 
     let context;
     let page;
     try {
-      context = await launch(credentials ? 'minimized' : 'interactive');
+      context = await launch(Boolean(credentials));
       startingContext = context;
       if (closed || loggingOut) {
         await closeQuietly(context);
@@ -1674,19 +1732,16 @@ export function createSchool({
 
   async function login({manual = false} = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (activeLogin) {
       const session = activeLogin;
       if (manual && (session.reason === 'mfa' || session.reason === 'auth')) {
-        if (typeof session.context.newCDPSession === 'function') {
-          await setSchoolWindowState(session.context, session.page, 'normal');
-        }
-        await session.page.bringToFront?.();
+        await session.page?.bringToFront?.();
       }
       return status();
     }
     if (autoTask) return view('pending', { reason: 'auto' });
-    if (live) return summary();
+    if (live && !manual) return summary();
     if (loginStarting) return loginStarting;
     if (manual) {
       loginStarting = startLogin().finally(() => { loginStarting = null; });
@@ -1708,16 +1763,17 @@ export function createSchool({
 
   async function summary() {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (verifying) return verifying;
 
-    verifying = (async () => {
+    verifying = serialized(async () => {
+      if (closed || loggingOut || changingAccount) return status();
       if (live && !contextUsable(live.context)) await dropLive();
       if (live) {
-        const result = await serialized(() => inspect(live.context, { priorConnected: true }));
-        if (closed) return view('unavailable', { reason: 'closed' });
+        const result = await inspect(live.context, { priorConnected: true });
+        if (closed || loggingOut) return status();
         if (result.kind === 'connected') return saveConnected(result);
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           await dropLive();
@@ -1730,10 +1786,10 @@ export function createSchool({
 
       let context;
       try {
-        context = await launch('minimized');
+        context = await launch();
         verifyContext = context;
         if (closed) return view('unavailable', { reason: 'closed' });
-        const result = await serialized(() => inspect(context, { priorConnected: Boolean(record?.connectedAt) }));
+        const result = await inspect(context, { priorConnected: Boolean(record?.connectedAt) });
         if (closed) return view('unavailable', { reason: 'closed' });
         if (loggingOut) return view('signed_out', { reason: 'logout' });
         if (result.kind === 'connected') {
@@ -1755,7 +1811,7 @@ export function createSchool({
         if (verifyContext === context) verifyContext = null;
         await closeQuietly(context);
       }
-    })().finally(() => {
+    }).finally(() => {
       verifying = null;
       flushAutoReconnect();
     });
@@ -1796,25 +1852,38 @@ export function createSchool({
   async function agenda(options = {}) {
     const from = options?.from;
     const through = options?.through;
-    if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
-    if (loggingOut) return agendaView('signed_out', { from, through, reason: 'logout' });
-    if (activeLogin) return agendaView('pending', { from, through, reason: activeLogin.reason ?? 'auth' });
-    if (loginStarting) return agendaView('pending', { from, through, reason: 'auth' });
-    if (autoStarting) return agendaView('pending', { from, through, reason: 'auto' });
-    if (verifying) {
-      try { await verifying; } catch { /* verification reports its own state */ }
-      if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
-    }
-
     const fromDay = dayStart(from);
     const throughDay = dayStart(through);
     if (fromDay === null || throughDay === null
       || throughDay < fromDay || throughDay - fromDay >= MAX_AGENDA_DAYS * DAY_MS) {
       return agendaView('unavailable', { from, through, reason: 'invalid_range' });
     }
+    return sliceAgenda(await semesterAgenda(), { from, through });
+  }
 
+  function sliceAgenda(snapshot, { from, through }) {
+    if (snapshot.state !== 'ok') return agendaView(snapshot.state, { from, through, reason: snapshot.reason });
+    const mapped = snapshot.mappedDates.some(date => date >= from && date <= through);
+    return agendaView('ok', {
+      from, through, checkedAt: snapshot.checkedAt,
+      entries: mapped ? snapshot.entries.filter(row => row.date >= from && row.date <= through) : [],
+      complete: mapped && snapshot.complete,
+      warnings: mapped ? snapshot.warnings : ['no_mapped_dates_in_range']
+    });
+  }
+
+  async function semesterAgenda() {
+    const readyState = () => {
+      if (closed) return { state: 'unavailable', reason: 'closed' };
+      if (loggingOut || changingAccount) return { state: 'signed_out', reason: 'logout' };
+      if (activeLogin || loginStarting || autoStarting) return { state: 'pending', reason: activeLogin?.reason ?? 'auth' };
+    };
+    const blocked = readyState();
+    if (blocked) return blocked;
     let reconnect = false;
     const agendaResult = await serialized(async () => {
+      const blocked = readyState();
+      if (blocked) return blocked;
       let context = null;
       let temporary = false;
       try {
@@ -1822,51 +1891,33 @@ export function createSchool({
         if (live) {
           context = live.context;
         } else {
-          context = await launch('minimized');
+          context = await launch();
           verifyContext = context;
           temporary = true;
         }
-        if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
-
-        const result = await readAgenda(context, {
-          fromDay,
-          throughDay,
-          priorConnected: Boolean(record?.connectedAt)
-        });
-        if (closed) return agendaView('unavailable', { from, through, reason: 'closed' });
-        if (loggingOut) return agendaView('signed_out', { from, through, reason: 'logout' });
+        if (closed || loggingOut) return readyState();
+        const result = await readAgenda(context, Boolean(record?.connectedAt));
+        if (closed || loggingOut || loginStarting) return readyState();
         if (result.kind === 'ok') {
           if (temporary) {
             retainContext(context);
             verifyContext = null;
             temporary = false;
           }
-          return agendaView('ok', {
-            from,
-            through,
-            entries: result.events,
-            complete: result.complete,
-            warnings: result.warnings,
-            checkedAt: result.checkedAt
-          });
+          if (record?.state !== 'connected' && result.count !== null) {
+            saveConnected({ count: result.count, scheduleAvailable: true });
+          }
+          return { ...result, state: 'ok' };
         }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           if (live?.context === context) await dropLive();
           const saved = saveNotConnected(result.kind === 'expired');
           reconnect = result.kind === 'expired';
-          return agendaView(result.kind, {
-            from,
-            through,
-            reason: saved.reason
-          });
+          return { state: result.kind, reason: saved.reason };
         }
-        return agendaView('unavailable', { from, through, reason: result.reason ?? 'incompatible' });
+        return { state: 'unavailable', reason: result.reason ?? 'incompatible' };
       } catch (error) {
-        return agendaView('unavailable', {
-          from,
-          through,
-          reason: error?.reason === 'network' ? 'network' : 'browser'
-        });
+        return { state: 'unavailable', reason: error?.reason === 'network' ? 'network' : 'browser' };
       } finally {
         if (temporary) {
           if (verifyContext === context) verifyContext = null;
@@ -1874,7 +1925,7 @@ export function createSchool({
         }
       }
     });
-    if (reconnect && maybeAutoReconnect()) return agendaView('pending', {from,through,reason:'auto'});
+    if (reconnect && maybeAutoReconnect()) return {state:'pending',reason:'auto'};
     return agendaResult;
   }
 
@@ -1918,7 +1969,7 @@ export function createSchool({
     if (!existsSync(profileDir)) return true;
     let context;
     try {
-      context = await launch('cleanup');
+      context = await launch();
       verifyContext = context;
       if (closed) return false;
       if (typeof context.clearCookies !== 'function') return false;
@@ -1935,6 +1986,9 @@ export function createSchool({
   function logout() {
     if (loggingOut) return loggingOut;
     loggingOut = (async () => {
+      let cacheError;
+      try { invalidateAccountData(); } catch (error) { cacheError = error; }
+      if (savingCredentials) await savingCredentials.catch(() => {});
       autoWanted = false;
       await stopLogin();
       const credentialsRemoved = await removeStoredCredentials();
@@ -1955,7 +2009,9 @@ export function createSchool({
           return { ...view('unavailable', { reason: 'closed' }), cookiesCleared: false, credentialsRemoved };
         }
         const cookiesCleared = await clearDedicatedCookies();
-        return { ...saveLoggedOut(), cookiesCleared, credentialsRemoved };
+        const signedOut = saveLoggedOut();
+        if (cacheError) throw cacheError;
+        return { ...signedOut, cookiesCleared, credentialsRemoved };
       });
     })().finally(() => { loggingOut = null; });
     return loggingOut;
@@ -1977,7 +2033,7 @@ export function createSchool({
 
   function status() {
     if (closed) return view('unavailable', { reason: 'closed' });
-    if (loggingOut) return view('signed_out', { reason: 'logout' });
+    if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (autoStarting) return view('pending', { reason: 'auto' });
@@ -1990,21 +2046,25 @@ export function createSchool({
     return viewRecord();
   }
 
-  async function withSchoolContext(operation) {
+  async function withSchoolContext(operation, { refreshCas = true } = {}) {
     if (!live && !closed && !loggingOut && record?.state === 'connected') await summary();
     while (draining && !closed && !loggingOut) await draining;
     const liveRef = live;
-    if (closed || loggingOut || !liveRef || !contextUsable(liveRef.context)) {
+    const disconnected = () => {
       const error = new Error('请先登录学校账号');
       error.code = 'SCHOOL_NOT_CONNECTED';
-      throw error;
+      return error;
+    };
+    if (closed || loggingOut || activeLogin || loginStarting || !liveRef || !contextUsable(liveRef.context)) {
+      throw disconnected();
     }
-    await ensureCasSession(liveRef);
     const context = liveRef.context;
     activeReaders += 1;
     try {
+      if (refreshCas) await ensureCasSession(liveRef);
+      if (closed || loggingOut || activeLogin || loginStarting) throw disconnected();
       let result = await operation(context);
-      if (result && typeof result === 'object' && result.state === 'not_connected'
+      if (refreshCas && result && typeof result === 'object' && result.state === 'not_connected'
         && vaultAvailable() && record?.credentialPause !== true
         && now() - (liveRef.casRefreshedAt ?? 0) > 60_000) {
         const refreshed = await ensureCasSession(liveRef, { force: true });
@@ -2013,7 +2073,7 @@ export function createSchool({
       return result;
     } catch (error) {
       const code = String(error?.code ?? '').toLowerCase();
-      if (code === 'authentication_required' && vaultAvailable() && record?.credentialPause !== true
+      if (refreshCas && code === 'authentication_required' && vaultAvailable() && record?.credentialPause !== true
         && now() - (liveRef.casRefreshedAt ?? 0) > 60_000) {
         const refreshed = await ensureCasSession(liveRef, { force: true });
         if (refreshed) return await operation(context);
@@ -2031,6 +2091,10 @@ export function createSchool({
     logout,
     summary,
     agenda,
+    semesterAgenda,
+    sliceAgenda,
+    ownsCachedData,
+    isLive: () => Boolean(live && contextUsable(live.context)),
     withSchoolContext,
     saveCredentials,
     forgetCredentials,

@@ -17,6 +17,7 @@ import {
 } from '../src/mcp-host.mjs';
 import { parseCalendar } from '../src/calendar.mjs';
 import { openCampus } from '../src/state.mjs';
+import { createBbActions } from '../src/bb-actions.mjs';
 
 const SERVER_SOURCE = 'https://jw.ustc.edu.cn/for-std/course-table';
 
@@ -278,6 +279,17 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
   assert.equal(receipt.review.kind,'official_record_page');
   assert.equal(receipt.review.url,assignment.reviewUrl);
   assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE-COMMENT|private-name/);
+});
+
+test('BB MCP missing submission status is a structured not_found result', async t => {
+  const id = '00000000-0000-0000-0000-000000000000';
+  const bb = createBbActions({ bb: {} });
+  const entry = await registrationFor(t, async () => null, { bb });
+  const client = await connect(t, entry);
+  const result = await client.callTool({ name: 'bb_submission_status', arguments: { id } });
+  assert.notEqual(result.isError, true);
+  const out = parseText(result);
+  assert.deepEqual({ state: out.state, id: out.id, message: out.message }, await bb.status(id));
 });
 
 test('school grades default to summary and library occupancy does not imply bookability over stdio', async t => {

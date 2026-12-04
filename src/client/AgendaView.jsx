@@ -54,14 +54,15 @@ export function AgendaView({
   schoolStatus,
   onOpenSchoolDialog,
   onWatchPending,
+  onSchoolStateHint,
   onShowSnackbar,
   focusTarget,
   onFocusHandled
 }) {
   const [week, setWeek] = useState(() => mondayOf());
-  const [showDemo, setShowDemo] = useState(false);
   const [agenda, setAgenda] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [narrowPane, setNarrowPane] = useState('calendar');
   const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
@@ -75,44 +76,68 @@ export function AgendaView({
 
   const seqRef = useRef(0);
   const flightRef = useRef(null);
+  const swrPollsRef = useRef(0);
+  const schoolStateHintRef = useRef(onSchoolStateHint);
+  schoolStateHintRef.current = onSchoolStateHint;
 
-  const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, overrideDemo = null) => {
+  const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, { silent = false } = {}) => {
     const targetWeek = overrideWeek ?? week;
-    const targetDemo = overrideDemo ?? showDemo;
-    const key = `${targetWeek}/${targetDemo}`;
+    const key = String(targetWeek);
     if (flightRef.current?.key === key && (!refresh || flightRef.current.refresh)) {
       return flightRef.current.promise;
     }
     const id = ++seqRef.current;
-    setLoading(true);
-    setErrorMsg('');
+    if (refresh) setManualRefreshing(true);
+    if (!silent) {
+      setLoading(true);
+      setErrorMsg('');
+    }
     const promise = campusApi('agenda', {
       from: utcDateIso(targetWeek),
       through: utcDateIso(targetWeek + 6 * DAY_MS),
-      includeDemo: targetDemo,
       refresh
     }).then((data) => {
       if (id === seqRef.current) {
         setAgenda(data);
         if (data?.school?.state === 'pending') onWatchPending?.();
+        if (data?.school?.state) schoolStateHintRef.current?.(data.school.state);
       }
       return data;
     }).catch((err) => {
-      if (id === seqRef.current) setErrorMsg(err.message);
+      if (id === seqRef.current && !silent) setErrorMsg(err.message);
       return null;
     }).finally(() => {
       if (flightRef.current?.promise === promise) flightRef.current = null;
-      if (id === seqRef.current) setLoading(false);
+      if (refresh) setManualRefreshing(false);
+      if (id === seqRef.current && !silent) setLoading(false);
     });
     flightRef.current = { key, refresh, promise };
     return promise;
-  }, [week, showDemo, onWatchPending]);
+  }, [week, onWatchPending]);
 
-  // Load when visible / week / demo / account changes
+  // Load when visible / week / account changes
   useEffect(() => {
     if (!active) return;
     void loadAgenda(false);
-  }, [active, week, showDemo, accountVersion, loadAgenda]);
+  }, [active, week, accountVersion, loadAgenda]);
+
+  // Bounded silent SWR re-fetch while background sync is in flight
+  useEffect(() => {
+    swrPollsRef.current = 0;
+  }, [week, accountVersion]);
+
+  useEffect(() => {
+    if (!active || !agenda?.stale || !agenda?.syncing) {
+      if (!agenda?.syncing) swrPollsRef.current = 0;
+      return;
+    }
+    if (swrPollsRef.current >= 10) return;
+    const timer = setTimeout(() => {
+      swrPollsRef.current += 1;
+      void loadAgenda(false, week, { silent: true });
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [active, agenda, week, loadAgenda]);
 
   // 5-min periodic refresh & focus/visibility refresh when visible
   useEffect(() => {
@@ -158,8 +183,7 @@ export function AgendaView({
           } else if (targetDate) {
             const res = await campusApi('agenda-local', {
               from: targetDate,
-              through: targetDate,
-              includeDemo: showDemo
+              through: targetDate
             });
             item = res.entries?.find((x) => x.id === focusTarget.id) ?? null;
           }
@@ -168,7 +192,7 @@ export function AgendaView({
         }
         const nextWeek = targetDate ? mondayOf(targetDate) : week;
         if (targetDate && nextWeek !== week) setWeek(nextWeek);
-        await loadAgenda(false, nextWeek, showDemo);
+        await loadAgenda(false, nextWeek);
         if (cancelled) return;
         if (item && focusTarget.removed) {
           setDetailTarget({ item, date: targetDate, removedView: true });
@@ -189,7 +213,7 @@ export function AgendaView({
       }
     })();
     return () => { cancelled = true; };
-  }, [focusTarget, week, showDemo, loadAgenda, onShowSnackbar, onFocusHandled]);
+  }, [focusTarget, week, loadAgenda, onShowSnackbar, onFocusHandled]);
 
   const openEditor = useCallback((item, suggestedDate, suggestedTime, suggestedKind = 'event') => {
     setEditorState({
@@ -360,8 +384,17 @@ export function AgendaView({
         </div>
 
         <div className="uc-agenda-toolbar-group">
-          <MdIconButton label="刷新日程" disabled={loading} onClick={() => void loadAgenda(true)}>
-            <RefreshIcon size={18} />
+          <MdIconButton
+            label={(manualRefreshing || agenda?.syncing) ? '正在同步日程…' : '刷新日程'}
+            disabled={manualRefreshing}
+            onClick={() => void loadAgenda(true)}
+          >
+            <span
+              className={(manualRefreshing || agenda?.syncing) ? 'uc-icon-spin' : undefined}
+              style={{ display: 'inline-flex' }}
+            >
+              <RefreshIcon size={18} />
+            </span>
           </MdIconButton>
 
           <MdMenu
@@ -375,14 +408,8 @@ export function AgendaView({
               {
                 key: 'import',
                 icon: <UploadIcon size={16} />,
-                label: '导入 .ics / 示例课表',
+                label: '导入 .ics 日历',
                 onSelect: () => setImportOpen(true)
-              },
-              {
-                key: 'demo',
-                checked: showDemo,
-                label: '显示示例课表',
-                onSelect: () => setShowDemo((v) => !v)
               },
               {
                 key: 'trash',
@@ -688,16 +715,7 @@ export function AgendaView({
         open={importOpen}
         onClose={() => setImportOpen(false)}
         imported={agenda?.imported ?? []}
-        onImported={(demoImported) => {
-          if (demoImported) {
-            setShowDemo(true);
-            const demoMonday = Date.parse('2026-11-30');
-            setWeek(demoMonday);
-            void loadAgenda(false, demoMonday, true);
-          } else {
-            void loadAgenda(false);
-          }
-        }}
+        onImported={() => void loadAgenda(false)}
       />
 
       {/* Trash / Hidden Items Dialog */}
@@ -1014,23 +1032,7 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
       setStatus([`已导入：${result.label}（${result.seriesCount} 组）`, ...(result.warnings ?? [])].join('；'));
       setSourceName('');
       if (fileRef.current) fileRef.current.value = '';
-      onImported?.(false);
-    } catch (err) {
-      setStatusTone('error');
-      setStatus(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleImportDemo = async () => {
-    setBusy(true);
-    setStatus('');
-    try {
-      await campusApi('import', { kind: 'course', demo: true });
-      setStatusTone('success');
-      setStatus('已导入示例课表（测试数据），已自动切换到示例周并开启显示示例。');
-      onImported?.(true);
+      onImported?.();
     } catch (err) {
       setStatusTone('error');
       setStatus(err.message);
@@ -1046,7 +1048,7 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
       setStatusTone('info');
       setStatus(`已移除导入来源：${result.label}`);
       setConfirmForgetId(null);
-      onImported?.(false);
+      onImported?.();
     } catch (err) {
       setStatusTone('error');
       setStatus(err.message);
@@ -1059,11 +1061,14 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
     <MdDialog
       open={open}
       onClose={onClose}
-      title="导入 .ics 与已导入来源"
+      title="导入 .ics 日历"
       footer={<MdButton variant="tonal" onClick={onClose}>完成</MdButton>}
     >
       <form onSubmit={handleImport} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>导入本地 ICS 文件</strong>
+        <p className="uc-muted" style={{ margin: 0, fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+          导入的本地 .ics 课程与考试将与官方自动同步课表并存显示，不会覆盖学校数据。
+        </p>
         <div style={{ display: 'grid', gridTemplateColumns: '120px minmax(0, 1fr)', gap: 10 }}>
           <label className="uc-field">
             <span className="uc-field-label">类型</span>
@@ -1087,10 +1092,7 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
           <span className="uc-field-label">选择 .ics 文件（最大 1 MiB）</span>
           <input ref={fileRef} type="file" accept=".ics,text/calendar" className="uc-input" style={{ padding: 6 }} />
         </label>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'space-between' }}>
-          <MdButton variant="outlined" size="sm" disabled={busy} onClick={handleImportDemo}>
-            导入示例课表（测试数据）
-          </MdButton>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
           <MdButton type="submit" variant="filled" size="sm" disabled={busy}>
             导入文件
           </MdButton>

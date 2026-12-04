@@ -80,3 +80,27 @@ test('public event saved multiple times persists once across process state', asy
   assert.equal(campus.saveEvent({ id: item.id, action: 'remove' }).status, 'removed');
   assert.equal(campus.saveEvent({ id: item.id, action: 'remove' }).status, 'not_saved');
 });
+
+test('feed filters and deduplicates before paging, then invalidates ranks after feedback', t => {
+  let net = 0;
+  const now = () => Date.UTC(2026, 11, 4);
+  const campus = openCampus(directory(t), { now, fetch: async () => { net++; throw new Error('unexpected fetch'); } });
+  t.after(() => campus.close());
+  const make = (id, title, intent = 'activity') => ({ id, source: 'fixture', title, intent, date: '2026-12-10' });
+  const extraItems = [make('a', '主题 A'), make('b', '主题 B'), make('b', '主题 B'), make('c', '主题 C'), make('d', '别的通知', 'notice')];
+  const options = { source: 'fixture', keyword: '主题', intent: 'activity', sort: 'recommended', extraItems };
+  const whole = campus.queryFeed(options);
+  const one = campus.queryFeed({ ...options, page: -4, pageSize: 2 });
+  const two = campus.queryFeed({ ...options, page: 20, pageSize: 2 });
+  assert.deepEqual([one.total, one.page, one.pageSize, one.totalPages, one.hasMore], [3, 1, 2, 2, true]);
+  assert.deepEqual([two.total, two.page, two.totalPages, two.hasMore], [3, 2, 2, false]);
+  assert.deepEqual([...one.items, ...two.items], whole.items);
+  assert.equal(campus.queryFeed({ ...options, page: 1, pageSize: 0 }).items.length, 1);
+  const withoutKeyword = { ...options, keyword: '', page: 1 };
+  const removed = campus.queryFeed(withoutKeyword).items[0].id;
+  campus.recordFeedFeedback({ action: 'dislike', itemId: removed });
+  const reranked = campus.queryFeed(withoutKeyword);
+  assert.equal(reranked.total, 2);
+  assert.ok(!reranked.items.some(item => item.id === removed));
+  assert.equal(net, 0);
+});

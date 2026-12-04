@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createGrades, GradesError } from '../src/grades.mjs';
+import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 
 const SEMESTERS_PATH = '/for-std/grade/sheet/getSemesters';
 const TYPES_PATH = '/for-std/grade/sheet/getGradeSheetTypes';
@@ -136,6 +137,19 @@ async function expectCode(promise, code) {
 test('createGrades requires an owner callback', () => {
   assert.throws(() => createGrades(), TypeError);
   assert.throws(() => createGrades({}), TypeError);
+});
+
+test('grade cache shares a semester across keyword and summary views without mixing term keys', async () => {
+  const { context, calls } = makeGrades();
+  const grades = createGrades({ cache: createSnapshotCache(), withSchoolContext: fn => fn(context) });
+  const summary = await grades.read({ semesterId: 202601 });
+  const detail = await grades.read({ semesterId: 202601, includeDetails: true, keyword: '数值' });
+  assert.deepEqual(summary.grades, []);
+  assert.deepEqual(detail.grades.map(row => row.courseName), ['数值分析']);
+  assert.deepEqual(detail.overview, summary.overview);
+  assert.equal(calls.filter(call => call.url.pathname === LIST_PATH).length, 1);
+  assert.deepEqual((await grades.read({ semesterId: 202502, includeDetails: true })).grades.map(row => row.courseName), ['Linear Algebra']);
+  assert.equal(calls.filter(call => call.url.pathname === LIST_PATH).length, 2);
 });
 
 test('terms discovers only server-provided ids and sanitized names', async () => {

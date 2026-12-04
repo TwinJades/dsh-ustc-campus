@@ -23,19 +23,19 @@ function courseLauncher() {
   </ul></body></html>`;
 }
 
-function assignmentPage(due = DUE) {
-  return `<html><body><ul><li><h3>
-    <a href="${VIEW.replaceAll('&', '&amp;')}">合成作业</a></h3>
-    <div>提交一个合成文件。截止日期 ${due}。</div></li></ul></body></html>`;
+function assignmentPage(due = DUE, ids = [CONTENT]) {
+  return `<html><body><ul>${ids.map(id => `<li><h3>
+    <a href="${VIEW.replace(CONTENT, id).replaceAll('&', '&amp;')}">合成作业</a></h3>
+    <div>提交一个合成文件。截止日期 ${due}。</div></li>`).join('')}</ul></body></html>`;
 }
 
-function formPage(due = DUE) {
+function formPage(due = DUE, contentId = CONTENT) {
   return `<html><body>
     <h1 id="pageTitleHeader">上载作业：合成作业</h1>
     <div id="contentPanel">截止日期 ${due} 满分 100
       <form id="uploadAssignmentFormId" action="${POST_URL}" method="post" enctype="multipart/form-data">
         <input name="course_id" value="${COURSE}" type="hidden">
-        <input name="content_id" value="${CONTENT}" type="hidden">
+        <input name="content_id" value="${contentId}" type="hidden">
         <input name="attempt_id" value="" type="hidden">
         <input name="remove_file_id" value="" type="hidden">
         <input name="dispatch" value="" type="hidden">
@@ -70,7 +70,7 @@ function response({ html = '', body = Buffer.alloc(0), type = 'text/html; charse
   };
 }
 
-export function createFake() {
+export function createFake({ assignmentIds } = {}) {
   const sim = {
     history: false,
     attempt: null,
@@ -187,7 +187,7 @@ export function createFake() {
           return response({ html: courseLauncher() });
         }
         if (parsed.pathname === '/webapps/blackboard/content/listContent.jsp') {
-          return response({ html: assignmentPage() });
+          return response({ html: assignmentPage(undefined, assignmentIds) });
         }
         if (parsed.pathname === '/webapps/assignment/uploadAssignment') {
           sim.views += 1;
@@ -195,7 +195,7 @@ export function createFake() {
             return response({ html: formPage(sim.formDue) });
           }
           if (sim.history) return response({ html: historyPage(sim.attempt, sim.formDue) });
-          return response({ html: formPage(sim.formDue) });
+          return response({ html: formPage(sim.formDue, parsed.searchParams.get('content_id')) });
         }
         if (parsed.pathname === '/webapps/assignment/download') {
           sim.downloads += 1;
