@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { load } from 'cheerio';
 import { mapLimited } from './concurrency.mjs';
+import { shanghaiEpoch } from './public-fetch.mjs';
 
 export const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
 export const BB_PORTAL_PATH = '/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1';
@@ -65,6 +66,7 @@ const APPROVAL_LEASE_MS = 120_000; // Longer than the conversation approval time
 const REQUEST_TIMEOUT_MS = 12_000;
 const REVIEW_TIMEOUT_MS = 8_000;
 const HISTORY_TIMEOUT_MS = 30_000;
+const AGENDA_SCAN_MS = 18_000;
 const MAX_REDIRECTS = 5;
 const SENSITIVE_QUERY = ['nonce', 'csrf', 'session', 'password', 'ticket', 'token'];
 const PHASE_RANK = new Map(BB_PHASES.map((phase, index) => [phase, index]));
@@ -200,17 +202,19 @@ function requestContext(context) {
 }
 
 
-async function fetchPage(context, rawUrl, { timeout = REQUEST_TIMEOUT_MS } = {}) {
+async function fetchPage(context, rawUrl, { timeout = REQUEST_TIMEOUT_MS, stopAt = Infinity } = {}) {
   const request = requestContext(context);
   let url = safeUrl(rawUrl);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+    const remaining = Math.ceil(stopAt - performance.now());
+    requireValue(remaining > 0, 'BB 读取超时，请稍后重试。', 'upstream_error');
     assertReadablePath(url);
     let response;
     try {
       response = await request.get(url.href, {
         maxRedirects: 0,
         failOnStatusCode: false,
-        timeout
+        timeout: Math.min(timeout, remaining)
       });
     } catch (error) {
       const message = error && /timeout/i.test(String(error.message))
@@ -360,7 +364,7 @@ function parseAssignments(html, courseId) {
   return assignments;
 }
 
-async function listAssignmentsInternal(context, courseId, maxPages, limit, checkStatus = false) {
+async function listAssignmentsInternal(context, courseId, maxPages, limit, checkStatus = false, stopAt = Infinity) {
   requireValue(typeof courseId === 'string' && ID.test(courseId), '请使用有效的 BB 课程 ID。');
   requireValue(Number.isSafeInteger(maxPages) && maxPages >= 1 && maxPages <= 15,
     'maxPages 必须为 1–15 的整数。');
@@ -368,7 +372,7 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
     'limit 必须为 1–50 的整数。');
   requireValue(typeof checkStatus === 'boolean', 'checkStatus 必须为布尔值。');
   const launcher = `/webapps/blackboard/execute/launcher?type=Course&id=${encodeURIComponent(courseId)}`;
-  const entry = await fetchPage(context, launcher);
+  const entry = await fetchPage(context, launcher, { stopAt });
   const queue = [];
   for (const path of parseMenuLinks(entry.text, courseId)) {
     const url = safeUrl(path);
@@ -385,7 +389,7 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
     const path = queue.shift();
     if (visited.has(path)) continue;
     visited.add(path);
-    const page = await fetchPage(context, path);
+    const page = await fetchPage(context, path, { stopAt });
     for (const item of parseAssignments(page.text, courseId)) {
       if (identifiers.has(item.contentId)) continue;
       identifiers.add(item.contentId);
@@ -447,7 +451,7 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
     courseId,
     assignments: listed,
     pagesChecked: visited.size,
-    truncated: queue.length > 0 || assignments.length > limit,
+    truncated: queue.some(path => !visited.has(path)) || assignments.length === limit,
     statusChecked: checkStatus,
     attemptsOpened: false,
     scope: 'reachable_course_content_pages',
@@ -473,8 +477,10 @@ function reviewUrl(entry, courseId, contentId) {
   return url.href;
 }
 
+const DEADLINE_PATTERN = /\b(20\d{2})(?:年\s*|[-/.])(\d{1,2})(?:月\s*|[-/.])(\d{1,2})日?(?:\s*(?:星期[一二三四五六日天]|[（(](?:星期|周)?[一二三四五六日天][）)]))?\s*(?:T\s*)?(上午|下午)?\s*(\d{1,2})[:：](\d{2})(?!\d)(?!\s*(?::\d{2}\s*)?(?:Z\b|[+-]\d{2}:?\d{2}))/;
+
 function deadline(text) {
-  const match = /(20\d{2})年\s*(\d{1,2})月\s*(\d{1,2})日(?:\s*星期\S)?\s*(上午|下午)?\s*(\d{1,2})[:：](\d{2})/.exec(String(text ?? ''));
+  const match = DEADLINE_PATTERN.exec(String(text ?? ''));
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -485,11 +491,7 @@ function deadline(text) {
     if (hour < 1 || hour > 12) return null;
     hour = (hour % 12) + (match[4] === '下午' ? 12 : 0);
   }
-  if (hour > 23 || minute > 59) return null;
-  const check = new Date(Date.UTC(year, month - 1, day, hour, minute));
-  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1
-    || check.getUTCDate() !== day || check.getUTCHours() !== hour
-    || check.getUTCMinutes() !== minute) return null;
+  if (shanghaiEpoch(year, month, day, hour, minute) === null) return null;
   const pad = (value) => String(value).padStart(2, '0');
   return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00+08:00`;
 }
@@ -601,6 +603,67 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
   next.nextAction = 'stop_at_existing_history';
   next.note = '已读取当前显示的历史提交记录；重交资格与是否按时以 Blackboard 页面为准。';
   return next;
+}
+
+async function readAssignmentAgenda(context) {
+  const stopAt = performance.now() + AGENDA_SCAN_MS;
+  const portal = await fetchPage(context, BB_PORTAL_PATH, { stopAt });
+  const courses = parseCourses(portal.text);
+  if (!courses.length) return { state: 'unavailable', complete: false, entries: [] };
+
+  const listings = await mapLimited(courses, 4, course =>
+    listAssignmentsInternal(context, course.courseId, 15, 50, false, stopAt));
+  let complete = true;
+  let listed = false;
+  const entries = [];
+  const missing = [];
+  function add(assignment, course, dueAt, url) {
+    const start = Date.parse(dueAt);
+    entries.push({
+      id: `bb_${course.courseId}:${assignment.contentId}`, kind: 'deadline',
+      title: assignment.title, courseTitle: course.title, source: 'Blackboard',
+      date: dueAt.slice(0, 10), start, end: start, url
+    });
+  }
+  for (const [i, listing] of listings.entries()) {
+    if (listing.status === 'rejected') {
+      if (listing.reason?.code === 'authentication_required') throw listing.reason;
+      complete = false;
+      continue;
+    }
+    listed = true;
+    complete &&= !listing.value.truncated;
+    const course = courses[i];
+    for (const assignment of listing.value.assignments) {
+      let url;
+      try { url = reviewUrl(assignment, course.courseId, assignment.contentId); }
+      catch (error) { if (!(error instanceof BbError)) throw error; }
+      let dueAt;
+      for (const line of assignment.dueText) {
+        if (!/截止|到期|提交时限|最后提交|\bdue\b|\bdeadline\b/i.test(line)) continue;
+        const first = DEADLINE_PATTERN.exec(line);
+        // Two timed dates can describe an opening and a deadline. Prefer the labelled detail field.
+        if (!first || DEADLINE_PATTERN.test(line.slice(first.index + first[0].length))) continue;
+        dueAt = deadline(first[0]);
+        if (dueAt) break;
+      }
+      if (dueAt) add(assignment, course, dueAt, url ?? new URL(course.path, BB_ORIGIN).href);
+      else if (url) missing.push({ assignment, course, url });
+      else complete = false;
+    }
+  }
+  const details = await mapLimited(missing, 4, async ({ assignment, course, url }) => {
+    const page = await fetchPage(context, url, { timeout: REVIEW_TIMEOUT_MS, stopAt });
+    const { dueAt } = parseReview(page.text, { assignment });
+    if (dueAt) add(assignment, course, dueAt, url);
+  });
+  for (const detail of details) {
+    if (detail.status === 'fulfilled') continue;
+    if (detail.reason?.code === 'authentication_required') throw detail.reason;
+    complete = false;
+  }
+  return { state: entries.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable', complete,
+    entries: entries.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id)) };
 }
 
 function formValues($, form, name) {
@@ -1243,6 +1306,10 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
   };
 
   const api = {
+    agenda() {
+      return run(readAssignmentAgenda, true);
+    },
+
     async listCourses({ keyword = '', term = '' } = {}) {
       boundedText(keyword, 200, '课程关键字');
       requireValue(!term || /^20\d{2}(?:FA|SP|SU|WI)$/.test(term),

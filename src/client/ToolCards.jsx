@@ -650,6 +650,12 @@ export function ReceiptToolCard(props) {
   const parsed = parseToolCallProps(props);
   const { phase, toolName, data, rawText, isError, errorText } = parsed;
   const isLoading = phase === 'preparing' || phase === 'start';
+  const syncedPlan = !isError && !isLoading && data?.state === 'verified'
+    && (toolName === 'campus_submit_youth_action' || toolName === 'campus_submit_library_booking' || toolName === 'campus_submit_hs_library')
+    ? data.plan?.planId ?? data.planId : null;
+  useEffect(() => {
+    if (syncedPlan) triggerAgendaRefresh();
+  }, [syncedPlan]);
 
   if (isLoading && !data) {
     return (

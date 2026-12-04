@@ -21,3 +21,18 @@ test('public second-classroom activity stays out of personal agenda until explic
   assert.match(result.note,/未报名/);
   assert.deepEqual(view().map(x=>x.title),[idea.title]);
 });
+
+test('a saved Youth activity and its confirmed enrollment appear only once, at the confirmed time', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-enrollment-dedup-'));
+  const date = '2026-12-02';
+  const start = Date.parse(`${date}T16:00:00+08:00`);
+  const campus = openCampus(dir);
+  t.after(() => { campus.close(); rmSync(dir, { recursive: true, force: true }); });
+  const saved = { id: 'youth-enrolling:design', source: 'youth-enrolling', title: '合成活动', date, start, end: start + 3_600_000, intent: 'activity' };
+  campus.queryFeed({ extraItems: [saved] });
+  campus.saveEvent({ id: saved.id });
+  const official = { ...saved, id: 'youth_design', kind: 'event', start: start + 3_600_000, end: start + 7_200_000 };
+  const range = { from: date, through: date };
+  assert.deepEqual(campus.agenda(range, { schoolEntries: [official] }).entries.map(row => [row.id, row.start]), [[official.id, official.start]]);
+  assert.deepEqual(campus.agenda(range).entries.map(row => row.id), [saved.id]);
+});

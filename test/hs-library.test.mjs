@@ -295,6 +295,18 @@ test('hs-library completes silent CAS SSO, cleans group names, and strips privat
   assert.equal(hist.items[1].cancellable, false);
 });
 
+test('high-tech agenda excludes pending and cancelled bookings and refreshes after a cancellation', async () => {
+  const { hs, state, posts } = createHarness({ loggedInInitially: true });
+  state.history.push({ ...state.history[0], appointmentId: 9003, appointmentState: 12 });
+  state.history.push({ ...state.history[0], appointmentId: 9004, appointmentState: 5 });
+  const range = { from: '2026-12-04', through: '2026-12-04' };
+  const synced = await hs.agenda(range);
+  assert.deepEqual(synced.entries.map(({ id, startTime, endTime }) => [id, startTime, endTime]), [['library_hs_9001', '09:00', '11:00']]);
+  state.history[0].appointmentState = 5;
+  assert.deepEqual((await hs.agenda(range)).entries, []);
+  assert.equal(posts.length, 0);
+});
+
 test('hs-library handles unauthenticated CAS form and third-party redirects without touching APIs', async () => {
   const unauthContext = {
     request: {

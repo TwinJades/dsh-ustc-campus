@@ -290,6 +290,22 @@ export function AgendaView({
     } else if (agenda.youth?.state === 'failure') {
       chips.push({ tone: 'warning', text: '二课同步失败，请稍后刷新' });
     }
+    const assignments = agenda.assignments;
+    if (assignments?.state === 'ok' || assignments?.state === 'partial') {
+      const count = agenda.entries.filter((entry) => entry.kind === 'deadline').length;
+      chips.push({ tone: assignments.complete ? 'secondary' : 'warning',
+        text: `本周 BB 作业截止：${count} 项${assignments.complete ? '' : '（部分）'}` });
+    } else if (assignments?.state === 'unavailable' || (assignments?.state === 'not_connected' && agenda.school?.state === 'connected' && !agenda.syncing)) {
+      chips.push({ tone: 'warning', text: '暂时无法同步 BB 作业，请稍后刷新' });
+    }
+    const reservations = agenda.reservations;
+    if (reservations?.count) {
+      const count = agenda.entries.filter(entry => entry.kind === 'reservation').length;
+      chips.push({ tone: reservations.complete ? 'tertiary' : 'warning',
+        text: `本周图书馆预约：${count} 项${reservations.complete ? '' : '（部分）'}` });
+    } else if (reservations && !reservations.complete && !agenda.syncing && agenda.school?.state === 'connected') {
+      chips.push({ tone: 'warning', text: '图书馆预约未同步完整，请稍后刷新' });
+    }
     if (agenda.truncated) {
       chips.push({ tone: 'warning', text: '部分日程未完整展开' });
     }
@@ -304,15 +320,15 @@ export function AgendaView({
         tone: mfa ? 'warning' : 'info',
         text: mfa
           ? '学校账号需要本人验证，请在学校浏览器完成验证。'
-          : '正在后台登录学校账号并同步课表…',
+          : '正在后台登录学校账号并同步日程…',
         actionLabel: mfa ? '处理验证' : '查看状态'
       };
     }
     if (st === 'expired') {
-      return { tone: 'error', text: '学校登录已失效，重新登录后可同步教务课表、考试与二课。', actionLabel: '重新登录' };
+      return { tone: 'error', text: '学校登录已失效，重新登录后可恢复日程同步。', actionLabel: '重新登录' };
     }
     if (st === 'signed_out') {
-      return { tone: 'info', text: '登录学校账号后可自动同步官方教务课表、考试安排与二课报名。', actionLabel: '登录学校账号' };
+      return { tone: 'info', text: '登录学校账号后自动同步课表、考试、已报名二课、图书馆预约和 BB 作业截止时间。', actionLabel: '登录学校账号' };
     }
     return null;
   }, [agenda?.school?.state, schoolStatus]);
@@ -553,7 +569,9 @@ export function AgendaView({
                     {day.timed.map((block) => {
                       const item = block.item;
                       const itemDate = item.start == null ? item.date : shIsoDate(item.start);
+                      const deadline = item.kind === 'deadline';
                       const clock = shClock(item.start);
+                      const label = deadline ? `${clock} 截止 · ${item.title}` : item.title;
                       return (
                         <button
                           key={`${item.id}-${block.from}`}
@@ -561,10 +579,12 @@ export function AgendaView({
                           className="uc-event-block"
                           data-kind={item.kind}
                           data-done={item.done ? 'true' : undefined}
-                          title={[item.title, clock, item.location].filter(Boolean).join(' · ')}
+                          aria-label={deadline ? [label, itemDate, item.courseTitle].filter(Boolean).join(' · ') : undefined}
+                          title={deadline ? [label, item.courseTitle].filter(Boolean).join(' · ') : [item.title, clock, item.location].filter(Boolean).join(' · ')}
                           style={{
                             top: block.from - weekLayout.start,
-                            height: Math.max(22, block.visualEnd - block.from),
+                            height: deadline ? 24 : Math.max(22, block.visualEnd - block.from),
+                            ...(deadline && { '--uc-deadline-marker': `${block.point - block.from}px` }),
                             insetInlineStart: `${(block.lane / block.lanes) * 100}%`,
                             width: `calc(${100 / block.lanes}% - 3px)`
                           }}
@@ -573,10 +593,12 @@ export function AgendaView({
                             setDetailTarget({ item, date: itemDate });
                           }}
                         >
-                          <span className="uc-event-title">{item.title}</span>
-                          <span className="uc-event-meta uc-tabular">
-                            {[clock, item.location].filter(Boolean).join(' · ')}
-                          </span>
+                          <span className="uc-event-title">{label}</span>
+                          {deadline ? null : (
+                            <span className="uc-event-meta uc-tabular">
+                              {[clock, item.location].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -779,6 +801,7 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
                 {[date, when].filter(Boolean).join(' · ')}
               </div>
             ) : null}
+            {item.courseTitle ? <div className="uc-muted">课程：{item.courseTitle}</div> : null}
             {item.location ? (
               <div className="uc-muted">地点：{item.location}</div>
             ) : null}
@@ -789,7 +812,7 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
             ) : null}
             {item.url ? (
               <div>
-                <SafeLink href={item.url}>查看来源详情</SafeLink>
+                <SafeLink href={item.url}>{item.kind === 'deadline' ? '打开 Blackboard' : '查看来源详情'}</SafeLink>
               </div>
             ) : null}
           </div>

@@ -827,6 +827,46 @@ export function createHsLibrary({
     };
   }
 
+  async function agenda({ from, through }) {
+    const res = await runWithContext(async context => {
+      const opts = { timeout };
+      const session = await ensureHsSession(context, opts);
+      if (session.kind !== 'ok') return session;
+      const pageSize = 50;
+      const entries = new Map();
+      let complete = true;
+      for (let pageNum = 1; pageNum <= 5; pageNum++) {
+        const hist = await hsGet(context, '/desktopAppointment/getAppointmentHistory', { pageSize, pageNum }, opts);
+        if (hist.kind !== 'ok' || !Array.isArray(hist.content?.userRecordsList)) {
+          if (pageNum === 1) return { kind: hist.kind === 'not_connected' ? hist.kind : 'failure' };
+          complete = false;
+          break;
+        }
+        const rows = hist.content.userRecordsList;
+        for (const raw of rows) {
+          const item = mapHistoryItem(raw);
+          if (!item || !ACTIVE_BOOKING_STATES.has(item.stateCode) || item.stateCode === 12) continue;
+          if (!isValidDate(item.date)) { complete = false; continue; }
+          if ((from && item.date < from) || (through && item.date > through)) continue;
+          if (hhmmMinutes(item.startTime) === null || hhmmMinutes(item.endTime) === null || item.endTime <= item.startTime) {
+            complete = false;
+            continue;
+          }
+          const id = `library_hs_${item.appointmentId}`;
+          entries.set(id, { id, kind: 'reservation', title: item.resourceName || '高新园区图书馆预约', date: item.date,
+            startTime: item.startTime, endTime: item.endTime, source: CAMPUS, location: item.partitionName,
+            url: HS_LIBRARY_RESULT_LINK.url });
+        }
+        const total = nonNegativeInt(hist.content.total);
+        if (total === null ? rows.length < pageSize : pageNum * pageSize >= total) break;
+        if (rows.length < pageSize || pageNum === 5) { complete = false; break; }
+      }
+      return { kind: 'ok', complete, entries: [...entries.values()] };
+    });
+    if (res.kind !== 'ok') return { state: res.kind, complete: false, entries: [] };
+    return { state: res.entries.length ? 'ok' : 'empty', complete: res.complete, entries: res.entries };
+  }
+
   function validateSlotAgainstRules(rules, date, startTime, endTime) {
     if (rules.bookableDates.length > 0 && !rules.bookableDates.includes(date)) {
       return { ok: false, state: 'not_bookable', message: '所选日期不在当前可预约日期范围内。' };
@@ -1428,6 +1468,7 @@ export function createHsLibrary({
     categories,
     availability,
     reservations,
+    agenda,
     prepareBooking,
     prepareCancel,
     confirm,

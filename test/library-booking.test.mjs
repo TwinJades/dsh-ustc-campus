@@ -798,6 +798,19 @@ test('official appointment history shows reservation state without exposing memb
   assert.equal(posts(calls).length,0);
 });
 
+test('west agenda shows confirmed bookings for the week, not pending, rejected or ended requests', async () => {
+  const rows = [1, 1 | 256, 1 | 512, 1 | 128, 1 | 8192, 1024 | 2].map((resvStatus, i) =>
+    reservation({ uuid: `booking-${i}`, resvStatus }));
+  const { booking, calls } = bookingFor(server({ mineRows: rows }));
+  const result = await booking.agenda({ from: '2026-11-30', through: '2026-12-06' });
+  assert.deepEqual(result.entries.map(({ id, title, start, end }) => [id, title, (end - start) / 60_000]), [
+    ['library_west_booking-0', '研讨间 A', 90], ['library_west_booking-5', '研讨间 A', 90]
+  ]);
+  const request = gets(calls).find(url => url.pathname.endsWith('/resvInfo'));
+  assert.deepEqual([request.searchParams.get('beginDate'), request.searchParams.get('endDate')], ['2026-11-30', '2026-12-06']);
+  assert.equal(posts(calls).length, 0);
+});
+
 test('the school browser page is reused, guarded, and closed before returning', async () => {
   const state = server();
   const page = fakePage();

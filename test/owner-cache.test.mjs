@@ -42,12 +42,23 @@ function host(root) {
   } };
 }
 
-test('owner restart slices all three snapshots and logout removes signed-in feed and disk data', async t => {
+test('owner restart slices school snapshots and logout removes the signed-in feed and disk data', async t => {
   const { root, file } = setup(t);
   const cache = createSnapshotCache(file);
   await cache.refresh('timetable', () => schedule);
   await cache.refresh('exams', () => ({ ...empty, state: 'ok', entries: [{ date: next, title: 'Exam', kind: 'exam' }] }));
   await cache.refresh('enrolled', () => ({ ...empty, state: 'ok', entries: [{ date: next, title: 'Enrolled activity', kind: 'event' }] }));
+  const start = Date.parse(`${next}T00:01:00+08:00`);
+  await cache.refresh('assignments', () => ({ ...empty, state: 'ok', entries: [
+    { id: 'bb_first', date: first, start: Date.parse(`${first}T12:00:00+08:00`), kind: 'deadline', title: 'Different week' },
+    { id: 'bb_next', date: next, start, end: start, title: 'Deadline', kind: 'deadline', courseTitle: 'Demo course',
+      url: 'https://www.bb.ustc.edu.cn/' }
+  ] }));
+  await cache.refresh('library-west:2026-12-07', () => ({ ...empty, state: 'ok', entries: [
+    { id: 'library_west_1', date: next, startTime: '18:00', endTime: '19:00', title: 'Study room', kind: 'reservation',
+      url: 'https://ic.lib.ustc.edu.cn/' }
+  ] }));
+  await cache.refresh('library-hs', () => empty);
   const extraItems = Array.from({ length: 21 }, (_, i) => ({ id: `youth-enrolling:${i}`, source: 'youth-enrolling',
     intent: 'activity', title: `Public activity ${i}`, registered: true }));
   await cache.refresh('enrolling', () => ({ extraItems, extraSources: [{ id: 'youth-enrolling', fetchedAt: Date.now() }] }));
@@ -56,7 +67,12 @@ test('owner restart slices all three snapshots and logout removes signed-in feed
   const { post, close } = host(root);
   t.after(close);
   const out = await post('agenda', week(next));
-  assert.deepEqual(out.entries.map(row => row.title), ['Next course', 'Exam', 'Enrolled activity']);
+  assert.deepEqual(out.entries.map(row => row.title), ['Next course', 'Exam', 'Enrolled activity', 'Deadline', 'Study room']);
+  assert.deepEqual(out.entries.slice(-2).map(row => [row.kind, row.url]), [
+    ['deadline', 'https://www.bb.ustc.edu.cn/'], ['reservation', 'https://ic.lib.ustc.edu.cn/']
+  ]);
+  assert.equal(out.reservations.count, 1);
+  assert.equal((await post('agenda-local', week(next))).entries.length, 0, 'account snapshots are owner-layout only');
   assert.equal(out.stale, true);
   assert.equal(out.syncing, false);
   assert.ok(Number.isFinite(out.cachedAt));
@@ -232,4 +248,80 @@ test('transient pending or expired agenda responses do not poison the 60s failur
   assert.equal(afterReconnect.school.state, 'ok');
   assert.deepEqual(afterReconnect.schoolEntries.map(row => row.title), ['First course']);
   assert.equal(existsSync(file), true);
+});
+
+test('opening the agenda starts automatic supplement sync and a verified change refetches a warm snapshot', async t => {
+  const { dir, file } = setup(t);
+  let state = 'connected';
+  let approved = true;
+  const bbGate = Promise.withResolvers();
+  const school = { ownsCachedData: () => state === 'connected', status: () => ({ state }), isLive: () => true,
+    semesterAgenda: () => schedule, sliceAgenda(snapshot, { from, through }) {
+      return { ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through) };
+    }, credentialStatus: async () => ({ enabled: false }) };
+  const personal = createAccountData({ dir, school, youth: { read: () => empty },
+    bb: { agenda: () => bbGate.promise },
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', () => empty, options) }),
+    hsLibrary: { agenda: () => approved ? { ...empty, state: 'ok', entries: [{ date: next, kind: 'reservation', title: 'Confirmed' }] } : empty },
+    libraryBooking: { agenda: () => empty } });
+  t.after(() => { bbGate.resolve(empty); personal.close(); });
+
+  const firstView = await personal.agenda(week(next));
+  assert.equal(firstView.syncing, true);
+  assert.ok(firstView.schoolEntries.some(row => row.title === 'Next course'), 'slow BB never blocks the week');
+  await settle();
+  assert.equal((await personal.agenda(week(next))).reservations.count, 1);
+  approved = false;
+  personal.refreshReservations('hs');
+  await settle();
+  assert.equal((await personal.agenda(week(next))).reservations.count, 0);
+
+  state = 'signed_out';
+  personal.invalidate();
+  bbGate.resolve({ ...empty, entries: [{ date: next, title: 'Former account deadline' }] });
+  await settle();
+  assert.deepEqual((await personal.agenda(week(next))).schoolEntries, []);
+  assert.equal(existsSync(file), false);
+});
+
+test('stale Blackboard and library snapshots restore an expired session with fresh teaching snapshots', async t => {
+  const { dir, file } = setup(t);
+  let now = Date.now();
+  const initial = createSnapshotCache(file, { now: () => now });
+  for (const key of ['assignments', 'library-hs', 'library-west:2026-12-07']) await initial.refresh(key, () => empty);
+  now += 31 * 60_000;
+  for (const key of ['timetable', 'exams', 'enrolled']) await initial.refresh(key, () => key === 'timetable' ? schedule : empty);
+  const reconnect = Promise.withResolvers();
+  let state = 'expired';
+  let recoveries = 0;
+  const school = {
+    status: () => ({ state }), ownsCachedData: () => true,
+    async summary() { recoveries++; await reconnect.promise; state = 'connected'; },
+    sliceAgenda: (snapshot, range) => ({ ...snapshot, entries: snapshot.entries.filter(row => row.date === range.from) }),
+    semesterAgenda: () => { assert.fail('the warm timetable does not need a reload'); }
+  };
+  const seen = [];
+  const load = (kind, title) => {
+    assert.equal(state, 'connected');
+    seen.push(title);
+    return { ...empty, state: 'ok', entries: [{ kind, title, date: next }] };
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: () => assert.fail('the warm enrollments do not need a reload') },
+    createExams: () => ({ snapshot: () => assert.fail('the warm exams do not need a reload') }),
+    bb: { agenda: () => load('deadline', 'BB deadline') },
+    libraryBooking: { agenda: () => load('reservation', 'West room') },
+    hsLibrary: { agenda: () => load('reservation', 'High-tech room') } });
+  t.after(() => { personal.close(); reconnect.resolve(); });
+
+  const results = await Promise.all([personal.agenda(week(next)), personal.agenda(week(next))]);
+  assert.ok(results.every(result => result.syncing && result.schoolEntries[0].title === 'Next course'));
+  assert.equal(recoveries, 1);
+  assert.deepEqual(seen, []);
+  reconnect.resolve();
+  await settle();
+  assert.deepEqual(seen.sort(), ['BB deadline', 'High-tech room', 'West room']);
+  const restored = await personal.agenda(week(next));
+  assert.equal(restored.syncing, false);
+  assert.deepEqual(restored.schoolEntries.map(({ title }) => title), ['Next course', 'BB deadline', 'High-tech room', 'West room']);
 });

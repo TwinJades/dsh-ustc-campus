@@ -58,13 +58,13 @@ export function apply(ctx) {
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
-  const personal = createAccountData({ dir, school, youth,
+  const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
+  const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
+  const personal = createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary,
     createExams: cache => createExams({ withSchoolContext: school.withSchoolContext, cache }) });
   const { exams } = personal;
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
-  const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
-  const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
   const transit = createCampusTransit({ dir });
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
@@ -105,6 +105,7 @@ export function apply(ctx) {
     const approval=libraryApprovals.get(planId);
     if(approval?.busy) return {state:'busy',planId,message:'正在处理此预约，请勿重复提交。'};
     const result=await readBooking(()=>libraryBooking.status({planId}));
+    if (result.state === 'verified' && result.plan?.date) personal.refreshReservations('west', result.plan.date);
     if(result.state!=='ready') return result;
     if(!approval || libraryApprovals.get(planId)!==approval || approval.expiry<=Date.now()) {
       return {state:'expired',planId,message:'预约草稿已失效，没有提交。请重新核对时段。'};
@@ -139,9 +140,18 @@ export function apply(ctx) {
         return {state:decision,planId,requestSent:false,message:approval.message};
       }
       try {
-        return await libraryBooking.confirm({planId,digest:approval.digest,authorized:true},approvalSignal);
+        const result = await libraryBooking.confirm({planId,digest:approval.digest,authorized:true},approvalSignal);
+        if (result.state === 'verified' && !approvalSignal.aborted) personal.refreshReservations('west', p.date);
+        return result;
       } finally { libraryApprovals.delete(planId); }
     } finally { approval.busy=false; }
+  }
+
+  async function refreshOnVerified(operation, refresh) {
+    const epoch = accountEpoch;
+    const result = await operation;
+    if (epoch === accountEpoch && result.state === 'verified') refresh();
+    return result;
   }
 
   async function dispatchOwner(op,data) {
@@ -153,11 +163,12 @@ export function apply(ctx) {
       if (epoch !== accountEpoch) {
         const unavailable = { state: 'not_connected', complete: false };
         return { ...campus.agenda(data), school: { state: school.status().state, complete: false },
-          exams: unavailable, youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
+          exams: unavailable, assignments: unavailable, reservations: { count: 0, complete: false },
+          youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
       return { ...campus.agenda(data, { schoolEntries }), ...metadata };
     }
-    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth)_/.test(data.id)) {
+    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth|bb|library)_/.test(data.id)) {
       const epoch = accountEpoch;
       localMidnight(data.date);
       const { schoolEntries } = await personal.agenda({ from: data.date, through: data.date });
@@ -218,15 +229,17 @@ export function apply(ctx) {
     reservations: hsLibrary.reservations,
     prepareBooking: hsLibrary.prepareBooking,
     prepareCancel: hsLibrary.prepareCancel,
-    status: hsLibrary.status,
-    confirm: (data, approve, signal) => hsLibrary.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal]))
+    status: data => refreshOnVerified(hsLibrary.status(data), () => personal.refreshReservations('hs')),
+    confirm: (data, approve, signal) => refreshOnVerified(
+      hsLibrary.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal])), () => personal.refreshReservations('hs'))
   });
   ctx.provide('ustcYouth', youth);
   ctx.provide('ustcYouthActions', {
     prepareEnroll: youthActions.prepareEnroll,
     prepareCancel: youthActions.prepareCancel,
-    status: youthActions.status,
-    confirm: (data, approve, signal) => youthActions.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal]))
+    status: data => refreshOnVerified(youthActions.status(data), personal.refreshEnrollment),
+    confirm: (data, approve, signal) => refreshOnVerified(
+      youthActions.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal])), personal.refreshEnrollment)
   });
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);

@@ -103,6 +103,7 @@ import {
   statusOf
 } from './library-spaces.mjs';
 import { LIBRARY_RESULT_LINK } from './result-links.mjs';
+import { shDate } from './calendar.mjs';
 
 const CAMPUS = '西区图书馆';
 const TIME_ZONE = 'Asia/Shanghai';
@@ -599,10 +600,10 @@ async function locateRoom(context, kindId, devId, date) {
   return { kind: 'not_found' };
 }
 
-function mineUrl(date, page) {
+function mineUrl(from, through, page) {
   const url = new URL(MINE_PATH, ORIGIN);
-  url.searchParams.set('beginDate', date);
-  url.searchParams.set('endDate', date);
+  url.searchParams.set('beginDate', from);
+  url.searchParams.set('endDate', through);
   url.searchParams.set('needStatus', '0');
   url.searchParams.set('page', String(page));
   url.searchParams.set('pageNum', String(MINE_PAGE_SIZE));
@@ -611,12 +612,12 @@ function mineUrl(date, page) {
   return officialUrl(url.pathname + url.search);
 }
 
-async function readMineAll(context, date) {
+async function readMineAll(context, from, through = from) {
   const rows = [];
   const seen = new Set();
   let total = null;
   for (let page = 1; page <= MAX_MINE_PAGES; page += 1) {
-    const result = await getEnvelope(context, mineUrl(date, page));
+    const result = await getEnvelope(context, mineUrl(from, through, page));
     if (result.kind !== 'ok') return result;
     const data = result.envelope.data;
     if (!Array.isArray(data)) return { kind: 'failure' };
@@ -1396,6 +1397,33 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         (context) => prepareInContext(input, context),
         (state) => failureResult(state)
       );
+    },
+
+    agenda({ from, through }) {
+      return scoped(async context => {
+        const session = await openBookingSession(context);
+        if (session.kind !== 'ok') return { state: upstreamState(session.kind), complete: false, entries: [] };
+        const mine = await readMineAll(context, from, through);
+        if (mine.kind !== 'ok') return { state: upstreamState(mine.kind), complete: false, entries: [] };
+        const entries = [];
+        let complete = true;
+        for (const raw of mine.rows) {
+          const item = publicReservation(raw);
+          const status = Number(item.status);
+          // The official history distinguishes approval, payment and participant confirmation from booking success.
+          if (!(status & (1 | 2 | 4 | 32 | 64 | 1024 | 2048)) || status & (8 | 16 | 128 | 256 | 512 | 8192)) continue;
+          const start = parseTimestamp(item.begin);
+          const end = parseTimestamp(item.end);
+          if (start === null || end === null || end <= start) { complete = false; continue; }
+          const date = shDate(start);
+          if (date < from || date > through) continue;
+          const room = item.resources.map(device => device.devName || device.roomName).filter(Boolean).join(' / ');
+          entries.push({ id: `library_west_${item.id}`, kind: 'reservation', title: room || '西区图书馆预约',
+            date, start, end, source: CAMPUS, location: item.resources[0]?.labName ?? '', url: LIBRARY_RESULT_LINK.url });
+        }
+        return { state: entries.length ? 'ok' : 'empty', complete, entries };
+      }, state => ({ state, complete: false, entries: [] }),
+      result => Array.isArray(result?.entries));
     },
 
     async reservations({date}={}) {

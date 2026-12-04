@@ -1515,6 +1515,41 @@ dialog.uc-dialog[open]::backdrop {
   border-inline-start-color: var(--md-sys-color-tertiary);
 }
 
+.uc-event-block[data-kind="deadline"] {
+  --uc-point-color: var(--md-sys-color-secondary);
+  border-inline-start: 0;
+  background: transparent;
+  color: var(--md-sys-color-on-secondary-container);
+  justify-content: center;
+  min-inline-size: 24px;
+  padding: 0;
+}
+
+.uc-event-block[data-kind="deadline"]::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: min(var(--uc-deadline-marker), calc(100% - 2px));
+  border-block-start: 2px solid var(--uc-point-color);
+}
+
+.uc-event-block[data-kind="deadline"] .uc-event-title {
+  z-index: 1;
+  align-self: flex-start;
+  max-inline-size: 100%;
+  box-sizing: border-box;
+  padding: 1px 3px;
+  border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-secondary-container);
+}
+
+.uc-event-block[data-kind="deadline"]:focus-visible {
+  outline: 2px solid var(--uc-point-color);
+  outline-offset: -2px;
+  z-index: 3;
+}
+
+.uc-event-block[data-kind="reservation"],
 .uc-event-block[data-kind="task"] {
   background: var(--md-sys-color-success-container);
   color: var(--md-sys-color-on-success-container);

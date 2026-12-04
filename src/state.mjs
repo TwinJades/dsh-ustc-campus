@@ -14,6 +14,7 @@ const MAX_SCHOOL_ENTRIES = 2000;
 const FEED_SNAPSHOT_LIMIT = 12;
 const NO_EXTRA_ITEMS = [];
 const localKinds = new Set(['course', 'exam']);
+const schoolKinds = new Set(['exam', 'event', 'deadline', 'reservation']);
 const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
 export class CampusInputError extends Error {}
 function clockMinutes(value) {
@@ -133,7 +134,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (!source || /^https?:\/\//i.test(source)) source = '学校教务';
       entries.push({
         id,
-        kind: item.kind === 'exam' ? 'exam' : item.kind === 'event' ? 'event' : 'course',
+        kind: schoolKinds.has(item.kind) ? item.kind : 'course',
         title,
         date,
         start,
@@ -141,6 +142,8 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         allDay: item.allDay === true || (startClock == null && !Number.isFinite(item.start)),
         location,
         source,
+        ...(item.kind === 'deadline' && { courseTitle: sanitizeText(item.courseTitle, 300) }),
+        ...(item.url && { url: item.url }),
         school: true,
         external: true,
       });
@@ -166,10 +169,15 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         truncated: report.truncated, warnings: issues });
       if (issues.length || report.truncated) warnings.push(`${item.label}：${report.truncated ? '未完整展开' : '有日历警告'}${issues.length ? `（${issues[0]}）` : ''}`);
     }
+    const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
+    const enrolledIds = new Set();
+    if (Array.isArray(trustedEntries)) for (const entry of trustedEntries) {
+      if (typeof entry?.id === 'string' && entry.id.startsWith('youth_')) enrolledIds.add(entry.id);
+    }
     for (const item of Object.values(saved)) {
+      if (item.activitySource === 'youth-enrolling' && enrolledIds.has(`youth_${item.id.slice('youth-enrolling:'.length)}`)) continue;
       if (item.start != null ? item.start < end && Math.max(item.end ?? item.start, item.start + 1) > start : item.date >= from && item.date <= through) entries.push({ ...item, saved: true });
     }
-    const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
     entries.push(...schoolEntryList(trustedEntries, { from, through, hidden, warnings }));
     const personal = localItems.entriesIn(from, through);
     entries.push(...personal.entries);

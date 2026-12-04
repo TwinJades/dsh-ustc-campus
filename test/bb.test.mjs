@@ -634,3 +634,41 @@ test('listAssignments prioritizes date/time deadline lines over generic closing 
   assert.match(unchecked.assignments[0].dueText[0], /最后提交时限/);
   assert.match(unchecked.assignments[0].dueText[1], /完成时间/);
 });
+
+test('BB agenda keeps exact deadlines from the catalog and read-only detail, not date-only text or opening times', async () => {
+  const html = (text, status = 200) => ({ status: () => status, headers: () => ({ 'content-type': 'text/html' }), text: async () => text });
+  const reviewPaths = [];
+  const item = (id, title, text) => `<li><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${id}&mode=view">${title}</a><p>${text}</p></li>`;
+  const context = {
+    async newPage() { assert.fail('no assignment navigation'); },
+    request: {
+      async get(url) {
+        const { pathname, searchParams } = new URL(url);
+        if (pathname.includes('/portal/')) return html(`<a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">课程 A</a><a href="/webapps/blackboard/execute/launcher?type=Course&id=_9_9">拒绝访问的课</a>`);
+        if (pathname.endsWith('/launcher')) return searchParams.get('id') === COURSE
+          ? html(`<div id="courseMenuPalette_contents"><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}">作业</a></div>`)
+          : html('', 403);
+        if (pathname.endsWith('/listContent.jsp')) return html(`<ul>
+          ${item('_20_1', '凌晨截止', '2026/12/07（周一）00:01 是本次作业的最后提交时限。')}
+          ${item('_20_2', '多时间歧义', '2026/12/06 23:00 开始提交，2026/12/07 05:00 截止。')}
+          ${item('_20_3', '只有日期', '截止日期 2026/12/08。')}
+          ${item('_20_4', '无效日期', '截止日期 2026/02/30 20:00。')}</ul>`);
+        assert.match(pathname, /uploadAssignment$/);
+        assert.equal(searchParams.get('mode'), 'view');
+        const id = searchParams.get('content_id');
+        reviewPaths.push(id);
+        const due = id === '_20_2' ? '2026年12月7日 上午5:00' : '2026年12月8日';
+        return html(`<h1 id="pageTitleHeader">复查提交历史记录</h1><div id="assignmentInfo"><h3>截止日期</h3><p>${due}</p></div>`);
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback(context) });
+  const result = await bb.agenda();
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.entries.map(({ title, date, start, end, courseTitle }) => [title, date, new Date(start).toISOString(), end === start, courseTitle]), [
+    ['凌晨截止', '2026-12-07', '2026-12-06T16:01:00.000Z', true, '课程 A'],
+    ['多时间歧义', '2026-12-07', '2026-12-06T21:00:00.000Z', true, '课程 A']
+  ]);
+  assert.deepEqual(reviewPaths.sort(), ['_20_2', '_20_3', '_20_4']);
+  assert.equal(new URL(result.entries[0].url).searchParams.get('content_id'), '_20_1');
+});
