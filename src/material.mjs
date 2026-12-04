@@ -66,6 +66,14 @@ export const material = `
   --uc-l-on-warning-container: #2B1700;
   --uc-d-on-warning-container: #FFDDB6;
 
+  /* Calendar exam palette */
+  --uc-l-exam: #705900;
+  --uc-d-exam: #FFDA57;
+  --uc-l-exam-container: #FFE789;
+  --uc-d-exam-container: #554500;
+  --uc-l-on-exam-container: #251A00;
+  --uc-d-on-exam-container: #FFE789;
+
   /* Surface & Neutral Hierarchy */
   --uc-l-surface: #F9F9FF;
   --uc-d-surface: #11131A;
@@ -136,6 +144,9 @@ export const material = `
   --md-sys-color-on-warning: var(--uc-l-on-warning);
   --md-sys-color-warning-container: var(--uc-l-warning-container);
   --md-sys-color-on-warning-container: var(--uc-l-on-warning-container);
+  --md-sys-color-exam: var(--uc-l-exam);
+  --md-sys-color-exam-container: var(--uc-l-exam-container);
+  --md-sys-color-on-exam-container: var(--uc-l-on-exam-container);
   --md-sys-color-surface: var(--uc-l-surface);
   --md-sys-color-surface-dim: var(--uc-l-surface-dim);
   --md-sys-color-surface-bright: var(--uc-l-surface-bright);
@@ -236,6 +247,9 @@ export const material = `
     --md-sys-color-on-warning: var(--uc-d-on-warning);
     --md-sys-color-warning-container: var(--uc-d-warning-container);
     --md-sys-color-on-warning-container: var(--uc-d-on-warning-container);
+    --md-sys-color-exam: var(--uc-d-exam);
+    --md-sys-color-exam-container: var(--uc-d-exam-container);
+    --md-sys-color-on-exam-container: var(--uc-d-on-exam-container);
     --md-sys-color-surface: var(--uc-d-surface);
     --md-sys-color-surface-dim: var(--uc-d-surface-dim);
     --md-sys-color-surface-bright: var(--uc-d-surface-bright);
@@ -285,6 +299,9 @@ export const material = `
     --md-sys-color-on-warning: light-dark(var(--uc-l-on-warning), var(--uc-d-on-warning));
     --md-sys-color-warning-container: light-dark(var(--uc-l-warning-container), var(--uc-d-warning-container));
     --md-sys-color-on-warning-container: light-dark(var(--uc-l-on-warning-container), var(--uc-d-on-warning-container));
+    --md-sys-color-exam: light-dark(var(--uc-l-exam), var(--uc-d-exam));
+    --md-sys-color-exam-container: light-dark(var(--uc-l-exam-container), var(--uc-d-exam-container));
+    --md-sys-color-on-exam-container: light-dark(var(--uc-l-on-exam-container), var(--uc-d-on-exam-container));
     --md-sys-color-surface: light-dark(var(--uc-l-surface), var(--uc-d-surface));
     --md-sys-color-surface-dim: light-dark(var(--uc-l-surface-dim), var(--uc-d-surface-dim));
     --md-sys-color-surface-bright: light-dark(var(--uc-l-surface-bright), var(--uc-d-surface-bright));
@@ -1504,9 +1521,9 @@ dialog.uc-dialog[open]::backdrop {
 }
 
 .uc-event-block[data-kind="exam"] {
-  background: var(--md-sys-color-error-container);
-  color: var(--md-sys-color-on-error-container);
-  border-inline-start-color: var(--md-sys-color-error);
+  background: var(--md-sys-color-exam-container);
+  color: var(--md-sys-color-on-exam-container);
+  border-inline-start-color: var(--md-sys-color-exam);
 }
 
 .uc-event-block[data-kind="event"] {
@@ -1516,10 +1533,10 @@ dialog.uc-dialog[open]::backdrop {
 }
 
 .uc-event-block[data-kind="deadline"] {
-  --uc-point-color: var(--md-sys-color-secondary);
+  --uc-point-color: var(--md-sys-color-error);
   border-inline-start: 0;
   background: transparent;
-  color: var(--md-sys-color-on-secondary-container);
+  color: var(--md-sys-color-on-error-container);
   justify-content: center;
   min-inline-size: 24px;
   padding: 0;
@@ -1540,7 +1557,7 @@ dialog.uc-dialog[open]::backdrop {
   box-sizing: border-box;
   padding: 1px 3px;
   border-radius: var(--md-sys-shape-corner-extra-small);
-  background: var(--md-sys-color-secondary-container);
+  background: var(--md-sys-color-error-container);
 }
 
 .uc-event-block[data-kind="deadline"]:focus-visible {
