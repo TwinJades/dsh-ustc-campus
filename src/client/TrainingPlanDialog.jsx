@@ -10,6 +10,13 @@ const COURSE_STATES = {
   unmatched: { label: '未见修读记录', tone: 'neutral' },
   unknown: { label: '待核对', tone: 'warning' }
 };
+const PROGRESS_STATES = {
+  met: { label: '已达标', tone: 'success' },
+  open: { label: '进行中', tone: 'primary' },
+  unknown: { label: '需教务核对', tone: 'warning' },
+  none: { label: '无量化要求', tone: 'neutral' },
+  unavailable: { label: '进度暂不可核对', tone: 'neutral' }
+};
 
 function usePlanRequest(key) {
   const [snapshot, setSnapshot] = useState(null);
@@ -47,13 +54,80 @@ function CourseRow({ course }) {
 
 function ModuleRequirements({ module }) {
   const constraints = [
-    module.requiredCredits > 0 && `要求 ${module.requiredCredits} 学分`,
-    module.requiredCourseCount > 0 && `要求 ${module.requiredCourseCount} 门`,
-    module.requiredSubmoduleCount > 0 && `要求 ${module.requiredSubmoduleCount} 个子模块`,
     module.creditsUpperLimit > 0 && `最多 ${module.creditsUpperLimit} 学分`,
     module.courseUpperLimit > 0 && `最多 ${module.courseUpperLimit} 门`
   ].filter(Boolean);
   return constraints.length ? <span className="uc-plan-requirement uc-muted">{constraints.join(' · ')}</span> : null;
+}
+
+function requirementText(module) {
+  return [
+    module.requiredCredits > 0 && `要求 ${module.requiredCredits} 学分`,
+    module.requiredCourseCount > 0 && `要求 ${module.requiredCourseCount} 门`,
+    module.requiredSubmoduleCount > 0 && `要求 ${module.requiredSubmoduleCount} 个子模块`
+  ].filter(Boolean).join(' · ');
+}
+
+function progressMetrics(module) {
+  const { progress } = module;
+  const rows = [];
+  if (module.requiredCredits > 0) rows.push({
+    key: 'credits',
+    value: progress.credits,
+    max: module.requiredCredits,
+    text: progress.credits == null
+      ? `学分进度待核对（要求 ${module.requiredCredits} 学分）`
+      : `已修 ${progress.credits}/${module.requiredCredits} 学分`,
+    label: `已修 ${progress.credits ?? '未知'} 学分，要求 ${module.requiredCredits} 学分`
+  });
+  if (module.requiredCourseCount > 0) rows.push({
+    key: 'courses',
+    value: progress.courses,
+    max: module.requiredCourseCount,
+    text: progress.courses == null
+      ? `门数进度待核对（要求 ${module.requiredCourseCount} 门）`
+      : `已修 ${progress.courses}/${module.requiredCourseCount} 门`,
+    label: `已修 ${progress.courses ?? '未知'} 门，要求 ${module.requiredCourseCount} 门`
+  });
+  if (module.requiredSubmoduleCount > 0) rows.push({
+    key: 'submodules',
+    value: progress.submodules,
+    max: module.requiredSubmoduleCount,
+    text: progress.submodules == null
+      ? `子模块进度待核对（要求 ${module.requiredSubmoduleCount} 个）`
+      : `已满足 ${progress.submodules}/${module.requiredSubmoduleCount} 个子模块`,
+    label: `已满足 ${progress.submodules ?? '未知'} 个子模块，要求 ${module.requiredSubmoduleCount} 个`
+  });
+  if (!rows.length) {
+    if (progress.credits > 0) rows.push({ key: 'credits', value: null, max: 0, text: `已修 ${progress.credits} 学分（无下限）` });
+    if (progress.courses > 0) rows.push({ key: 'courses', value: null, max: 0, text: `已修 ${progress.courses} 门（无下限）` });
+  }
+  return rows;
+}
+
+function ModuleProgress({ module }) {
+  const progress = module.progress;
+  const requirements = requirementText(module);
+  if (!progress) return requirements ? <span className="uc-plan-progress-note uc-muted">{requirements}</span> : null;
+  if (progress.state === 'unavailable') {
+    return <span className="uc-plan-progress-note uc-muted">{['进度暂不可核对', requirements].filter(Boolean).join(' · ')}</span>;
+  }
+  const shared = progress.reason === 'shared';
+  const state = PROGRESS_STATES[progress.state] ?? PROGRESS_STATES.unknown;
+  return (
+    <span className="uc-plan-progress">
+      <MdBadge tone={shared ? 'warning' : state.tone}>{shared ? '归属待核对' : state.label}</MdBadge>
+      {progress.state === 'met' ? <span className="uc-plan-progress-basis uc-muted">按课号匹配</span> : null}
+      {progressMetrics(module).map(row => (
+        <span className="uc-plan-progress-item" key={row.key}>
+          <span className="uc-plan-progress-text uc-tabular">{row.text}</span>
+          {row.value != null ? (
+            <progress className="uc-plan-progress-bar" value={row.value} max={row.max} aria-label={`${module.name}：${row.label}`} />
+          ) : null}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 function PlanModules({ modules }) {
@@ -61,6 +135,7 @@ function PlanModules({ modules }) {
     <details className="uc-plan-module" key={`${module.name}:${index}`}>
       <summary>
         <strong>{module.name}</strong>
+        <ModuleProgress module={module} />
         <ModuleRequirements module={module} />
         {module.note && module.note.length <= 32 ? <span className="uc-muted">{module.note}</span> : null}
       </summary>
@@ -107,7 +182,7 @@ function PlanProgress({ plan }) {
         ) : null}
       </div>
       {progress.state === 'ok' ? (
-        <MdStatusBanner>课程状态按课号对照成绩单和本学期已选课程。选修候选不等于必修；替代课和学分认定以教务审核为准。</MdStatusBanner>
+        <MdStatusBanner>课程状态和模块进度按课号对照成绩单与已选课程。选修候选不等于必修；替代课和学分认定以教务审核为准。</MdStatusBanner>
       ) : (
         <MdStatusBanner tone="warning">暂时无法核对本人主修成绩；下方仍是教务分配给你的方案。</MdStatusBanner>
       )}

@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { layoutWeek } from '../week-layout.mjs';
+import {
+  assignCourseSlot,
+  courseIdentity,
+  layoutWeek
+} from '../week-layout.mjs';
 import {
   campusApi,
   DAY_MS,
@@ -89,10 +93,12 @@ export function AgendaView({
   const [editorState, setEditorState] = useState(null); // { item?, kind, date, startTime, endTime, title, location, notes, done }
   const [importOpen, setImportOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [stackDialog, setStackDialog] = useState(null); // { items, date }
 
   const seqRef = useRef(0);
   const flightRef = useRef(null);
   const swrPollsRef = useRef(0);
+  const courseSlotsRef = useRef({ version: accountVersion, slots: new Map(), taken: new Set() });
   const schoolStateHintRef = useRef(onSchoolStateHint);
   schoolStateHintRef.current = onSchoolStateHint;
 
@@ -315,6 +321,37 @@ export function AgendaView({
   const weekLayout = useMemo(
     () => layoutWeek(week, agenda?.entries ?? []),
     [week, agenda?.entries]
+  );
+
+  // Course identity -> palette slot survives week switches and is cleared when
+  // the account changes. Allocation walks identities in a stable order so the
+  // colors do not depend on render or upstream ordering.
+  const courseSlots = useMemo(() => {
+    const cache = courseSlotsRef.current;
+    if (cache.version !== accountVersion) {
+      cache.version = accountVersion;
+      cache.slots = new Map();
+      cache.taken = new Set();
+    }
+    const identities = new Set();
+    for (const day of weekLayout.days) {
+      for (const block of day.timed) {
+        for (const item of block.members ? block.members.map((member) => member.item) : [block.item]) {
+          if (item?.kind === 'course') identities.add(courseIdentity(item));
+        }
+      }
+    }
+    for (const identity of [...identities].sort()) {
+      if (cache.slots.has(identity)) continue;
+      const slot = assignCourseSlot(identity, cache.taken);
+      cache.slots.set(identity, slot);
+      cache.taken.add(slot);
+    }
+    return cache.slots;
+  }, [weekLayout, accountVersion]);
+
+  const courseColor = (item) => (
+    item?.kind === 'course' ? courseSlots.get(courseIdentity(item)) : undefined
   );
 
   const openTasks = useMemo(
@@ -583,6 +620,7 @@ export function AgendaView({
                           type="button"
                           className="uc-event-block"
                           data-kind={item.kind}
+                          data-course-color={courseColor(item)}
                           data-done={item.done ? 'true' : undefined}
                           title={[item.title, item.location].filter(Boolean).join(' · ')}
                           onClick={() => setDetailTarget({ item, date: itemDate })}
@@ -628,6 +666,71 @@ export function AgendaView({
                     ) : null}
 
                     {day.timed.map((block) => {
+                      const geometry = {
+                        top: block.from - weekLayout.start,
+                        insetInlineStart: `${(block.lane / block.lanes) * 100}%`,
+                        width: `calc(${100 / block.lanes}% - 3px)`
+                      };
+                      if (block.members) {
+                        const shellHeight = block.through - block.from;
+                        const stackStyle = { ...geometry, height: shellHeight };
+                        const titles = block.members.map((member) => member.item.title);
+                        if (block.compact) {
+                          return (
+                            <button
+                              key={block.stackKey}
+                              type="button"
+                              className="uc-event-block uc-event-stack"
+                              data-kind="course"
+                              data-stack="compact"
+                              title={`叠课 ${titles.length} 门 · ${titles.join(' / ')}`}
+                              aria-label={`叠课 ${titles.length} 门，查看这些课程`}
+                              style={stackStyle}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setStackDialog({ items: block.members.map((member) => member.item) });
+                              }}
+                            >
+                              <span className="uc-event-title">叠课 {titles.length} 门</span>
+                            </button>
+                          );
+                        }
+                        const rowHeight = shellHeight / block.members.length;
+                        return (
+                          <div key={block.stackKey} className="uc-event-stack" data-stack="list" style={stackStyle}>
+                            {block.members.map((member) => {
+                              const item = member.item;
+                              const clock = [shClock(item.start), item.end > item.start ? shClock(item.end) : null]
+                                .filter(Boolean).join('–');
+                              const meta = [clock, item.location].filter(Boolean).join(' · ');
+                              return (
+                                <button
+                                  key={`${item.id}-${member.stackIndex}`}
+                                  type="button"
+                                  className="uc-event-block uc-event-block--stacked"
+                                  data-kind="course"
+                                  data-done={item.done ? 'true' : undefined}
+                                  data-course-color={courseColor(item)}
+                                  title={[item.title, meta].filter(Boolean).join(' · ')}
+                                  aria-label={[item.title, meta].filter(Boolean).join('，')}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDetailTarget({
+                                      item,
+                                      date: item.start == null ? item.date : shIsoDate(item.start)
+                                    });
+                                  }}
+                                >
+                                  <span className="uc-event-title">{item.title}</span>
+                                  {rowHeight >= 40 && meta ? (
+                                    <span className="uc-event-meta uc-tabular">{meta}</span>
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      }
                       const item = block.item;
                       const itemDate = item.start == null ? item.date : shIsoDate(item.start);
                       const clock = shClock(item.start);
@@ -638,13 +741,9 @@ export function AgendaView({
                           className="uc-event-block"
                           data-kind={item.kind}
                           data-done={item.done ? 'true' : undefined}
+                          data-course-color={courseColor(item)}
                           title={[item.title, clock, item.location].filter(Boolean).join(' · ')}
-                          style={{
-                            top: block.from - weekLayout.start,
-                            height: Math.max(22, block.visualEnd - block.from),
-                            insetInlineStart: `${(block.lane / block.lanes) * 100}%`,
-                            width: `calc(${100 / block.lanes}% - 3px)`
-                          }}
+                          style={{ ...geometry, height: block.visualEnd - block.from }}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDetailTarget({ item, date: itemDate });
@@ -878,6 +977,42 @@ export function AgendaView({
         onClose={() => setTrashOpen(false)}
         onRestored={() => void loadAgenda(false)}
       />
+
+      <MdDialog
+        open={Boolean(stackDialog)}
+        onClose={() => setStackDialog(null)}
+        title={stackDialog ? `同一时段 ${stackDialog.items.length} 门课程` : '叠课'}
+      >
+        {stackDialog ? (
+          <ul className="uc-stack-dialog" role="list">
+            {stackDialog.items.map((item) => {
+              const when = formatWhen(item);
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className="uc-event-block"
+                    data-kind="course"
+                    data-course-color={courseColor(item)}
+                    onClick={() => {
+                      setStackDialog(null);
+                      setDetailTarget({
+                        item,
+                        date: item.start == null ? item.date : shIsoDate(item.start)
+                      });
+                    }}
+                  >
+                    <span className="uc-event-title">{item.title}</span>
+                    <span className="uc-event-meta uc-tabular">
+                      {[when, item.location].filter(Boolean).join(' · ')}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+      </MdDialog>
     </div>
   );
 }

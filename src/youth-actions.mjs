@@ -21,11 +21,11 @@ import {
   cleanText,
   deriveCancelPolicy,
   formatEnrollmentRatio,
-  intOrNull,
   localTime,
   locationOf,
   notConnectedError,
   obtainYouthSession,
+  readEnrollment,
   registration,
   youthPost,
   youthQuery
@@ -93,8 +93,7 @@ async function readItemState(context, token, itemId, opts, { target, title, chec
 }
 
 function summarizePlanContent(action, itemId, detail) {
-  const enrolledCount = intOrNull(detail.applyNum);
-  const capacity = intOrNull(detail.peopleNum);
+  const quota = readEnrollment(detail);
   return {
     version: 1,
     action,
@@ -106,9 +105,10 @@ function summarizePlanContent(action, itemId, detail) {
     holdEnd: cleanText(detail.et ?? detail.endTime, 32) || null,
     location: locationOf(detail) || null,
     hours: detail.validHour ?? detail.serviceHour ?? null,
-    enrolledCount,
-    capacity,
-    enrollmentRatio: formatEnrollmentRatio(enrolledCount, capacity)
+    unit: quota.unit,
+    enrolledCount: quota.enrolledCount,
+    capacity: quota.capacity,
+    enrollmentRatio: formatEnrollmentRatio(quota.enrolledCount, quota.unlimited ? 0 : quota.capacity)
   };
 }
 
@@ -127,7 +127,7 @@ function formatApprovalDetails(plan) {
     `地点：${approvalText(c.location || '以官方详情页为准')}`
   ];
   if (c.enrollmentRatio) {
-    lines.push(`报名人数：${c.enrollmentRatio}`);
+    lines.push(`${c.unit === 'team' ? '报名队数' : '报名人数'}：${c.enrollmentRatio}`);
   }
   return lines.join('\n');
 }
@@ -221,10 +221,10 @@ export function createYouthActions({
     if (applyEnd && tNow >= applyEnd.epoch) {
       return { ok: false, state: 'not_eligible', message: '该活动报名时间已截止。' };
     }
-    const peopleNum = Number(detail.peopleNum);
-    const applyNum = Number(detail.applyNum);
-    if (Number.isFinite(peopleNum) && peopleNum > 0 && Number.isFinite(applyNum) && applyNum >= peopleNum) {
-      return { ok: false, state: 'full', message: '该活动报名人数已满。' };
+    const quota = readEnrollment(detail);
+    if (quota.capacity !== null && quota.capacity > 0
+      && quota.enrolledCount !== null && quota.enrolledCount >= quota.capacity) {
+      return { ok: false, state: 'full', message: '该活动报名名额已满。' };
     }
     return { ok: true };
   }

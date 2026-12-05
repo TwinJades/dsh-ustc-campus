@@ -1,5 +1,17 @@
 const STYLE_ID = 'ustc-campus-md3-styles';
 
+// The course palette is independent of semantic exam, activity, and note colors.
+const coursePalette = [
+  ['#005AC1', '#D8E2FF', '#001A41', '#ADC6FF', '#004494', '#D8E2FF'],
+  ['#006A64', '#A4F2E8', '#00201E', '#83D5CC', '#00504C', '#A4F2E8'],
+  ['#146C43', '#BDF2D0', '#00210F', '#7BDBA4', '#00522F', '#BDF2D0'],
+  ['#3F6B00', '#DCEEBD', '#101F00', '#B7E07F', '#2E5000', '#DFF3BE'],
+  ['#8A4F00', '#FFDDBE', '#2C1600', '#FFB877', '#6E3C00', '#FFDDBE'],
+  ['#6B538C', '#EDDCFF', '#250E44', '#D7BAFA', '#523B72', '#EDDCFF'],
+  ['#8B3F68', '#FFD8EA', '#3A0A24', '#FFB0D3', '#6E2A50', '#FFD8EA'],
+  ['#4A5A72', '#DDE4F5', '#121C2B', '#B9C6DF', '#33415A', '#DDE4F5']
+];
+
 export const material = `
 /* ==========================================================================
    USTC Campus Workbench v2 — Material Design 3 Tokens & Component Styles
@@ -73,6 +85,15 @@ export const material = `
   --uc-d-exam-container: #554500;
   --uc-l-on-exam-container: #251A00;
   --uc-d-on-exam-container: #FFE789;
+
+  /* Stable tonal pairs for course blocks, independent of semantic event roles. */
+${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot) => `
+  --md-sys-color-course-${slot}-accent: ${accent};
+  --md-sys-color-course-${slot}-container: ${fill};
+  --md-sys-color-on-course-${slot}-container: ${text};
+  --md-sys-color-course-${slot}-accent: light-dark(${accent}, ${darkAccent});
+  --md-sys-color-course-${slot}-container: light-dark(${fill}, ${darkFill});
+  --md-sys-color-on-course-${slot}-container: light-dark(${text}, ${darkText});`).join('\n')}
 
   /* Surface & Neutral Hierarchy */
   --uc-l-surface: #F9F9FF;
@@ -324,16 +345,7 @@ export const material = `
   }
 }
 
-/* Host Theme Detection & Manual Override */
-:where(html.dark, html[data-theme="dark"], body.dark, body[data-theme="dark"]) .uc-workbench,
-:where(html.dark, html[data-theme="dark"], body.dark, body[data-theme="dark"]) .uc-card-root {
-  color-scheme: dark;
-}
-
-:where(html.light, html[data-theme="light"], body.light, body[data-theme="light"]) .uc-workbench,
-:where(html.light, html[data-theme="light"], body.light, body[data-theme="light"]) .uc-card-root {
-  color-scheme: light;
-}
+/* Explicit preferences override the OS scheme on campus surfaces only. */
 
 .uc-workbench[data-uc-theme="dark"],
 .uc-card-root[data-uc-theme="dark"] {
@@ -1529,7 +1541,7 @@ dialog.uc-dialog[open]::backdrop {
   border-radius: var(--md-sys-shape-corner-small);
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
-  padding: 3px 6px;
+  padding: 0 6px;
   text-align: start;
   font: inherit;
   font-size: var(--md-sys-typescale-label-medium-size);
@@ -1546,6 +1558,10 @@ dialog.uc-dialog[open]::backdrop {
 .uc-track .uc-event-block {
   position: absolute;
   z-index: 1;
+}
+
+.uc-event-block > :first-child {
+  margin-block-start: 3px;
 }
 
 .uc-event-block:hover {
@@ -1581,6 +1597,56 @@ dialog.uc-dialog[open]::backdrop {
 .uc-event-block[data-done="true"] {
   opacity: 0.65;
   text-decoration: line-through;
+}
+
+${coursePalette.map((_, slot) => `
+.uc-event-block[data-course-color="${slot}"] {
+  border-inline-start-color: var(--md-sys-color-course-${slot}-accent);
+  background: var(--md-sys-color-course-${slot}-container);
+  color: var(--md-sys-color-on-course-${slot}-container);
+}`).join('')}
+
+.uc-track .uc-event-stack {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--md-sys-shape-corner-small);
+}
+
+.uc-event-stack .uc-event-block--stacked {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  border-radius: 0;
+}
+
+.uc-event-stack .uc-event-block--stacked + .uc-event-block--stacked {
+  box-shadow: inset 0 1px 0 var(--md-sys-color-surface-container-lowest);
+}
+
+.uc-event-block[data-stack="compact"] {
+  justify-content: center;
+  font-size: var(--md-sys-typescale-label-small-size);
+}
+
+.uc-event-stack .uc-event-block:focus-visible,
+.uc-event-block[data-stack="compact"]:focus-visible {
+  outline-offset: -2px;
+}
+
+.uc-stack-dialog {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.uc-stack-dialog .uc-event-block {
+  min-block-size: 40px;
+  padding-block-end: 3px;
 }
 
 .uc-event-title {
@@ -1900,17 +1966,49 @@ dialog.uc-dialog[open]::backdrop {
    View 3: Campus Services (Shuttle / Grades & Exams / Quick Links)
    ========================================================================== */
 
+.uc-services-page {
+  container: services / inline-size;
+}
+
 .uc-services-grid {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.uc-services-main,
+.uc-services-aside,
+.uc-services-links {
+  min-width: 0;
+}
+
+.uc-services-main {
+  display: grid;
   gap: 16px;
 }
 
-.uc-col-span-12 { grid-column: span 12; }
-.uc-col-span-6 { grid-column: span 6; }
+.uc-services-links {
+  grid-column: 1 / -1;
+}
 
-@media (max-width: 960px) {
-  .uc-col-span-6 { grid-column: span 12; }
+@container services (min-width: 840px) {
+  .uc-services-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  }
+
+  .uc-services-aside {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr);
+    align-self: stretch;
+    min-block-size: 420px;
+    /* Let the left column size the row, not the length of the exam list. */
+    contain: size;
+  }
+
+  .uc-services-aside .uc-exams-card {
+    block-size: auto;
+  }
 }
 
 .uc-section-head {
@@ -2065,7 +2163,7 @@ dialog.uc-dialog[open]::backdrop {
 
 .uc-quick-links {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 212px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 212px), 212px));
   gap: 12px;
 }
 
@@ -2074,8 +2172,8 @@ dialog.uc-dialog[open]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-block-size: 72px;
-  padding: 12px 16px;
+  block-size: 88px;
+  padding: 8px 12px;
   border: 0;
   border-radius: var(--md-sys-shape-corner-medium);
   background: var(--md-sys-color-surface-container-highest);
@@ -2116,15 +2214,6 @@ button.uc-quick-link-card {
   font-size: var(--md-sys-typescale-body-small-size);
 }
 
-.uc-service-shortcuts {
-  display: grid;
-  gap: 16px;
-}
-
-.uc-quick-links--personal {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
-}
-
 .uc-plan-loading {
   width: 100%;
   height: 4px;
@@ -2139,6 +2228,7 @@ button.uc-quick-link-card {
 .uc-plan-modules {
   display: grid;
   gap: 8px;
+  container: plan-modules / inline-size;
 }
 
 .uc-plan-module {
@@ -2161,6 +2251,39 @@ button.uc-quick-link-card {
 
 .uc-plan-requirement {
   font-variant-numeric: tabular-nums;
+}
+
+.uc-plan-module > summary > .uc-plan-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 4px 0 0;
+}
+
+.uc-plan-progress-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.uc-plan-progress-bar {
+  inline-size: 96px;
+  max-inline-size: 25cqi;
+  block-size: 8px;
+  accent-color: var(--md-sys-color-primary);
+}
+
+.uc-plan-module > summary > .uc-plan-progress-note {
+  display: block;
+  margin: 4px 0 0;
+}
+
+@container plan-modules (max-width: 420px) {
+  .uc-plan-progress-item { flex-basis: 100%; }
 }
 
 .uc-plan-module-body > .uc-plan-module {
@@ -2202,12 +2325,72 @@ button.uc-quick-link-card {
   font-size: var(--md-sys-typescale-body-small-size);
 }
 
+.uc-exams-card {
+  display: flex;
+  flex-direction: column;
+  block-size: 420px;
+}
+
+.uc-exams-card > .uc-section-head {
+  flex: none;
+}
+
+.uc-exams-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-block-size: 0;
+}
+
+.uc-exams-body > .uc-empty-state {
+  margin-block: auto;
+}
+
 .uc-exams-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
   gap: 8px;
-  max-height: 360px;
+  flex: 1;
+  min-block-size: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline-end: 4px;
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.uc-exam-item,
+.uc-exam-main {
+  min-width: 0;
+}
+
+.uc-exam-main {
+  flex: 1;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.uc-exam-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.uc-exam-title {
+  min-width: 0;
+  font-size: var(--md-sys-typescale-title-small-size);
+}
+
+.uc-exam-meta {
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.uc-exam-note {
+  font-size: var(--md-sys-typescale-label-small-size);
 }
 
 .uc-table-wrap {

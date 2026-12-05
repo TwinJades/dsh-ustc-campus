@@ -47,11 +47,27 @@ function toFeed(act) {
   };
 }
 
+function withoutUnverifiedZero(enrollment) {
+  if (!enrollment || enrollment.series === true || enrollment.enrolledCount !== 0
+    || Number.isFinite(enrollment.verifiedAt)) return enrollment;
+  const { enrolledCount, remainingSlots, ratio, full, ...rest } = enrollment;
+  return { ...rest, state: 'cached', note: '旧缓存中的报名人数 0 未证实；请刷新后再看报名人数与余量。' };
+}
+
+function normalizeItemEnrollment(item, enrollment) {
+  const scrubbed = withoutUnverifiedZero(enrollment);
+  if (scrubbed === enrollment) return { ...item, enrollment: scrubbed };
+  const { enrolledCount, enrollmentRatio, remainingSlots, full, ...rest } = item;
+  return { ...rest, enrollment: scrubbed };
+}
+
 function normalizeCachedEnrollment(item) {
   if (!item || typeof item !== 'object') return item;
   const existing = item.enrollment;
   if (existing && typeof existing === 'object') {
-    return existing.state === 'cached' ? item : { ...item, enrollment: enrollmentFromSummary(existing) };
+    return existing.state === 'cached'
+      ? normalizeItemEnrollment(item, existing)
+      : normalizeItemEnrollment(item, enrollmentFromSummary(existing));
   }
   let enrolledCount = null;
   let capacity = null;
@@ -71,10 +87,8 @@ function normalizeCachedEnrollment(item) {
     ? item.remainingSlots
     : null;
   if (!series && !unlimited && capacity === null && enrolledCount === null && remainingSlots === null) return item;
-  return {
-    ...item,
-    enrollment: enrollmentFromSummary({ enrolledCount, capacity, unlimited, isSeries: series, remainingSlots })
-  };
+  return normalizeItemEnrollment(item,
+    enrollmentFromSummary({ enrolledCount, capacity, unlimited, isSeries: series, remainingSlots }));
 }
 
 const normalizedFeeds = new WeakMap();
@@ -403,8 +417,25 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     return cache.refresh('enrolling', async () => {
       const res = await youth.enrollingFeed();
       if (!usable(res)) return undefined;
+      const previous = cache.get('enrolling')?.value;
+      const previousItems = new Map((previous?.extraItems ?? []).map(item => [item.youthItemId, item]));
       const items = new Map();
-      for (const act of res.items) items.set(act.id, toFeed(act));
+      for (const act of res.items) {
+        const item = toFeed(act);
+        if (act.countUnverified) {
+          const prior = previousItems.get(act.id)?.enrollment;
+          if (prior && Number.isSafeInteger(prior.enrolledCount)
+            && (prior.enrolledCount > 0 || Number.isFinite(prior.verifiedAt))
+            && (prior.unit ? prior.unit === item.enrollment.unit : item.enrollment.unit === 'person')) {
+            item.enrollment = {
+              ...prior,
+              carried: true,
+              note: '本次刷新未取得该活动的新计数，沿用上次成功读取的数字。'
+            };
+          }
+        }
+        items.set(act.id, item);
+      }
       return { extraItems: [...items.values()], extraSources: [{
         id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', fetchedAt: now(), error: null
       }] };

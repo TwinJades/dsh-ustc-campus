@@ -89,23 +89,28 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
 
   return (
     <div className="uc-page-container">
-      <div className="uc-services-grid">
-        <div className="uc-col-span-12">
-          <ShuttleSection active={active} />
-        </div>
-        <div className="uc-col-span-12">
-          <ExamsSection
-            active={active}
-            accountVersion={accountVersion}
-            schoolStatus={schoolStatus}
-            onOpenSchoolDialog={onOpenSchoolDialog}
-          />
-        </div>
-        <div className="uc-col-span-12 uc-service-shortcuts">
-          <QuickLinksSection onOpenGrades={() => setGradesOpen(true)} onOpenPlan={() => setPlanOpen(true)} />
+      <div className="uc-services-page">
+        <div className="uc-services-grid">
+          <div className="uc-services-main">
+            <ShuttleSection active={active} />
+            <PersonalAcademicsSection
+              onOpenGrades={() => setGradesOpen(true)}
+              onOpenPlan={() => setPlanOpen(true)}
+            />
+          </div>
+          <div className="uc-services-aside">
+            <ExamsSection
+              active={active}
+              accountVersion={accountVersion}
+              schoolStatus={schoolStatus}
+              onOpenSchoolDialog={onOpenSchoolDialog}
+            />
+          </div>
+          <div className="uc-services-links">
+            <ExternalLinksSection />
+          </div>
         </div>
       </div>
-
       <GradesDialog
         open={gradesOpen}
         onClose={() => setGradesOpen(false)}
@@ -581,7 +586,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   }, [active, isConnected, accountVersion, loadExams]);
 
   return (
-    <section className="uc-surface-card" aria-label="近期考试安排">
+    <section className="uc-surface-card uc-exams-card" aria-label="近期考试安排">
       <div className="uc-section-head">
         <h2 className="uc-section-title">
           <CalendarIcon size={20} />
@@ -598,15 +603,17 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
       </div>
 
       {notConnected || !isConnected ? (
-        <div className="uc-empty-state">
-          <AccountIcon size={28} />
-          <span>登录学校账号后可查看近期已公布的考试时间与考场号</span>
-          <MdButton variant="tonal" size="sm" onClick={onOpenSchoolDialog}>
-            登录学校账号
-          </MdButton>
+        <div className="uc-exams-body">
+          <div className="uc-empty-state">
+            <AccountIcon size={28} />
+            <span>登录学校账号后可查看近期已公布的考试时间与考场号</span>
+            <MdButton variant="tonal" size="sm" onClick={onOpenSchoolDialog}>
+              登录学校账号
+            </MdButton>
+          </div>
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="uc-exams-body">
           {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
           {loading && !examsData ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
@@ -623,28 +630,31 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
           ) : null}
 
           {examsData?.entries?.length ? (
-            <div className="uc-exams-grid">
+            <div
+              className="uc-exams-grid"
+              role="list"
+              aria-label="近期考试列表"
+              tabIndex={0}
+            >
               {examsData.entries.map((exam, idx) => (
-                <div key={`${exam.title}-${exam.date}-${idx}`} className="uc-tool-item">
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                      <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>
-                        {exam.title}
-                      </strong>
+                <div
+                  key={`${exam.title}-${exam.date}-${idx}`}
+                  className="uc-tool-item uc-exam-item"
+                  role="listitem"
+                >
+                  <div className="uc-exam-main">
+                    <div className="uc-exam-title-row">
+                      <strong className="uc-exam-title">{exam.title}</strong>
                       {exam.examType ? <MdBadge tone="error">{exam.examType}</MdBadge> : null}
                     </div>
-                    <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 3 }}>
+                    <div className="uc-muted uc-tabular uc-exam-meta">
                       {[
                         exam.date,
                         exam.startTime ? (exam.endTime ? `${exam.startTime}–${exam.endTime}` : exam.startTime) : null,
                         exam.location
                       ].filter(Boolean).join(' · ')}
                     </div>
-                    {exam.note ? (
-                      <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-label-small-size)', marginTop: 2 }}>
-                        {exam.note}
-                      </div>
-                    ) : null}
+                    {exam.note ? <div className="uc-muted uc-exam-note">{exam.note}</div> : null}
                   </div>
                 </div>
               ))}
@@ -668,40 +678,43 @@ function QuickLinkContent({ title, desc, external }) {
   );
 }
 
-function QuickLinksSection({ onOpenGrades, onOpenPlan }) {
+function PersonalAcademicsSection({ onOpenGrades, onOpenPlan }) {
   return (
-    <>
-      <section className="uc-surface-card" aria-label="个人学业">
-        <div className="uc-section-head">
-          <h2 className="uc-section-title">个人学业</h2>
-        </div>
-        <div className="uc-quick-links uc-quick-links--personal">
-          <button type="button" className="uc-quick-link-card" onClick={onOpenGrades} aria-haspopup="dialog">
-            <QuickLinkContent title="成绩与绩点" desc="查看成绩单与学期汇总" />
-          </button>
-          <button type="button" className="uc-quick-link-card" onClick={onOpenPlan} aria-haspopup="dialog">
-            <QuickLinkContent title="培养方案进度" desc="读取本人教务方案，按模块查看修读要求" />
-          </button>
-        </div>
-      </section>
-      <section className="uc-surface-card" aria-label="常用网站直达">
-        <div className="uc-section-head">
-          <h2 className="uc-section-title">常用网站直达</h2>
-        </div>
-        <div className="uc-quick-links">
-          {QUICK_LINKS.map((item) => (
-            <a
-              key={item.url}
-              href={item.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="uc-quick-link-card"
-            >
-              <QuickLinkContent title={item.title} desc={item.desc} external />
-            </a>
-          ))}
-        </div>
-      </section>
-    </>
+    <section className="uc-surface-card" aria-label="个人学业">
+      <div className="uc-section-head">
+        <h2 className="uc-section-title">个人学业</h2>
+      </div>
+      <div className="uc-quick-links">
+        <button type="button" className="uc-quick-link-card" onClick={onOpenGrades} aria-haspopup="dialog">
+          <QuickLinkContent title="成绩与绩点" desc="查看成绩单与学期汇总" />
+        </button>
+        <button type="button" className="uc-quick-link-card" onClick={onOpenPlan} aria-haspopup="dialog">
+          <QuickLinkContent title="培养方案进度" desc="读取本人教务方案，按模块查看修读要求" />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function ExternalLinksSection() {
+  return (
+    <section className="uc-surface-card" aria-label="常用网站直达">
+      <div className="uc-section-head">
+        <h2 className="uc-section-title">常用网站直达</h2>
+      </div>
+      <div className="uc-quick-links">
+        {QUICK_LINKS.map((item) => (
+          <a
+            key={item.url}
+            href={item.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="uc-quick-link-card"
+          >
+            <QuickLinkContent title={item.title} desc={item.desc} external />
+          </a>
+        ))}
+      </div>
+    </section>
   );
 }

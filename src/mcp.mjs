@@ -292,6 +292,7 @@ function feedEnrollment(value) {
   if (!value || typeof value !== 'object' || typeof value.state !== 'string') return null;
   return {
     state: value.state,
+    ...(value.unit === 'team' || value.unit === 'person' ? { unit: value.unit } : {}),
     ...(value.series === true ? { series: true } : {}),
     ...(value.unlimited === true ? { unlimited: true } : {}),
     ...(Number.isSafeInteger(value.capacity) ? { capacity: value.capacity } : {}),
@@ -870,13 +871,13 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自上游列表缓存，可能不是实时数据。',{
+    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限或报名队数/团队名额（unit=person 或 team；enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自学生端列表缓存，可能不是实时数据。',{
       mode:z.enum(['enrolling','ended','enrolled']).optional().describe('查询范围，默认 enrolling'),
       keyword:z.string().max(100).optional().describe('按活动名称关键词筛选'),
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
+    addHostTool('youth_activity_detail','youth-detail','查看单个二课活动的举办时间、地点、报名人数/人数上限或报名队数/团队名额（unit=person 或 team）、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
     addHostTool('youth_credits_attendance','youth-credits','查询本人二课五育总学时、各模块学时与星级评分（满分 5 分）、综合均值、学时明细及志愿服务签到记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
@@ -910,7 +911,7 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含上游列表缓存的报名人数、人数上限与余量，可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
+        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
       inputSchema: {
         scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
         query: z

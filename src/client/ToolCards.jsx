@@ -4,7 +4,7 @@ import { parseLocalResultLink } from '../result-links.mjs';
 import {
   campusApi,
   dispatchCampusResult,
-  getThemeOverride,
+  getResolvedTheme,
   KIND_LABELS,
   shClock,
   shCurrentMinutes,
@@ -124,11 +124,11 @@ class ToolCardBoundary extends Component {
 
 function CardShell({ icon, title, subtitle, badge, action, loading = false, rawPayload, children }) {
   const [expanded, setExpanded] = useState(false);
-  const [themeOverride, setThemeOverride] = useState(() => getThemeOverride());
+  const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
 
   useEffect(() => {
     ensureCampusStyles();
-    return subscribeTheme(() => setThemeOverride(getThemeOverride()));
+    return subscribeTheme(() => setResolvedTheme(getResolvedTheme()));
   }, []);
 
   const rawDisplay = useMemo(() => {
@@ -140,7 +140,7 @@ function CardShell({ icon, title, subtitle, badge, action, loading = false, rawP
   }, [expanded, rawPayload]);
 
   return (
-    <div className="uc-card-root" data-uc-theme={themeOverride ?? undefined}>
+    <div className="uc-card-root" data-uc-theme={resolvedTheme}>
       <div className="uc-tool-card">
         <div className="uc-tool-card-header">
           <div className="uc-tool-card-title-row">
@@ -707,7 +707,7 @@ export function ReceiptToolCard(props) {
     if (data.plan?.title) details.push(`活动：${data.plan.title}`);
     if (data.plan?.action) details.push(`操作：${data.plan.action === 'enroll' ? '报名二课' : '取消报名'}`);
     if (data.plan?.holdStart) details.push(`时间：${data.plan.holdStart}`);
-    if (data.plan?.enrollmentRatio) details.push(`人数：${data.plan.enrollmentRatio}`);
+    if (data.plan?.enrollmentRatio) details.push(`${data.plan?.unit === 'team' ? '队数' : '人数'}：${data.plan.enrollmentRatio}`);
   }
 
   return (

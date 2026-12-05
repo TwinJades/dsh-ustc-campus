@@ -100,6 +100,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     if (raw.length > MAX_SCHOOL_ENTRIES) warnings.push(`学校教务条目过多，仅显示前 ${MAX_SCHOOL_ENTRIES} 条`);
     const entries = [];
     let skipped = 0;
+    const occurrences = new Set();
     for (const item of raw.slice(0, MAX_SCHOOL_ENTRIES)) {
       if (!item || typeof item !== 'object') { skipped += 1; continue; }
       const title = sanitizeText(item.title, 500);
@@ -124,11 +125,19 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       const location = sanitizeText(item.location, 300)
         || sanitizeText([item.campus, item.building, item.room].filter(value => typeof value === 'string' && value.trim()).join(' '), 300);
       let id = sanitizeText(item.id, 200);
+      const courseKey = typeof item.courseKey === 'string' && /^[0-9a-f]{24}$/.test(item.courseKey) ? item.courseKey : null;
       if (!id) {
         // School rows have no upstream id; derive a stable one from the row so
         // the same refetched occurrence keeps the same local tombstone.
         id = `school_${createHash('sha1').update(JSON.stringify([date, start, end, title, location])).digest('hex').slice(0, 16)}`;
+        if (occurrences.has(id)) {
+          const baseId = id;
+          let suffix = 2;
+          while (occurrences.has(`${baseId}_${suffix}`)) suffix++;
+          id = `${baseId}_${suffix}`;
+        }
       }
+      occurrences.add(id);
       if (hidden.has(id)) continue;
       let source = sanitizeText(item.source, 160);
       if (!source || /^https?:\/\//i.test(source)) source = '学校教务';
@@ -143,6 +152,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         location,
         source,
         ...(item.url && { url: item.url }),
+        ...(courseKey && { courseKey }),
         school: true,
         external: true,
       });

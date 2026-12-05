@@ -1,6 +1,6 @@
 import { load } from 'cheerio';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 /**
@@ -501,6 +501,8 @@ export function createSchool({
 
   const profileDir = join(dir, SCHOOL_PROFILE_DIR);
   const statusPath = join(dir, SCHOOL_STATUS_FILE);
+  const courseKeyPath = join(dir, 'course-color-key');
+  let courseKeySeed;
   const pollMs = Math.max(1, Math.trunc(pollIntervalMs));
   const requestMs = Math.max(1, Math.trunc(requestTimeoutMs));
   const loginMs = Math.max(1, Math.trunc(loginTimeoutMs));
@@ -584,6 +586,18 @@ export function createSchool({
     } catch {
       try { unlinkSync(temporary); } catch { /* retain the in-memory status */ }
     }
+  }
+
+  function courseColorSeed() {
+    if (courseKeySeed) return courseKeySeed;
+    try {
+      const stored = readFileSync(courseKeyPath);
+      if (stored.length === 32) return (courseKeySeed = stored);
+    } catch { /* an older installation has no palette key yet */ }
+    const fresh = randomBytes(32);
+    try { writeFileSync(courseKeyPath, fresh, { flag: 'wx', mode: 0o600 }); }
+    catch { /* still stable for the lifetime of this host */ }
+    return (courseKeySeed = fresh);
   }
 
   function view(state, { count = null, scheduleAvailable = null, checkedAt = null, reason = null } = {}) {
@@ -1213,6 +1227,7 @@ export function createSchool({
 
     const events = [];
     const seen = new Set();
+    const courseKeys = new Map();
     let missing = 0;
     let custom = 0;
     let invalid = 0;
@@ -1234,6 +1249,13 @@ export function createSchool({
       }
 
       const title = boundedText(activity.courseName);
+      const code = boundedText(activity.courseCode, 64);
+      let courseKey = courseKeys.get(code);
+      if (code && !courseKey) {
+        // Keep the school code and account identifier out of every projected agenda row.
+        courseKey = createHmac('sha256', courseColorSeed()).update(`${studentId}\0${code}`).digest('hex').slice(0, 24);
+        courseKeys.set(code, courseKey);
+      }
       const room = boundedText(activity.room, 120);
       const building = boundedText(activity.building, 120);
       const campus = boundedText(activity.campus, 120);
@@ -1248,7 +1270,7 @@ export function createSchool({
           missing += 1;
           continue;
         }
-        const key = [date, start, end, startUnit, endUnit, title, campus, building, room].join('|');
+        const key = [date, start, end, startUnit, endUnit, title, campus, building, room, courseKey, activity.lessonId].join('|');
         if (seen.has(key)) continue;
         seen.add(key);
         events.push({
@@ -1259,6 +1281,7 @@ export function createSchool({
           startUnit,
           endUnit,
           title,
+          ...(courseKey && { courseKey }),
           room,
           building,
           campus,

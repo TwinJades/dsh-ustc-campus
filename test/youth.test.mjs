@@ -11,6 +11,7 @@ import {
   enrollmentFromSummary,
   formatEnrollmentRatio,
   readEnrolled,
+  readEnrollment,
   YOUTH_SERVICE
 } from '../src/youth.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
@@ -787,6 +788,67 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         marathon: 0,
         itemCategory: '0'
       },
+      zero_list_item: {
+        id: 'zero_list_item',
+        itemName: '列表占位零活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        st: '2026-12-06 09:00:00',
+        et: '2026-12-06 10:00:00',
+        peopleNum: 130,
+        applyNum: 64,
+        listApplyNum: 0,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
+      detail_missing: {
+        id: 'detail_missing',
+        itemName: '详情读取失败活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        peopleNum: 80,
+        applyNum: 10,
+        listApplyNum: 0,
+        detailFails: true,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
+      team_item: {
+        id: 'team_item',
+        itemName: '团队报名活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        st: '2026-12-06 11:00:00',
+        et: '2026-12-06 12:00:00',
+        applyWay: '1',
+        applyTeamNum: 3,
+        teamNum: 10,
+        peopleNum: 0,
+        applyNum: 0,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
+      team_full: {
+        id: 'team_full',
+        itemName: '团队名额已满活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        applyWay: '1',
+        applyTeamNum: 10,
+        teamNum: 10,
+        peopleNum: 0,
+        applyNum: 0,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
       no_cancel: {
         id: 'no_cancel',
         itemName: '不可取消活动',
@@ -821,10 +883,13 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         }
         const payload = decryptEnvelope(url.searchParams.get('requestParams'), ACCESS_TOKEN);
         if (url.pathname.endsWith('/mobile/item/enrolmentList')) {
-          const recs = (publicRows ?? [state.items[A_ID], state.items.extra_form, state.items.unlimited_item])
+          const recs = (publicRows ?? [state.items[A_ID], state.items.extra_form, state.items.unlimited_item,
+            state.items.zero_list_item, state.items.detail_missing, state.items.team_item, state.items.series_parent])
             .filter((r) => !payload.itemName || r.itemName.includes(payload.itemName))
             .map((r) => ({ id: r.id, itemName: r.itemName, applySt: r.applySt, applyEt: r.applyEt, businessDeptName: r.businessDeptName,
-              peopleNum: r.peopleNum, applyNum: r.applyNum, booleanRegistration: r.booleanRegistration, tel: 'PRIVATE' }));
+              peopleNum: r.peopleNum, applyNum: r.listApplyNum ?? r.applyNum, applyWay: r.applyWay,
+              applyTeamNum: r.applyTeamNum, teamNum: r.teamNum, teamSize: r.teamSize, itemCategory: r.itemCategory,
+              booleanRegistration: r.booleanRegistration, tel: 'PRIVATE' }));
           const start = (payload.pageNo - 1) * payload.pageSize;
           return reply(rawUrl, { body: { success: true, result: { records: recs.slice(start, start + payload.pageSize), total: recs.length } } });
         }
@@ -840,7 +905,7 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         }
         if (url.pathname.endsWith('/item/scItem/queryById')) {
           const item = state.items[payload.id];
-          if (!item) return reply(rawUrl, { body: { success: false, message: '未找到' } });
+          if (!item || item.detailFails) return reply(rawUrl, { body: { success: false, message: '未找到' } });
           const settled = verifyLag > 0 ? state.verifyPolls > verifyLag : true;
           const reg = settled && state.enrolled.has(item.id) ? 1 : 0;
           return reply(rawUrl, { body: { success: true, result: { ...item, booleanRegistration: reg } } });
@@ -926,20 +991,46 @@ test('quota summaries report cached counts without inventing absent values', () 
   const capped = enrollmentFromSummary({ capacity: 130, enrolledCount: 0, remainingSlots: 130 });
   assert.deepEqual(capped, {
     state: 'cached',
+    unit: 'person',
     capacity: 130,
     enrolledCount: 0,
     remainingSlots: 130,
     ratio: '0/130',
     note: '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。'
   });
+
+  assert.deepEqual(readEnrollment({ applyNum: 64, peopleNum: 130 }), {
+    unit: 'person', enrolledCount: 64, capacity: 130, unlimited: false, remainingSlots: 66
+  });
+  assert.deepEqual(readEnrollment({
+    applyWay: '1', applyTeamNum: 3, teamNum: 10, applyNum: 64, peopleNum: 130
+  }), {
+    unit: 'team', enrolledCount: 3, capacity: 10, unlimited: false, remainingSlots: 7
+  });
+  assert.deepEqual(readEnrollment({ applyWay: '1', teamNum: 10 }), {
+    unit: 'team', enrolledCount: null, capacity: 10, unlimited: false, remainingSlots: null
+  });
+  assert.deepEqual(readEnrollment({
+    applyWay: null, teamNum: 10, applyTeamNum: 3, peopleNum: 0, applyNum: 0
+  }), {
+    unit: 'team', enrolledCount: 3, capacity: 10, unlimited: false, remainingSlots: 7
+  });
   const full = enrollmentFromSummary({ capacity: 130, enrolledCount: 130 });
   assert.equal(full.remainingSlots, 0);
   assert.equal(full.full, true);
   assert.equal(full.ratio, '130/130');
 
-  const inconsistent = enrollmentFromSummary({ capacity: 130, enrolledCount: 140, remainingSlots: 0 });
-  assert.equal('remainingSlots' in inconsistent, false);
-  assert.equal('full' in inconsistent, false);
+  const overCapacity = enrollmentFromSummary({ capacity: 130, enrolledCount: 140, remainingSlots: 0 });
+  assert.equal(overCapacity.remainingSlots, 0);
+  assert.equal(overCapacity.full, true);
+  assert.equal(overCapacity.ratio, '140/130');
+
+  const team = enrollmentFromSummary({ unit: 'team', capacity: 10, enrolledCount: 3 });
+  assert.equal(team.unit, 'team');
+  assert.equal(team.ratio, '3/10');
+  assert.equal(team.remainingSlots, 7);
+  assert.equal('full' in team, false);
+  assert.match(team.note, /队数.*团队名额/);
 
   const missingCount = enrollmentFromSummary({ capacity: 130 });
   assert.equal(missingCount.state, 'cached');
@@ -968,6 +1059,39 @@ test('quota summaries report cached counts without inventing absent values', () 
   assert.equal('capacity' in seriesSummary, false);
 });
 
+test('enrollingFeed replaces placeholder list zeros with detail counts and drops unconfirmed zeros', async () => {
+  const { youth } = fullYouthHarness();
+  const feed = await youth.enrollingFeed();
+  assert.equal(feed.state, 'ok');
+
+  const zero = feed.items.find((item) => item.id === 'zero_list_item');
+  assert.equal(zero.enrolledCount, 64);
+  assert.equal(zero.capacity, 130);
+  assert.equal(zero.remainingSlots, 66);
+  assert.equal(zero.enrollmentRatio, '64/130');
+  assert.equal(zero.verifiedAt, Date.parse('2026-12-03T10:00:00+08:00'));
+
+  const missing = feed.items.find((item) => item.id === 'detail_missing');
+  assert.equal(missing.enrolledCount, null);
+  assert.equal(missing.capacity, 80);
+  assert.equal(missing.remainingSlots, null);
+  assert.equal(missing.enrollmentRatio, null);
+  assert.equal(missing.countUnverified, true);
+
+  const team = feed.items.find((item) => item.id === 'team_item');
+  assert.equal(team.unit, 'team');
+  assert.equal(team.enrolledCount, 3);
+  assert.equal(team.capacity, 10);
+  assert.equal(team.remainingSlots, 7);
+  assert.equal(team.enrollmentRatio, '3/10');
+
+  const series = feed.items.find((item) => item.id === 'series_parent');
+  assert.equal(series.isSeries, true);
+  assert.equal(series.enrolledCount, null);
+  assert.equal(series.enrollmentRatio, '系列活动（看子场次）');
+  assert.equal('verifiedAt' in series, false);
+});
+
 test('the feed exposes cached youth counts and preserves the last successful snapshot on failure', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-feed-'));
   let now = NOW;
@@ -975,7 +1099,7 @@ test('the feed exposes cached youth counts and preserves the last successful sna
     state: 'ok',
     items: [
       { id: 'zero', title: '零报名活动', capacity: 130, unlimited: false, isSeries: false,
-        enrolledCount: 0, remainingSlots: 130, enrollmentRatio: '0/130',
+        enrolledCount: 0, remainingSlots: 130, enrollmentRatio: '0/130', verifiedAt: NOW,
         holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00' },
       { id: 'missing', title: '缺少报名人数', capacity: 80, unlimited: false, isSeries: false,
         enrolledCount: null, remainingSlots: null, enrollmentRatio: null,
@@ -1014,6 +1138,94 @@ test('the feed exposes cached youth counts and preserves the last successful sna
   assert.deepEqual(stale.extraItems.map((item) => item.id), first.extraItems.map((item) => item.id));
 });
 
+test('a failed per-activity count refresh keeps the last verified number and time', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-item-carry-'));
+  let now = NOW;
+  let live = {
+    state: 'ok',
+    items: [{
+      id: 'carry', title: '计数延续活动', unit: 'person', capacity: 130, unlimited: false, isSeries: false,
+      enrolledCount: 64, remainingSlots: 66, enrollmentRatio: '64/130', verifiedAt: NOW,
+      holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00'
+    }]
+  };
+  const account = createAccountData({
+    dir,
+    school: { ownsCachedData: () => true, status: () => ({ state: 'connected' }) },
+    youth: { enrollingFeed: async () => live },
+    now: () => now,
+    createExams: () => ({ snapshot: async () => ({}) })
+  });
+  t.after(() => {
+    account.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  await account.refreshFeed(true);
+  const first = account.feed().extraItems[0];
+  assert.equal(first.enrollment.enrolledCount, 64);
+  assert.equal(first.enrollment.verifiedAt, NOW);
+
+  now += 60_000;
+  live = {
+    state: 'ok',
+    items: [{
+      id: 'carry', title: '计数延续活动', unit: 'person', capacity: 130, unlimited: false, isSeries: false,
+      enrolledCount: null, remainingSlots: null, enrollmentRatio: null, countUnverified: true,
+      holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00'
+    }]
+  };
+  await account.refreshFeed(true);
+  const carried = account.feed();
+  const item = carried.extraItems[0];
+  assert.equal(item.enrollment.enrolledCount, 64);
+  assert.equal(item.enrollment.remainingSlots, 66);
+  assert.equal(item.enrollment.verifiedAt, NOW);
+  assert.equal(item.enrollment.carried, true);
+  assert.match(item.enrollment.note, /沿用上次成功读取/);
+  assert.equal(carried.extraSources[0].fetchedAt, now);
+});
+
+test('an unverified old zero is not carried forward as a count', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-item-zero-'));
+  let now = NOW;
+  let live = {
+    state: 'ok',
+    items: [{
+      id: 'bad-zero', title: '旧占位零活动', unit: 'person', capacity: 50, unlimited: false, isSeries: false,
+      enrolledCount: 0, remainingSlots: 50, enrollmentRatio: '0/50',
+      holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00'
+    }]
+  };
+  const account = createAccountData({
+    dir,
+    school: { ownsCachedData: () => true, status: () => ({ state: 'connected' }) },
+    youth: { enrollingFeed: async () => live },
+    now: () => now,
+    createExams: () => ({ snapshot: async () => ({}) })
+  });
+  t.after(() => {
+    account.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  await account.refreshFeed(true);
+  now += 60_000;
+  live = {
+    state: 'ok',
+    items: [{
+      id: 'bad-zero', title: '旧占位零活动', unit: 'person', capacity: 50, unlimited: false, isSeries: false,
+      enrolledCount: null, remainingSlots: null, enrollmentRatio: null, countUnverified: true,
+      holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00'
+    }]
+  };
+  await account.refreshFeed(true);
+  const enrollment = account.feed().extraItems[0].enrollment;
+  assert.equal('enrolledCount' in enrollment, false);
+  assert.equal('remainingSlots' in enrollment, false);
+  assert.equal(enrollment.capacity, 50);
+});
+
 test('an old cached youth feed gains safe cached counts without changing its items', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-legacy-'));
   const file = join(dir, 'school-cache.json');
@@ -1024,7 +1236,9 @@ test('an old cached youth feed gains safe cached counts without changing its ite
         enrollmentRatio: '50/130', remainingSlots: 80 },
       { id: 'youth-enrolling:legacy-unlimited', source: 'youth-enrolling', title: '旧缓存不限',
         enrollmentRatio: '12/不限', remainingSlots: null },
-      { id: 'youth-enrolling:legacy-missing', source: 'youth-enrolling', title: '旧缓存无人数' }
+      { id: 'youth-enrolling:legacy-missing', source: 'youth-enrolling', title: '旧缓存无人数' },
+      { id: 'youth-enrolling:legacy-zero', source: 'youth-enrolling', title: '旧缓存占位零',
+        enrollmentRatio: '0/130', remainingSlots: 130 }
     ],
     extraSources: [{ id: 'youth-enrolling', label: '青春科大 · 报名中二课', fetchedAt: NOW, error: null }]
   }));
@@ -1052,6 +1266,11 @@ test('an old cached youth feed gains safe cached counts without changing its ite
   assert.equal(unlimited.enrollment.enrolledCount, 12);
   assert.equal(unlimited.enrollment.ratio, '12/不限');
   assert.equal('enrollment' in items.find((item) => item.id === 'youth-enrolling:legacy-missing'), false);
+  const legacyZero = items.find((item) => item.id === 'youth-enrolling:legacy-zero');
+  assert.equal(legacyZero.enrollment.capacity, 130);
+  assert.equal('enrolledCount' in legacyZero.enrollment, false);
+  assert.equal('remainingSlots' in legacyZero.enrollment, false);
+  assert.match(legacyZero.enrollment.note, /未证实/);
 });
 
 
@@ -1079,6 +1298,23 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   assert.equal(unlimited.enrollmentRatio, '12/不限');
   assert.equal(unlimited.remainingSlots, null);
 
+  const placeholder = allEnrolling.items.find((x) => x.id === 'zero_list_item');
+  assert.equal(placeholder.enrolledCount, null, 'ordinary list queries suppress provisional zeros');
+  assert.equal(placeholder.enrollmentRatio, null);
+  assert.equal(placeholder.capacity, 130);
+
+  const team = allEnrolling.items.find((x) => x.id === 'team_item');
+  assert.equal(team.unit, 'team');
+  assert.equal(team.enrolledCount, 3);
+  assert.equal(team.capacity, 10);
+  assert.equal(team.remainingSlots, 7);
+  assert.equal(team.enrollmentRatio, '3/10');
+
+  const seriesList = allEnrolling.items.find((x) => x.id === 'series_parent');
+  assert.equal(seriesList.isSeries, true);
+  assert.equal(seriesList.enrolledCount, null);
+  assert.equal(seriesList.enrollmentRatio, '系列活动（看子场次）');
+
   const detail = await youth.getActivityDetail({ itemId: A_ID });
   assert.equal(detail.state, 'ok');
   assert.equal(detail.holdStart, '2026-12-06 15:00:00');
@@ -1088,6 +1324,11 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   assert.equal(detail.signInRequired, true);
   assert.equal(detail.signOutRequired, false);
   assert.match(detail.checkInNote, /签到/);
+
+  const teamDetail = await youth.getActivityDetail({ itemId: 'team_item' });
+  assert.equal(teamDetail.unit, 'team');
+  assert.equal(teamDetail.enrollmentRatio, '3/10');
+  assert.equal(teamDetail.remainingSlots, 7);
 
   const series = await youth.getActivityDetail({ itemId: 'series_parent' });
   assert.equal(series.isSeries, true);
@@ -1118,6 +1359,18 @@ test('youth enroll & cancel enforce fail-closed checks, in-chat approval, single
   assert.equal((await actions.prepareEnroll({ itemId: 'full_item' })).state, 'full');
   assert.equal((await actions.prepareEnroll({ itemId: B_ID })).state, 'already_enrolled');
   assert.equal((await actions.prepareEnroll({ itemId: 'series_parent' })).state, 'series_parent');
+  assert.equal((await actions.prepareEnroll({ itemId: 'team_full' })).state, 'full');
+
+  const teamPlan = await actions.prepareEnroll({ itemId: 'team_item' });
+  assert.equal(teamPlan.state, 'ready');
+  assert.equal(teamPlan.plan.unit, 'team');
+  assert.equal(teamPlan.plan.enrollmentRatio, '3/10');
+  const teamCancelled = await actions.confirm({ planId: teamPlan.planId }, async (op, detail) => {
+    assert.equal(op, 'youth_enroll');
+    assert.match(detail, /报名队数：3\/10/);
+    return 'cancelled';
+  });
+  assert.equal(teamCancelled.state, 'cancelled');
   assert.equal((await actions.prepareCancel({ itemId: 'no_cancel' })).state, 'not_cancellable');
   assert.equal((await actions.prepareCancel({ itemId: A_ID })).state, 'not_enrolled');
 

@@ -555,6 +555,7 @@ test('campus_public_search projects cached enrollment fields for youth items', a
         past: false,
         enrollment: {
           state: 'cached',
+          unit: 'person',
           capacity: 130,
           enrolledCount: 0,
           remainingSlots: 130,
@@ -578,6 +579,7 @@ test('campus_public_search projects cached enrollment fields for youth items', a
   const [item] = payload.feed.items;
   assert.deepEqual(item.enrollment, {
     state: 'cached',
+    unit: 'person',
     capacity: 130,
     enrolledCount: 0,
     remainingSlots: 130,
@@ -705,6 +707,7 @@ function schoolAgendaFixture() {
         startUnit: 5,
         endUnit: 6,
         title: '数据结构A',
+        courseKey: '4c91e9832b6d4792f1983e59',
         room: '101',
         building: '一教',
         campus: '东区',

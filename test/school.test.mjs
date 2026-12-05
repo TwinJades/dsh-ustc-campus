@@ -916,6 +916,12 @@ test('one printed schedule captures separate weeks and preserves unmapped-date w
   const slice = date => school.sliceAgenda(snapshot, { from: date, through: date });
   assert.deepEqual(slice('2026-09-11').entries.map(row => row.title), ['秘密课程甲']);
   assert.deepEqual(slice('2026-09-16').entries.map(row => row.title), ['秘密课程乙']);
+  const first = slice('2026-09-11').entries[0];
+  const repeat = slice('2026-09-18').entries[0];
+  const other = slice('2026-09-16').entries[0];
+  assert.match(first.courseKey, /^[0-9a-f]{24}$/);
+  assert.equal(first.courseKey, repeat.courseKey);
+  assert.notEqual(first.courseKey, other.courseKey);
   assert.deepEqual(slice('2026-10-01').warnings, ['no_mapped_dates_in_range']);
   assert.equal(calls.filter(url => url === PRINT_URL).length, 1);
 });

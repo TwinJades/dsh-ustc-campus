@@ -176,7 +176,8 @@ test('school entries are sanitised, require a date and stable id, and are never 
   assert.deepEqual(campus.agenda(FRIDAY, { schoolEntries }).entries.map(item => item.id), ['school-1', 'school-exam']);
 
   const rawSchool = [{ date: '2026-12-04', start: '10:00', end: '11:30', title: '大学物理',
-    campus: '东区', building: '1 教', room: '101', source: 'https://jw.ustc.edu.cn/for-std/course-table' }];
+    campus: '东区', building: '1 教', room: '101', source: 'https://jw.ustc.edu.cn/for-std/course-table',
+    courseKey: '4c91e9832b6d4792f1983e59' }];
   const rawView = campus.agenda(FRIDAY, { schoolEntries: rawSchool });
   const raw = rawView.entries[0];
   assert.match(raw.id, /^school_[0-9a-f]{16}$/);
@@ -184,6 +185,11 @@ test('school entries are sanitised, require a date and stable id, and are never 
   assert.equal(raw.end, Date.parse('2026-12-04T11:30:00+08:00'));
   assert.equal(raw.location, '东区 1 教 101');
   assert.equal(raw.source, '学校教务');
+  assert.equal(raw.courseKey, rawSchool[0].courseKey);
+  const twins = campus.agenda(FRIDAY, { schoolEntries: [rawSchool[0], { ...rawSchool[0], courseKey: '8fcae9832b6d4792f1983e59' }] });
+  assert.equal(twins.entries.length, 2);
+  assert.notEqual(twins.entries[0].id, twins.entries[1].id);
+  assert.notEqual(twins.entries[0].courseKey, twins.entries[1].courseKey);
   assert.throws(() => campus.mutateItem({ action: 'remove', id: raw.id, date: '2026-12-04' }), /查不到/);
   assert.equal(campus.mutateItem({ action: 'remove', id: raw.id, date: '2026-12-04' }, { schoolEntries: rawSchool }).status, 'hidden_imported');
   assert.equal(campus.agenda(FRIDAY, { schoolEntries: rawSchool }).entries.length, 0);

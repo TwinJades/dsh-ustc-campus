@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ensureCampusStyles } from '../material.mjs';
 import {
   campusApi,
+  cycleThemePref,
   getResolvedTheme,
-  getThemeOverride,
+  getThemePreference,
   subscribeCampusResult,
   subscribeTheme,
   takePendingCampusResult,
-  toggleThemePref
+  themeToggleLabel
 } from './api.mjs';
 import { AgendaView } from './AgendaView.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
@@ -15,6 +16,7 @@ import { FeedView } from './FeedView.jsx';
 import {
   CalendarIcon,
   CampusCapIcon,
+  MonitorIcon,
   MoonIcon,
   NewspaperIcon,
   ServicesIcon,
@@ -32,7 +34,7 @@ const NAV_ITEMS = [
 
 export function CampusApp() {
   const [activeTab, setActiveTab] = useState('agenda');
-  const [themeOverride, setThemeOverride] = useState(() => getThemeOverride());
+  const [themePreference, setThemePreference] = useState(() => getThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
   const [schoolStatus, setSchoolStatus] = useState(null);
   const [accountVersion, setAccountVersion] = useState(0);
@@ -51,7 +53,7 @@ export function CampusApp() {
   useEffect(() => {
     ensureCampusStyles();
     return subscribeTheme(() => {
-      setThemeOverride(getThemeOverride());
+      setThemePreference(getThemePreference());
       setResolvedTheme(getResolvedTheme());
     });
   }, []);
@@ -138,7 +140,7 @@ export function CampusApp() {
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
 
   return (
-    <div className="uc-workbench" data-uc-theme={themeOverride ?? undefined}>
+    <div className="uc-workbench" data-uc-theme={resolvedTheme}>
       {/* Adaptive Navigation Rail (Desktop) / Bottom Bar (Narrow) */}
       <nav className="uc-nav-rail" aria-label="校园工作台导航">
         <div className="uc-brand-mark" aria-hidden="true">
@@ -176,10 +178,14 @@ export function CampusApp() {
 
           <div className="uc-top-bar-actions">
             <MdIconButton
-              label={resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题'}
-              onClick={() => toggleThemePref()}
+              label={themeToggleLabel(themePreference, resolvedTheme)}
+              onClick={() => cycleThemePref()}
             >
-              {resolvedTheme === 'dark' ? <SunIcon size={18} /> : <MoonIcon size={18} />}
+              {themePreference === 'system'
+                ? <MonitorIcon size={18} />
+                : themePreference === 'dark'
+                  ? <MoonIcon size={18} />
+                  : <SunIcon size={18} />}
             </MdIconButton>
 
             <AccountStatusPill

@@ -393,13 +393,14 @@ function enrollmentLabel(item) {
   const remaining = Number.isSafeInteger(enrollment.remainingSlots) && enrollment.remainingSlots >= 0
     ? enrollment.remainingSlots
     : null;
-  if (unlimited) return enrolled === null ? '名额不限' : `名额不限，已报名 ${enrolled}`;
+  const unit = enrollment.unit === 'team' ? ' 队' : '';
+  if (unlimited) return enrolled === null ? '名额不限' : `名额不限，已报名 ${enrolled}${unit}`;
   if (capacity === null && enrolled === null && remaining === null) return null;
   const parts = [];
-  if (enrolled !== null && capacity !== null) parts.push(`已报名 ${enrolled}/${capacity}`);
-  else if (enrolled !== null) parts.push(`已报名 ${enrolled}`);
-  else if (capacity !== null) parts.push(`限额 ${capacity}`);
-  if (remaining !== null) parts.push(remaining === 0 ? '已满' : `余 ${remaining}`);
+  if (enrolled !== null && capacity !== null) parts.push(`已报名 ${enrolled}/${capacity}${unit}`);
+  else if (enrolled !== null) parts.push(`已报名 ${enrolled}${unit}`);
+  else if (capacity !== null) parts.push(`限额 ${capacity}${unit}`);
+  if (remaining !== null) parts.push(remaining === 0 ? '已满' : `余 ${remaining}${unit}`);
   return parts.join('，');
 }
 

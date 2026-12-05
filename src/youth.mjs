@@ -739,6 +739,28 @@ function intOrNull(value) {
   return num !== null && Number.isSafeInteger(num) ? num : null;
 }
 
+export function readEnrollment(record) {
+  if (!record || typeof record !== 'object') return null;
+  const explicitTeam = String(record.applyWay) === '1';
+  const teamCapacity = intOrNull(record.teamNum);
+  const teamApplied = intOrNull(record.applyTeamNum);
+  const personCapacity = intOrNull(record.peopleNum);
+  const personApplied = intOrNull(record.applyNum);
+  const team = explicitTeam || (record.applyWay == null
+    && ((teamCapacity ?? 0) > 0 || (teamApplied ?? 0) > 0)
+    && (personCapacity ?? 0) === 0 && (personApplied ?? 0) === 0);
+  const unit = team ? 'team' : 'person';
+  const rawCapacity = intOrNull(team ? record.teamNum : record.peopleNum);
+  const unlimited = rawCapacity === 0;
+  const capacity = rawCapacity !== null && rawCapacity > 0 ? rawCapacity : null;
+  const rawEnrolled = intOrNull(team ? record.applyTeamNum : record.applyNum);
+  const enrolledCount = rawEnrolled !== null && rawEnrolled >= 0 ? rawEnrolled : null;
+  const remainingSlots = enrolledCount !== null && capacity !== null
+    ? Math.max(0, capacity - enrolledCount)
+    : null;
+  return { unit, enrolledCount, capacity, unlimited, remainingSlots };
+}
+
 export function formatEnrollmentRatio(enrolledCount, capacity) {
   if (enrolledCount === null) return null;
   if (capacity !== null && capacity > 0) return `${enrolledCount}/${capacity}`;
@@ -747,16 +769,20 @@ export function formatEnrollmentRatio(enrolledCount, capacity) {
 }
 
 /**
- * Describe the enrollment counts a public list row reports.
+ * Describe the enrollment counts the student-visible list row reports.
  *
- * The list endpoint returns an upstream-cached `applyNum`/`peopleNum`.  Those
- * counts are presented as cached, never as live: an absent field stays absent
- * instead of becoming zero, while an explicit upstream zero is kept.
+ * The 报名中 card in the official student page renders `applyNum/peopleNum`
+ * for personal projects and `applyTeamNum/teamNum` for team projects, and no
+ * count for a series parent.  These are upstream-cached values, so they are
+ * presented as cached and never as live; an absent field stays absent instead
+ * of becoming zero, while an explicit upstream zero is kept.
  */
 export function enrollmentFromSummary(summary) {
   if (summary?.isSeries === true) {
     return { state: 'cached', series: true, note: '系列项目：名额与余量以各子场次为准（列表缓存）。' };
   }
+  const unit = summary?.unit === 'team' ? 'team' : 'person';
+  const team = unit === 'team';
   const rawCapacity = intOrNull(summary?.capacity);
   const unlimited = summary?.unlimited === true || rawCapacity === 0;
   const capacity = unlimited || rawCapacity === null || rawCapacity < 0 ? null : rawCapacity;
@@ -765,12 +791,12 @@ export function enrollmentFromSummary(summary) {
   const rawRemaining = intOrNull(summary?.remainingSlots);
   let remainingSlots = null;
   if (enrolledCount !== null && capacity !== null) {
-    if (enrolledCount <= capacity) remainingSlots = capacity - enrolledCount;
+    remainingSlots = Math.max(0, capacity - enrolledCount);
   } else if (rawRemaining !== null && rawRemaining >= 0) {
     remainingSlots = rawRemaining;
   }
   if (capacity !== null && remainingSlots !== null && remainingSlots > capacity) remainingSlots = null;
-  const enrollment = { state: 'cached' };
+  const enrollment = { state: 'cached', unit };
   if (unlimited) enrollment.unlimited = true;
   if (capacity !== null) enrollment.capacity = capacity;
   if (enrolledCount !== null) enrollment.enrolledCount = enrolledCount;
@@ -779,17 +805,20 @@ export function enrollmentFromSummary(summary) {
     ? null
     : formatEnrollmentRatio(enrolledCount, unlimited ? 0 : capacity);
   if (ratio !== null) enrollment.ratio = ratio;
-  if (capacity !== null && capacity > 0 && remainingSlots === 0
-    && (enrolledCount === null || enrolledCount <= capacity)) enrollment.full = true;
+  if (Number.isFinite(summary?.verifiedAt)) enrollment.verifiedAt = summary.verifiedAt;
+  if (capacity !== null && capacity > 0 && remainingSlots === 0) enrollment.full = true;
+  const counted = team ? '队数' : '人数';
+  const limit = team ? '团队名额' : '人数上限';
+  const source = Number.isFinite(summary?.verifiedAt) ? '活动详情' : '列表缓存';
   enrollment.note = unlimited
-    ? '人数不限；已报名人数来自列表缓存，可能不是实时数据。'
+    ? `名额不限；已报名${counted}来自${source}，可能不是实时数据。`
     : enrolledCount === null && capacity === null
-      ? '列表未提供报名人数或人数上限。'
+      ? `未提供报名${counted}或${limit}。`
       : enrolledCount === null
-        ? '人数上限来自列表缓存；列表未提供报名人数，余量未知。'
+        ? `${limit}来自${source}；未提供报名${counted}，余量未知。`
         : capacity === null
-          ? '已报名人数来自列表缓存；列表未提供人数上限，可能不是实时数据。'
-          : '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。';
+          ? `已报名${counted}来自${source}；未提供${limit}，可能不是实时数据。`
+          : `报名${counted}、${limit}与余量来自${source}，可能不是实时数据；报名时以官方校验为准。`;
   return enrollment;
 }
 
@@ -830,21 +859,24 @@ function deriveCheckInInfo(record) {
   };
 }
 
-function mapActivitySummary(record, ownParticipation = false) {
+function mapActivitySummary(record, ownParticipation = false, trustedCounts = false) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
   const id = cleanId(record.id ?? record.itemId);
   const title = cleanText(record.itemName ?? record.title, 200);
   if (!id || !title) return null;
   const holdStart = cleanText(record.st ?? record.startTime, 32) || null;
   const holdEnd = cleanText(record.et ?? record.endTime, 32) || null;
-  const rawCapacity = intOrNull(record.peopleNum);
-  const unlimited = rawCapacity === 0;
-  const capacity = unlimited ? null : rawCapacity;
-  const enrolledCount = intOrNull(record.applyNum);
   const isSeries = String(record.itemCategory) === '1';
-  const enrollmentRatio = isSeries && rawCapacity === null
+  const quota = readEnrollment(record);
+  const rawCapacity = quota.unlimited ? 0 : quota.capacity;
+  const unverifiedListZero = !trustedCounts && !isSeries && quota.enrolledCount === 0;
+  const enrolledCount = isSeries || unverifiedListZero ? null : quota.enrolledCount;
+  const capacity = isSeries ? null : quota.capacity;
+  const unlimited = isSeries ? false : quota.unlimited;
+  const remainingSlots = isSeries || unverifiedListZero ? null : quota.remainingSlots;
+  const enrollmentRatio = isSeries
     ? '系列活动（看子场次）'
-    : formatEnrollmentRatio(enrolledCount, rawCapacity);
+    : unverifiedListZero ? null : formatEnrollmentRatio(enrolledCount, rawCapacity);
   return {
     id,
     title,
@@ -858,13 +890,12 @@ function mapActivitySummary(record, ownParticipation = false) {
     ...(holdStart ? {} : { holdTimeNote: '列表未含举办时间，查看详情可获取具体时间与地点。' }),
     location: locationOf(record) || null,
     hours: numberOrNull(record.validHour ?? record.serviceHour),
+    unit: quota.unit,
     capacity,
     unlimited,
     enrolledCount,
     enrollmentRatio,
-    remainingSlots: enrolledCount !== null && capacity !== null && capacity > 0
-      ? Math.max(0, capacity - enrolledCount)
-      : null,
+    remainingSlots,
     registered: ownParticipation ? activeParticipation(record) : registration(record),
     isSeries,
     marathon: Number(record.marathon) === 1,
@@ -988,7 +1019,7 @@ export async function getYouthActivityDetail({
     };
   }
   const raw = res.value;
-  const base = mapActivitySummary({ ...raw, id: raw.id ?? id });
+  const base = mapActivitySummary({ ...raw, id: raw.id ?? id }, false, true);
   if (!base) {
     return { state: 'failure', itemId: id, message: '暂时无法读取活动详情，请稍后重试。', untrustedContent: true };
   }
@@ -1002,7 +1033,7 @@ export async function getYouthActivityDetail({
       { ...opts, allowArray: true }
     );
     if (childRes.kind === 'ok' && Array.isArray(childRes.value)) {
-      children = childRes.value.map(mapActivitySummary).filter(Boolean).slice(0, 50);
+      children = childRes.value.map(record => mapActivitySummary(record, false, true)).filter(Boolean).slice(0, 50);
     }
   }
   const cancelPolicy = deriveCancelPolicy(raw);
@@ -1209,17 +1240,68 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
     return fn(context);
   }
 
+  async function enrichEnrolling(context, token, items, opts) {
+    const clock = typeof options.now === 'function' ? options.now : Date.now;
+    const targetIds = new Set();
+    const targets = [];
+    for (const item of items) {
+      if (item.isSeries || (Number.isSafeInteger(item.enrolledCount) && item.enrolledCount > 0)) continue;
+      if (targetIds.has(item.id)) continue;
+      targetIds.add(item.id);
+      targets.push(item);
+    }
+    if (targets.length === 0) return items;
+    const detailOpts = { ...opts, timeout: Math.min(opts.timeout ?? DEFAULT_TIMEOUT_MS, DETAIL_TIMEOUT_MS) };
+    const updates = new Map();
+    await mapLimited(targets, 4, async (item) => {
+      const res = await youthQuery(context, token, 'item/scItem/queryById', { id: item.id }, detailOpts);
+      if (res.kind !== 'ok' || cleanId(res.value?.id ?? res.value?.itemId) !== item.id) return;
+      const quota = readEnrollment(res.value);
+      if (item.unit === 'team' && quota.unit !== 'team') return;
+      if (quota.enrolledCount === null) return;
+      updates.set(item.id, {
+        ...item,
+        unit: quota.unit,
+        capacity: quota.capacity,
+        unlimited: quota.unlimited,
+        enrolledCount: quota.enrolledCount,
+        remainingSlots: quota.remainingSlots,
+        enrollmentRatio: formatEnrollmentRatio(quota.enrolledCount, quota.unlimited ? 0 : quota.capacity),
+        verifiedAt: clock()
+      });
+    });
+    return items.map(item => {
+      const updated = updates.get(item.id);
+      if (updated) return updated;
+      if (!targetIds.has(item.id)) return item;
+      // A list row's zero is a placeholder in practice; without a successful
+      // detail read, keep only the capacity and do not present an invented 0.
+      return {
+        ...item,
+        enrolledCount: null,
+        remainingSlots: null,
+        enrollmentRatio: null,
+        countUnverified: true
+      };
+    });
+  }
+
   async function enrollmentPages(context) {
     const opts = { now: options.now ?? Date.now, timeout: options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS };
     const session = await obtainYouthSession(context, opts);
     const size = 50;
     const read = page => listActivityPage(context, session, 'enrolling', '', page, size, opts);
     const first = await read(1);
-    if (first.state !== 'ok' || first.total <= size) return first;
-    const pages = Array.from({ length: Math.min(50, Math.ceil(first.total / size)) - 1 }, (_, i) => i + 2);
-    const results = await mapLimited(pages, 4, read);
-    if (results.some(r => r.status !== 'fulfilled' || !['ok', 'empty'].includes(r.value.state))) return result('failure');
-    return { ...first, items: first.items.concat(...results.map(r => r.value.items)) };
+    if (first.state !== 'ok') return first;
+    let merged = first;
+    if (first.total > size) {
+      const pages = Array.from({ length: Math.min(50, Math.ceil(first.total / size)) - 1 }, (_, i) => i + 2);
+      const results = await mapLimited(pages, 4, read);
+      if (results.some(r => r.status !== 'fulfilled' || !['ok', 'empty'].includes(r.value.state))) return result('failure');
+      merged = { ...first, items: first.items.concat(...results.map(r => r.value.items)) };
+    }
+    if (session.kind !== 'token') return merged;
+    return { ...merged, items: await enrichEnrolling(context, session.token, merged.items, opts) };
   }
 
   return Object.freeze({

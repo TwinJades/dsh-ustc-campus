@@ -277,5 +277,7 @@ test('youth feed quota reasons report cached counts without uncertainty wording'
     /名额不限，已报名 12/);
   assert.match(reason('full', { state: 'cached', capacity: 130, enrolledCount: 130, remainingSlots: 0 }), /已满/);
   assert.match(reason('capacity-only', { state: 'cached', capacity: 130 }), /限额 130/);
+  assert.match(reason('team', { state: 'cached', unit: 'team', capacity: 10, enrolledCount: 3, remainingSlots: 7 }),
+    /已报名 3\/10 队，余 7 队/);
   assert.doesNotMatch(reason('unknown', { state: 'cached' }), /余量待核实|报名人数待核实/);
 });

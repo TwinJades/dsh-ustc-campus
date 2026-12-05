@@ -141,12 +141,29 @@ export async function campusUploadBb(formData, signal) {
 }
 
 /* ==========================================================================
-   Theme Store (Follows System/Host Default with Two-State Comfort Override)
+   Theme Store (explicit System / Light / Dark preference, shared by all surfaces)
    ========================================================================== */
 
+export const THEME_PREFERENCES = Object.freeze(['system', 'light', 'dark']);
+export const THEME_PREFERENCE_LABELS = Object.freeze({
+  system: '跟随系统',
+  light: '浅色',
+  dark: '深色'
+});
+
 const themeListeners = new Set();
+let sessionThemePreference;
+
+function normalizeThemePreference(value) {
+  return value === 'light' || value === 'dark' ? value : 'system';
+}
 
 function readSystemTheme() {
+  // In system mode the OS preference wins even when the host pins its own theme.
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  // Fallback only where media queries are unavailable.
   if (typeof document !== 'undefined') {
     const html = document.documentElement;
     const body = document.body;
@@ -159,44 +176,50 @@ function readSystemTheme() {
       return 'light';
     }
   }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
   return 'light';
 }
 
-export function getThemeOverride() {
+export function getThemePreference() {
+  if (sessionThemePreference !== undefined) return sessionThemePreference;
   try {
-    const v = localStorage.getItem(THEME_STORAGE_KEY);
-    return v === 'light' || v === 'dark' ? v : null;
+    return normalizeThemePreference(localStorage.getItem(THEME_STORAGE_KEY));
   } catch {
-    return null;
+    return 'system';
   }
 }
 
 export function getResolvedTheme() {
-  return getThemeOverride() ?? readSystemTheme();
+  const preference = getThemePreference();
+  return preference === 'system' ? readSystemTheme() : preference;
+}
+
+export function nextThemePreference(preference = getThemePreference()) {
+  const index = THEME_PREFERENCES.indexOf(normalizeThemePreference(preference));
+  return THEME_PREFERENCES[(index + 1) % THEME_PREFERENCES.length];
+}
+
+export function themeToggleLabel(preference = getThemePreference(), resolved = getResolvedTheme()) {
+  const current = preference === 'system'
+    ? `${THEME_PREFERENCE_LABELS.system}（当前${resolved === 'dark' ? '深色' : '浅色'}）`
+    : THEME_PREFERENCE_LABELS[preference];
+  return `主题：${current}，点击切换为${THEME_PREFERENCE_LABELS[nextThemePreference(preference)]}`;
 }
 
 function notifyTheme() {
   for (const fn of themeListeners) fn();
 }
 
-export function toggleThemePref() {
-  const currentRendered = getResolvedTheme();
-  const target = currentRendered === 'dark' ? 'light' : 'dark';
-  const sysDefault = readSystemTheme();
+export function cycleThemePref() {
+  const next = nextThemePreference();
   try {
-    if (target === sysDefault) {
-      localStorage.removeItem(THEME_STORAGE_KEY);
-    } else {
-      localStorage.setItem(THEME_STORAGE_KEY, target);
-    }
+    if (next === 'system') localStorage.removeItem(THEME_STORAGE_KEY);
+    else localStorage.setItem(THEME_STORAGE_KEY, next);
+    sessionThemePreference = undefined;
   } catch {
-    /* storage unavailable */
+    sessionThemePreference = next;
   }
   notifyTheme();
-  return target;
+  return next;
 }
 
 export function subscribeTheme(fn) {
@@ -210,14 +233,22 @@ export function subscribeTheme(fn) {
     window.addEventListener('storage', onStorage);
     if (typeof window.matchMedia === 'function') {
       mq = window.matchMedia('(prefers-color-scheme: dark)');
-      mq.addEventListener?.('change', onChange);
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onChange);
+      } else {
+        mq.addListener?.(onChange);
+      }
     }
   }
   return () => {
     themeListeners.delete(fn);
     if (typeof window !== 'undefined') {
       window.removeEventListener('storage', onStorage);
-      mq?.removeEventListener?.('change', onChange);
+      if (typeof mq?.removeEventListener === 'function') {
+        mq.removeEventListener('change', onChange);
+      } else {
+        mq?.removeListener?.(onChange);
+      }
     }
   };
 }

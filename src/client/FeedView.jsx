@@ -49,22 +49,30 @@ function YouthQuotaBadges({ item }) {
   const remaining = Number.isSafeInteger(enrollment.remainingSlots) && enrollment.remainingSlots >= 0
     ? enrollment.remainingSlots
     : null;
+  const unit = enrollment.unit === 'team' ? ' 队' : ' 人';
   if (!series && !unlimited && capacity === null && enrolled === null && remaining === null) return null;
   return (
     <>
       {series ? <MdBadge tone="neutral">名额看子场次</MdBadge> : null}
       {!series && unlimited ? <MdBadge tone="neutral">名额不限</MdBadge> : null}
       {!series && !unlimited && capacity !== null && enrolled === null ? (
-        <MdBadge tone="neutral" className="uc-tabular">限额 {capacity}</MdBadge>
+        <MdBadge tone="neutral" className="uc-tabular">上限 {capacity}{unit} · 余量待核实</MdBadge>
       ) : null}
       {!series && enrolled !== null ? (
         <MdBadge tone={remaining === 0 ? 'error' : 'neutral'} className="uc-tabular">
-          {capacity !== null ? `已报名 ${enrolled}/${capacity}` : `已报名 ${enrolled}`}
+          {capacity !== null ? `已报名 ${enrolled}/${capacity}${unit}` : `已报名 ${enrolled}${unit}`}
         </MdBadge>
       ) : null}
       {!series && remaining !== null ? (
         <MdBadge tone={remaining === 0 ? 'error' : 'success'} className="uc-tabular">
-          {remaining === 0 ? '已满' : `余 ${remaining}`}
+          {remaining === 0 ? '已满' : `余 ${remaining}${unit}`}
+        </MdBadge>
+      ) : null}
+      {enrollment.carried === true ? (
+        <MdBadge tone="warning" className="uc-tabular">
+          {Number.isFinite(enrollment.verifiedAt)
+            ? `沿用 ${shIsoDate(enrollment.verifiedAt).slice(5)} ${shClock(enrollment.verifiedAt)} 的报名数`
+            : '沿用上次报名数'}
         </MdBadge>
       ) : null}
     </>

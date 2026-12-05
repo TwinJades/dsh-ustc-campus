@@ -130,6 +130,265 @@ function matchCourses(modules, grades, selection) {
   match(modules);
 }
 
+const positive = value => (typeof value === 'number' && Number.isFinite(value) && value > 0) ? value : null;
+
+function addCredit(index, code, credits) {
+  const values = index.get(code) ?? new Set();
+  values.add(credits);
+  index.set(code, values);
+}
+
+function collectPlanCredits(modules) {
+  const index = new Map();
+  const visit = rows => {
+    for (const module of rows) {
+      for (const course of module.courses) {
+        const code = codeKey(course.code);
+        if (code && course.credits != null) addCredit(index, code, course.credits);
+      }
+      visit(module.children);
+    }
+  };
+  visit(modules);
+  return index;
+}
+
+function collectPassedCredits(grades) {
+  const index = new Map();
+  for (const row of Array.isArray(grades?.grades) ? grades.grades : []) {
+    if (row?.visible !== true || row?.passed !== true) continue;
+    const code = codeKey(row.courseCode);
+    const credits = numeric(row.credits);
+    if (code && credits != null) addCredit(index, code, credits);
+  }
+  return index;
+}
+
+// Grades whose result cannot be seen may still hide a pass; an unmet requirement over them is unprovable.
+function collectUncertainCodes(grades) {
+  const codes = new Set();
+  for (const row of Array.isArray(grades?.grades) ? grades.grades : []) {
+    const code = codeKey(row?.courseCode);
+    if (!code) continue;
+    if (row.visible !== true || (row.passed !== true && row.passed !== false)) codes.add(code);
+  }
+  return codes;
+}
+
+// The grade record is authoritative; a conflicting retake credit or a missing credit is never replaced by 0.
+function passedCourseCredits(code, planCredits, gradeCredits) {
+  const graded = gradeCredits.get(code);
+  if (graded?.size === 1) return [...graded][0];
+  if (graded && graded.size > 1) return null;
+  const planned = planCredits.get(code);
+  return planned?.size === 1 ? [...planned][0] : null;
+}
+
+function markProgressUnavailable(modules) {
+  for (const module of modules) {
+    module.progress = { state: 'unavailable', credits: null, courses: null, submodules: null };
+    markProgressUnavailable(module.children);
+  }
+}
+
+function attachProgress(modules, grades) {
+  const planCredits = collectPlanCredits(modules);
+  const gradeCredits = collectPassedCredits(grades);
+  const uncertainGrades = collectUncertainCodes(grades);
+  const complete = grades?.complete === true;
+  const memo = new Map();
+
+  function summarize(node, excluded) {
+    const key = excluded?.size ? [...excluded].sort().join('\u0000') : '';
+    const perNode = memo.get(node) ?? new Map();
+    memo.set(node, perNode);
+    if (perNode.has(key)) return perNode.get(key);
+
+    const own = new Map();
+    let listed = node.courses.length > 0;
+    let hidden = false;
+    for (const course of node.courses) {
+      const code = codeKey(course.code);
+      if (course.match !== 'matched') {
+        if (code && uncertainGrades.has(code)) hidden = true;
+        continue;
+      }
+      if (!code || excluded?.has(code) || own.has(code)) continue;
+      own.set(code, passedCourseCredits(code, planCredits, gradeCredits));
+    }
+    const children = node.children.map(child => summarize(child, excluded));
+    const codes = new Map(own);
+    for (const child of children) {
+      listed = listed || child.listed;
+      hidden = hidden || child.hidden;
+      for (const [code, credits] of child.codes) if (!codes.has(code)) codes.set(code, credits);
+    }
+    // Allocate each distinct course to exactly one place: this module's own list or one subgroup.
+    let ownCredits = null;
+    if (own.size) {
+      ownCredits = 0;
+      for (const credits of own.values()) {
+        if (credits == null) { ownCredits = null; break; }
+        ownCredits += credits;
+      }
+      if (ownCredits != null) ownCredits = Math.round(ownCredits * 100) / 100;
+    } else if (complete) ownCredits = 0;
+    const ownCourses = own.size ? own.size : complete ? 0 : null;
+
+    const used = new Set(own.keys());
+    const counted = new Set(used);
+    let credits = ownCredits;
+    let courses = ownCourses;
+    let restricted = false;
+    for (const child of [...children].sort((x, y) => x.codes.size - y.codes.size)) {
+      const available = [...child.codes].filter(([code]) => !used.has(code));
+      if (available.length < child.codes.size) restricted = true;
+      if (child.contribution.courses == null) {
+        if (child.codes.size) courses = null;
+      } else if (courses != null) {
+        let added = 0;
+        for (const code of child.codes.keys()) {
+          if (added === child.contribution.courses) break;
+          if (counted.has(code)) continue;
+          counted.add(code);
+          added++;
+        }
+        courses += added;
+      }
+      if (child.contribution.credits == null) {
+        if (child.codes.size) credits = null;
+        continue;
+      }
+      if (credits == null || child.contribution.courses == null) continue;
+      available.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : a[1] - b[1]));
+      let taken = 0;
+      let takenCredits = 0;
+      for (const [code, value] of available) {
+        if (taken >= child.contribution.courses) break;
+        if (value == null) { credits = null; break; }
+        if (credits != null && takenCredits + value > child.contribution.credits) break;
+        taken += 1;
+        takenCredits += value;
+        used.add(code);
+      }
+      if (taken < child.contribution.courses) restricted = true;
+      if (credits != null) credits = Math.round((credits + takenCredits) * 100) / 100;
+    }
+
+    const requiredCredits = positive(node.requiredCredits);
+    const requiredCourses = positive(node.requiredCourseCount);
+    const requiredSubmodules = positive(node.requiredSubmoduleCount);
+    const limitCredits = positive(node.creditsUpperLimit);
+    const limitCourses = positive(node.courseUpperLimit);
+    const capCredits = requiredCredits || limitCredits ? Math.min(requiredCredits ?? Infinity, limitCredits ?? Infinity) : null;
+    const capCourses = requiredCourses || limitCourses ? Math.min(requiredCourses ?? Infinity, limitCourses ?? Infinity) : null;
+
+    const cappedCredits = credits != null && capCredits != null && credits > capCredits;
+    if (cappedCredits) credits = capCredits;
+    if (credits != null) credits = Math.round(credits * 100) / 100;
+    const cappedCourses = courses != null && capCourses != null && courses > capCourses;
+    if (cappedCourses) courses = capCourses;
+
+    // Prove subgroups one by one against the evidence already used; pairwise checks cannot bound N groups.
+    const independent = (rows, limit) => {
+      const excluded = new Set();
+      let count = 0;
+      for (const row of [...rows].sort((x, y) => x.codes.size - y.codes.size)) {
+        if (count >= limit) break;
+        const summary = summarize(row.node, excluded);
+        if (summary.state !== 'met') continue;
+        count += 1;
+        for (const code of summary.codes.keys()) excluded.add(code);
+      }
+      return count;
+    };
+
+    const inheritedCappedCredits = children.some(child => child.cappedCredits);
+    const inheritedCappedCourses = children.some(child => child.cappedCourses);
+    const inheritedRestricted = children.some(child => child.restricted);
+    const unproven = (restricted || inheritedRestricted)
+      && (cappedCredits || cappedCourses || inheritedCappedCredits || inheritedCappedCourses);
+
+    const metrics = [];
+    const requirement = (value, required) => {
+      const met = value == null || !listed ? null : value >= required;
+      metrics.push({ met: met === false && (hidden || !complete || unproven) ? null : met });
+    };
+    if (requiredCredits) requirement(credits, requiredCredits);
+    if (requiredCourses) requirement(courses, requiredCourses);
+
+    let submodules = null;
+    let provenSubmodules = null;
+    if (requiredSubmodules) {
+      const metChildren = children.filter(child => child.state === 'met');
+      const unsure = children.filter(child => child.state === 'unknown' || child.state === 'unavailable').length;
+      if (children.length >= requiredSubmodules) {
+        provenSubmodules = independent(metChildren, requiredSubmodules);
+        submodules = provenSubmodules;
+      }
+      metrics.push({ met: children.length < requiredSubmodules ? null
+        : metChildren.length >= requiredSubmodules ? true
+          : metChildren.length + unsure >= requiredSubmodules ? null : false });
+    } else {
+      // Without a choice quota the requirement-bearing subgroups are separate conditions, not alternatives.
+      const blocking = children.filter(child => child.required);
+      if (blocking.length) {
+        const unmet = blocking.some(child => child.state === 'open');
+        const unsure = blocking.some(child => child.state !== 'met' && child.state !== 'open');
+        metrics.push({ met: unmet ? false : unsure ? null : true });
+      }
+    }
+
+    const external = node.external === true && !listed && !codes.size && children.length === 0;
+    let state;
+    let reason;
+    if (external) {
+      state = 'unknown';
+    } else if (!metrics.length) {
+      state = 'none';
+    } else if (metrics.some(metric => metric.met === null)) {
+      state = 'unknown';
+    } else if (metrics.every(metric => metric.met === true)) {
+      state = 'met';
+    } else {
+      state = 'open';
+    }
+    // A module with no listed courses cannot attribute passed grades to its requirements.
+    if (listed) {
+      if (!complete && courses === 0) courses = null;
+      if (!complete && credits === 0 && !codes.size) credits = null;
+    }
+    if (!listed) { credits = null; courses = null; }
+
+    if (state === 'met') {
+      if (requiredSubmodules && provenSubmodules < requiredSubmodules) {
+        state = 'unknown';
+        reason = 'shared';
+      } else if (!requiredSubmodules) {
+        const blocking = children.filter(child => child.required && child.state === 'met');
+        if (blocking.length && independent(blocking, blocking.length) < blocking.length) {
+          state = 'unknown';
+          reason = 'shared';
+        }
+      }
+    }
+
+    const progress = { state, credits, courses, submodules };
+    if (reason) progress.reason = reason;
+    const summary = { node, codes, listed, hidden, state, credits, courses, submodules,
+      contribution: { credits, courses },
+      cappedCredits: cappedCredits || inheritedCappedCredits,
+      cappedCourses: cappedCourses || inheritedCappedCourses,
+      restricted: restricted || inheritedRestricted,
+      required: Boolean(requiredCredits || requiredCourses || requiredSubmodules || node.external || children.some(child => child.required)) };
+    if (!key) node.progress = progress;
+    perNode.set(key, summary);
+    return summary;
+  }
+
+  for (const module of modules) summarize(module, null);
+}
+
 export function createTrainingPlan({ withSchoolContext, readGrades, readSelectedCourses, currentEpoch }) {
   return {
     async read() {
@@ -150,7 +409,12 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
       ]);
       if (changed()) return disconnected;
       const comparable = grades?.trainTypeId === 1 && Array.isArray(grades.grades) && grades.detailsOmitted !== true;
-      if (comparable) matchCourses(plan.modules, grades, selection);
+      if (comparable) {
+        matchCourses(plan.modules, grades, selection);
+        attachProgress(plan.modules, grades);
+      } else {
+        markProgressUnavailable(plan.modules);
+      }
       return { state: 'ok', ...plan, progress: {
         state: comparable ? 'ok' : 'unavailable', passedCredits: comparable ? numeric(grades.overview?.passedCredits) : null
       } };
