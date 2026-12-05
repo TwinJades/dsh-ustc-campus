@@ -86,7 +86,7 @@
 
 热烈欢迎科大同学与开源开发者一起参与共建！如果你觉得这个工具有用，欢迎点亮 **Star** 支持。
 
-**QQ 群：`1139146562`**。欢迎进群交流使用体验、反馈问题或参与开发。项目参考 [也西书架](https://github.com/TwinJades/USTC_Study_Materials_Navigation) 的开放协作方式，欢迎在 GitHub 认领任务、提交 PR。
+**QQ 群：`1139146562`**。欢迎进群交流使用体验、反馈问题或参与开发。如果这个项目 Star 数够多的话会参考 [也西书架](https://github.com/TwinJades/USTC_Study_Materials_Navigation) 的开放协作方式，欢迎在 GitHub 认领任务、提交 PR。
 
 ## 相关文档
 
