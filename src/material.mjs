@@ -1599,6 +1599,36 @@ dialog.uc-dialog[open]::backdrop {
   text-decoration: line-through;
 }
 
+.uc-event-block[data-deadline] {
+  border-inline-start: 0;
+  background: transparent;
+  color: var(--md-sys-color-on-error-container);
+  justify-content: center;
+  padding: 0;
+}
+
+.uc-event-block[data-deadline]::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: min(var(--uc-deadline-marker), calc(100% - 2px));
+  border-block-start: 2px solid var(--md-sys-color-error);
+}
+
+.uc-event-block[data-deadline] .uc-event-title {
+  position: relative;
+  margin: 1px 0 0;
+  max-inline-size: 100%;
+  padding: 1px 4px;
+  border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-error-container);
+}
+
+.uc-event-block[data-deadline]:focus-visible {
+  outline-offset: -2px;
+  z-index: 3;
+}
+
 ${coursePalette.map((_, slot) => `
 .uc-event-block[data-course-color="${slot}"] {
   border-inline-start-color: var(--md-sys-color-course-${slot}-accent);

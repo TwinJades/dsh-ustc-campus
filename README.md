@@ -8,7 +8,7 @@
 - 「去也西书架找找这门课的资料」
 - 「数据结构马建辉和龚伟合教的班，评课怎么样？」
 
-学号登录后，教务课表、考试、已报名二课和已确认的西区／高新图书馆预约会自动同步到周历。Blackboard 只同步本学期课程的作业到「日程 → 待办」，不占用周历。线下交过的作业可手动勾销，也可在「已完成」里撤销；AI 在 Blackboard 提交并核实成功后，对应待办会自动划掉。公开活动可从「资讯」手动收藏到日程。
+学号登录后，教务课表、考试、已报名二课和已确认的西区／高新图书馆预约会自动同步到周历。Blackboard 只同步本学期作业：待办列表保留未完成作业，周历在截止时间标出 DDL，不把作业当成占用时段。待办可手动勾销，也可在「已完成」里撤销；AI 在 Blackboard 提交并核实成功后，对应待办会自动划掉。公开活动可从「资讯」手动收藏到日程。
 
 ## 核心能力速览
 
@@ -24,7 +24,7 @@
   - **西区 & 高新图书馆**：查空间分类、开放规则与实时占用，支持按时段/房号在对话中确认预约研讨室与取消（高新）。
   - **校园班车 & 资料检索**：查询东/西/南/北/中/高新/先研院/太湖路班车时刻（内置法定节假日与调休年表），以及「也西书架」公开课程资料索引。
 - **侧栏 MD3 校园工作台**：右上角可在跟随系统、浅色、深色三种主题间切换，图标显示当前模式。
-  - **日程**：北京时间周历，同一时段的课程上下叠放，重叠的其他事项排在右侧。也可导入 `.ics`、新建本地待办和便笺，或在资讯页把尚未报名的活动「收藏到日程」。
+  - **日程**：北京时间周历，同一时段的课程上下叠放，重叠的其他事项排在右侧。可导入 `.ics`、新建本地待办和便笺，或把资讯活动收藏到日程。给本地待办填写日期与一个时间，就会在周历标出截止时间；只填日期则显示在「全天」。
   - **资讯**：聚合 25 个科大官方公开资讯源并融合青春科大报名中二课，支持按活动/通知/分类/来源筛选、分页浏览与自定义 `https://` RSS/JSON 订阅。
     「刷新」会同步报名中二课；有可信人数才显示剩余名额，未取得人数只显示已知上限，系列活动以各子场次为准。页顶标明缓存更新时间，报名仍以校方校验为准。
   - **校务**：班车和个人学业在左，近期考试在右侧独立滚动，常用网站另列。培养方案直接读取本人教务方案；主模块和子模块收起时也能查看按课号核对的进度，认定结果以教务审核为准。
@@ -34,11 +34,13 @@
 
 点击截图查看原图。
 
-| 对话功能介绍 | 查询当天活动 | 二课报名与取消 |
-| :---: | :---: | :---: |
-| [![在 DeepSeek Harness 对话中介绍校园插件能办的事](docs/campus-chat-overview.png)](docs/campus-chat-overview.png) | [![询问今天上午有什么活动：对话汇总已报名二课的时间、地点和提醒](docs/campus-chat-today.png)](docs/campus-chat-today.png) | [![二课对话结果：大研宣介会第一场报名成功，第二场已取消](docs/campus-chat-youth.png)](docs/campus-chat-youth.png) |
-| **日程** | **资讯** | **校务** |
-| [![校园周历：作者的个人课表、待办与作业提交记录已遮盖](docs/campus-schedule-redacted.png)](docs/campus-schedule-redacted.png) | [![校园资讯页：活动、通知、二课报名人数与剩余名额](docs/campus-feed.png)](docs/campus-feed.png) | [![校务页：左侧班车与个人学业，右侧近期考试，下方常用网站](docs/campus-services.png)](docs/campus-services.png) |
+| 对话功能介绍 | 查询当天活动 |
+| :---: | :---: |
+| [![在 DeepSeek Harness 对话中介绍校园插件能办的事](docs/campus-chat-overview.png)](docs/campus-chat-overview.png) | [![询问今天上午有什么活动：对话汇总已报名二课的时间、地点和提醒](docs/campus-chat-today.png)](docs/campus-chat-today.png) |
+| **二课报名与取消** | **日程（Demo 数据）** |
+| [![二课对话结果：大研宣介会第一场报名成功，第二场已取消](docs/campus-chat-youth.png)](docs/campus-chat-youth.png) | [![校园周历演示：虚构课程、叠课、示例待办及截止时间，不含个人课表和真实作业](docs/campus-schedule-redacted.png)](docs/campus-schedule-redacted.png) |
+| **资讯** | **校务** |
+| [![校园资讯页：活动、通知、二课报名人数与剩余名额](docs/campus-feed.png)](docs/campus-feed.png) | [![校务页：左侧班车与个人学业，右侧近期考试，下方常用网站](docs/campus-services.png)](docs/campus-services.png) |
 
 ## 安装与卸载
 
@@ -84,7 +86,7 @@
 
 热烈欢迎科大同学与开源开发者一起参与共建！如果你觉得这个工具有用，欢迎点亮 **Star** 支持。
 
-如果大家反响不错（Stars 达到一定规模），我们会建立 **QQ 群** 组织开发团队，并仿照 **[也西书架（TwinJades/USTC_Study_Materials_Navigation）](https://github.com/TwinJades/USTC_Study_Materials_Navigation)** 的开放协作工作流（看板认领、分支 PR 审核、公开致谢）持续迭代打磨。
+**QQ 群：`1139146562`**。欢迎进群交流使用体验、反馈问题或参与开发。项目参考 [也西书架](https://github.com/TwinJades/USTC_Study_Materials_Navigation) 的开放协作方式，欢迎在 GitHub 认领任务、提交 PR。
 
 ## 相关文档
 

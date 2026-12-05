@@ -5,14 +5,28 @@ const TARGET_POINTS = 24;
 
 export const COURSE_COLOR_SLOTS = 8;
 
-export function layoutWeek(weekUtc, entries) {
+export function layoutWeek(weekUtc, entries, assignments = []) {
   const first = weekUtc - 8 * HOUR * MINUTE;
   let start = 8 * HOUR, end = 22 * HOUR;
+  const deadlines = Array.from({ length: 7 }, () => []);
+  for (const assignment of assignments) {
+    if (assignment.done || typeof assignment.dueAt !== 'string') continue;
+    const due = Date.parse(assignment.dueAt);
+    const index = Math.floor((due - first) / DAY);
+    if (!Number.isInteger(index) || index < 0 || index >= 7) continue;
+    deadlines[index].push({ item: assignment, point: (due - first - index * DAY) / MINUTE });
+  }
+  function deadlineBlock(item, point) {
+    const from = Math.min(point, 24 * HOUR - TARGET_POINTS);
+    start = Math.min(start, Math.floor(from / HOUR) * HOUR);
+    return { item, point, from, through: point };
+  }
   const days = Array.from({ length: 7 }, (_, index) => {
     const midnight = first + index * DAY, next = midnight + DAY;
     const date = new Date(weekUtc + index * DAY).toISOString().slice(0,10);
     const day = { date, untimed: [], timed: [] };
     for (const item of entries) {
+      if (item.kind === 'task' && item.done && (item.allDay || item.start == null || !(item.end > item.start))) continue;
       if (item.start == null) {
         if (item.date === date) day.untimed.push(item);
         continue;
@@ -20,12 +34,17 @@ export function layoutWeek(weekUtc, entries) {
       const finish = item.end > item.start ? item.end : item.start + 1;
       if (item.start >= next || finish <= midnight) continue;
       if (item.allDay) { day.untimed.push(item); continue; }
+      if (item.kind === 'task' && !(item.end > item.start)) {
+        if (item.start >= midnight) day.timed.push(deadlineBlock(item, (item.start - midnight) / MINUTE));
+        continue;
+      }
       const from = (Math.max(midnight, item.start) - midnight) / MINUTE;
       const through = (Math.min(next, finish) - midnight) / MINUTE;
       start = Math.min(start, Math.floor(from / HOUR) * HOUR);
       end = Math.max(end, Math.ceil(through / HOUR) * HOUR);
       day.timed.push({ item, from, through });
     }
+    for (const { item, point } of deadlines[index]) day.timed.push(deadlineBlock(item, point));
     day.timed = arrangeDay(day.timed, date);
     for (const block of day.timed) {
       end = Math.max(end, Math.ceil(block.visualEnd / HOUR) * HOUR);
@@ -111,9 +130,9 @@ function arrangeDay(blocks, date) {
   }
   for (const block of blocks) {
     if (stacked.has(block)) continue;
-    // Extend point markers only; real adjacent intervals must not overlap.
-    block.visualEnd = block.item.end > block.item.start
-      ? block.through : Math.min(24 * HOUR, block.from + TARGET_POINTS);
+    // Deadline hit targets stay usable at midnight without moving the point itself.
+    block.visualEnd = block.point !== undefined ? block.from + TARGET_POINTS
+      : block.item.end > block.item.start ? block.through : Math.min(24 * HOUR, block.from + TARGET_POINTS);
     units.push(block);
   }
   units.sort((a, b) => a.from - b.from || b.through - a.through || compareText(unitKey(a), unitKey(b)));

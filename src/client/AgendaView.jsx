@@ -42,6 +42,12 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
 
 function formatWhen(item) {
   if (!item) return '';
+  if (item.kind === 'assignment') return item.time ? `${item.time} 截止` : '截止时间未知';
+  if (item.kind === 'task' && item.date) {
+    if (item.allDay) return '当天截止（未指定时间）';
+    if (item.start != null && !(item.end > item.start)) return `${shClock(item.start)} 截止`;
+    if (item.start == null && item.startTime && !item.endTime) return `${item.startTime} 截止`;
+  }
   if (item.allDay) return '全天';
   if (item.start == null) {
     if (item.time) return item.time;
@@ -319,8 +325,8 @@ export function AgendaView({
   const todayIso = shIsoDate(Date.now());
   const currentMonday = mondayOf();
   const weekLayout = useMemo(
-    () => layoutWeek(week, agenda?.entries ?? []),
-    [week, agenda?.entries]
+    () => layoutWeek(week, agenda?.entries ?? [], agenda?.assignments?.open ?? []),
+    [week, agenda?.entries, agenda?.assignments?.open]
   );
 
   // Course identity -> palette slot survives week switches and is cleared when
@@ -355,8 +361,11 @@ export function AgendaView({
   );
 
   const openTasks = useMemo(
-    () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'task'),
-    [agenda?.unscheduled]
+    () => [
+      ...(agenda?.entries ?? []).filter((x) => x.kind === 'task'),
+      ...(agenda?.unscheduled ?? []).filter((x) => x.kind === 'task')
+    ],
+    [agenda?.entries, agenda?.unscheduled]
   );
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
@@ -626,6 +635,7 @@ export function AgendaView({
                           onClick={() => setDetailTarget({ item, date: itemDate })}
                         >
                           <span className="uc-event-title">{item.title}</span>
+                          {item.kind === 'task' && !item.done ? <span className="uc-event-meta">当天截止</span> : null}
                         </button>
                       );
                     })}
@@ -732,8 +742,10 @@ export function AgendaView({
                         );
                       }
                       const item = block.item;
-                      const itemDate = item.start == null ? item.date : shIsoDate(item.start);
-                      const clock = shClock(item.start);
+                      const itemDate = item.date ?? shIsoDate(item.start);
+                      const clock = item.kind === 'assignment' ? item.time : shClock(item.start);
+                      const deadline = block.point !== undefined;
+                      const itemLabel = deadline ? `${clock} 截止 · ${item.title}` : item.title;
                       return (
                         <button
                           key={`${item.id}-${block.from}`}
@@ -742,17 +754,20 @@ export function AgendaView({
                           data-kind={item.kind}
                           data-done={item.done ? 'true' : undefined}
                           data-course-color={courseColor(item)}
-                          title={[item.title, clock, item.location].filter(Boolean).join(' · ')}
-                          style={{ ...geometry, height: block.visualEnd - block.from }}
+                          data-deadline={deadline || undefined}
+                          aria-label={deadline ? [itemLabel, itemDate, item.courseTitle].filter(Boolean).join(' · ') : undefined}
+                          title={[itemLabel, deadline ? item.courseTitle : clock, item.location].filter(Boolean).join(' · ')}
+                          style={{ ...geometry, height: block.visualEnd - block.from,
+                            ...(deadline && { '--uc-deadline-marker': `${block.point - block.from}px` }) }}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDetailTarget({ item, date: itemDate });
                           }}
                         >
-                          <span className="uc-event-title">{item.title}</span>
-                          <span className="uc-event-meta uc-tabular">
+                          <span className="uc-event-title">{itemLabel}</span>
+                          {!deadline ? <span className="uc-event-meta uc-tabular">
                             {[clock, item.location].filter(Boolean).join(' · ')}
-                          </span>
+                          </span> : null}
                         </button>
                       );
                     })}
@@ -765,7 +780,7 @@ export function AgendaView({
 
         {/* Right Supporting Pane: Unscheduled Tasks + Keep Notes */}
         <aside className={`uc-side-stack ${narrowPane !== 'side' ? 'uc-pane--hidden-narrow' : ''}`.trim()}>
-          <section className="uc-surface-card" aria-label="未排期待办">
+          <section className="uc-surface-card" aria-label="待办事项">
             <div className="uc-pane-header">
               <h2>
                 <TaskCheckIcon size={18} />
@@ -828,9 +843,9 @@ export function AgendaView({
                       >
                         {item.title}
                       </button>
-                      {item.notes ? (
+                      {item.date || item.notes ? (
                         <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
-                          {item.notes}
+                          {[item.date && `${item.date} · ${formatWhen(item)}`, item.notes].filter(Boolean).join(' · ')}
                         </div>
                       ) : null}
                     </div>
@@ -1228,7 +1243,7 @@ function ItemEditorDialog({ state, onClose, onSaved }) {
             />
           </label>
           <label className="uc-field">
-            <span className="uc-field-label">开始时间</span>
+            <span className="uc-field-label">{form.kind === 'task' ? '时间（只填此项时为截止）' : '开始时间'}</span>
             <input
               type="time"
               className="uc-input"

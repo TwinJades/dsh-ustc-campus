@@ -48,6 +48,27 @@ test('zero-length timed items stay inside their Beijing day', () => {
 
 const course = (title, date, from, to, extra = {}) => ({ ...event(title, date, from, to), kind: 'course', ...extra });
 
+test('open Blackboard and local deadlines are readable point markers in the selected Beijing week', () => {
+  const day = '2026-11-30';
+  const due = (id, dueAt, extra) => ({ id, kind: 'assignment', dueAt, ...extra });
+  const endOfWeek = due('last', '2026-12-06T23:59:00+08:00');
+  const completed = due('complete', `${day}T10:00:00+08:00`, { done: true });
+  const overlapping = due('bb', `${day}T02:00:00Z`);
+  const local = { ...event('Local', day, '13:15', '13:15'), kind: 'task', id: 'local' };
+  const dayOnly = { ...event('Day only', day, '00:00', '00:00'), allDay: true, kind: 'task' };
+  const entries = [course('Class', day, '09:45', '11:20'), local, dayOnly, { ...local, id: 'done', done: true }, { ...dayOnly, done: true }];
+  const assignments = [endOfWeek, completed, overlapping, due('bad', 'invalid'), due('next', '2026-12-07T00:00:00+08:00')];
+  const result = layoutWeek(week, entries, assignments);
+  assert.deepEqual(result.days[0].untimed, [dayOnly]);
+  assert.deepEqual(result.days[0].timed.map(({ item, point, from, through, lane, lanes }) => [item.id, point, from, through, lane, lanes]), [
+    [undefined, undefined, 585, 680, 0, 2], ['bb', 600, 600, 600, 1, 2], ['local', 795, 795, 795, 0, 1]
+  ]);
+  assert.deepEqual(result.days[6].timed.map(({ item, point, from, visualEnd }) => [item.id, point, from, visualEnd]), [['last', 1439, 1416, 1440]]);
+  assert.equal(result.end, 1440);
+  const next = layoutWeek(week + 7*86_400_000, entries, assignments);
+  assert.deepEqual(next.days[0].timed.map(({ item, point }) => [item.id, point]), [['next', 0]]);
+});
+
 test('exact-same-time courses stack in one frame and keep events in a right-hand lane', () => {
   const morning = course('A课程', '2026-11-30', '09:45', '11:20');
   const parallel = course('B课程', '2026-11-30', '09:45', '11:20', { location: '另一间教室' });
