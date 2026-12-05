@@ -912,6 +912,7 @@ test('one printed schedule captures separate weeks and preserves unmapped-date w
   const school = createSchool({ dir: tempDir(t), launcher });
   t.after(() => school.close());
   const snapshot = await school.semesterAgenda();
+  assert.equal(snapshot.semesterName, '2026 秋');
   const slice = date => school.sliceAgenda(snapshot, { from: date, through: date });
   assert.deepEqual(slice('2026-09-11').entries.map(row => row.title), ['秘密课程甲']);
   assert.deepEqual(slice('2026-09-16').entries.map(row => row.title), ['秘密课程乙']);

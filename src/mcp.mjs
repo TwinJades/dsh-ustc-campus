@@ -27,6 +27,7 @@ import { openCampus } from './state.mjs';
 import { FEED_CATEGORIES, FEED_SOURCES } from './feed.mjs';
 import { TOPIC_IDS } from './recommender.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 
 const SERVER_NAME = 'dsh-ustc-campus-mcp';
@@ -72,6 +73,7 @@ const CALENDAR_MESSAGES = Object.freeze({
 });
 
 let campus;
+let icourse;
 
 function getCampus() {
   if (campus) return campus;
@@ -82,6 +84,11 @@ function getCampus() {
   mkdirSync(dir, { recursive: true });
   campus = openCampus(dir);
   return campus;
+}
+
+function getICourse() {
+  if (!icourse) icourse = createICourse();
+  return icourse;
 }
 
 function closeCampus() {
@@ -281,7 +288,24 @@ const examLink = officialLink('打开教务考试安排核对','https://jw.ustc.
 const bbPortal = bbResultLink();
 const shuttleLink = officialLink('打开学校班车时刻表','https://weixine.ustc.edu.cn/ustcqy/mobile/busTimetable');
 
+function feedEnrollment(value) {
+  if (!value || typeof value !== 'object' || typeof value.state !== 'string') return null;
+  return {
+    state: value.state,
+    ...(value.series === true ? { series: true } : {}),
+    ...(value.unlimited === true ? { unlimited: true } : {}),
+    ...(Number.isSafeInteger(value.capacity) ? { capacity: value.capacity } : {}),
+    ...(Number.isSafeInteger(value.enrolledCount) ? { enrolledCount: value.enrolledCount } : {}),
+    ...(Number.isSafeInteger(value.remainingSlots) ? { remainingSlots: value.remainingSlots } : {}),
+    ...(typeof value.ratio === 'string' ? { ratio: value.ratio } : {}),
+    ...(value.full === true ? { full: true } : {}),
+    ...(Number.isFinite(value.verifiedAt) ? { verifiedAt: value.verifiedAt } : {}),
+    ...(typeof value.note === 'string' ? { note: value.note } : {})
+  };
+}
+
 function feedItem(item) {
+  const enrollment = feedEnrollment(item.enrollment);
   return {
     id: item.id,
     source: item.source,
@@ -298,8 +322,7 @@ function feedItem(item) {
     reason: item.reason ?? '',
     past: item.past === true,
     ...(item.organizer ? { organizer: item.organizer } : {}),
-    ...(item.enrollmentRatio ? { enrollmentRatio: item.enrollmentRatio } : {}),
-    ...(item.remainingSlots !== undefined && item.remainingSlots !== null ? { remainingSlots: item.remainingSlots } : {}),
+    ...(enrollment ? { enrollment } : {}),
     ...(item.hours !== undefined && item.hours !== null ? { hours: item.hours } : {}),
     ...(item.youthItemId ? { youthItemId: item.youthItemId } : {}),
     ...(item.registered !== undefined && item.registered !== null ? { registered: item.registered } : {}),
@@ -847,7 +870,7 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间。',{
+    addHostTool('youth_list_activities','youth-activities','查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限（enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自上游列表缓存，可能不是实时数据。',{
       mode:z.enum(['enrolling','ended','enrolled']).optional().describe('查询范围，默认 enrolling'),
       keyword:z.string().max(100).optional().describe('按活动名称关键词筛选'),
       page:z.number().int().min(1).max(50).optional(),
@@ -870,7 +893,7 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执。若该作业已交过需传 resubmit: true；已过截止时间需传 allowLate: true。',{
+    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执；核对为已提交后，校园日程里同一条 Blackboard 待办会自动划掉，无需再提示用户手动标记。若该作业已交过需传 resubmit: true；已过截止时间需传 allowLate: true。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -887,7 +910,7 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。',
+        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含上游列表缓存的报名人数、人数上限与余量，可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
       inputSchema: {
         scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
         query: z
@@ -959,6 +982,52 @@ function registerTools(server) {
         return textResult(result);
       } catch {
         return errorResult('公开资讯或资料暂时无法查询，请稍后重试。');
+      }
+    }
+  );
+
+  server.registerTool(
+    'course_reviews',
+    {
+      title: '评课社区课程与点评',
+      description:
+        '匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。',
+      inputSchema: z.strictObject({
+        query: z.string().trim().min(1).max(150).optional().describe('课程名或课程号；与 courseId 二选一'),
+        teachers: z
+          .array(z.string().trim().min(1).max(40))
+          .max(5)
+          .optional()
+          .describe('教师姓名筛选（可多位，要求同时授课）'),
+        courseId: z.number().int().positive().max(100_000_000).optional().describe('评课社区课程 ID，传入后直接读取该课程详情'),
+        limit: z.number().int().min(1).max(8).optional().describe('搜索最多返回的候选课程数，默认 5'),
+        reviewLimit: z.number().int().min(1).max(10).optional().describe('详情中最多返回的公开点评条数，默认 3'),
+        excerptChars: z.number().int().min(80).max(1_000).optional().describe('每条点评摘录的最大字符数，默认 320')
+      }),
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: true,
+        idempotentHint: true
+      }
+    },
+    async ({ query, teachers, courseId, limit, reviewLimit, excerptChars }) => {
+      if (!courseId && !(typeof query === 'string' && query.trim())) {
+        return errorResult('请提供课程名/课程号，或评课社区课程 ID。');
+      }
+      try {
+        const result = await getICourse().lookup({
+          query,
+          teachers,
+          courseId,
+          limit,
+          reviewLimit,
+          excerptChars
+        });
+        if (result.state === 'invalid') return errorResult(result.message);
+        const source = result.source && clickableUrl(result.source.url) ? result.source : null;
+        return textResult(result, source);
+      } catch {
+        return errorResult('评课社区暂时无法查询，请稍后重试。');
       }
     }
   );

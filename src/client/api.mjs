@@ -7,7 +7,7 @@ export const INTERESTS_STORAGE_KEY = 'ustc-campus.interests';
 export const KIND_LABELS = Object.freeze({
   course: '课程',
   exam: '考试',
-  deadline: '作业截止',
+  assignment: 'Blackboard 作业',
   event: '活动',
   reservation: '图书馆预约',
   task: '待办',

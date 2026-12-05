@@ -13,14 +13,6 @@ export function layoutWeek(weekUtc, entries) {
         if (item.date === date) day.untimed.push(item);
         continue;
       }
-      if (item.kind === 'deadline') {
-        if (item.start < midnight || item.start >= next) continue;
-        const point = (item.start - midnight) / MINUTE;
-        const from = Math.min(point, 24 * HOUR - POINT_TARGET);
-        start = Math.min(start, Math.floor(from / HOUR) * HOUR);
-        day.timed.push({ item, from, through: point, point });
-        continue;
-      }
       const finish = Math.max(item.end ?? item.start, item.start + 1);
       if (item.start >= next || finish <= midnight) continue;
       if (item.allDay) { day.untimed.push(item); continue; }

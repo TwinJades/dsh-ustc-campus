@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { campusApi } from './api.mjs';
 import { AccountIcon, RefreshIcon } from './icons.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
@@ -42,8 +42,8 @@ export function AccountStatusPill({ schoolStatus, onClick }) {
       type="button"
       className={`uc-account-pill ${variantClass}`.trim()}
       onClick={onClick}
-      aria-label={`学校账号：${meta.label}`}
-      title={meta.needsMfa ? '学校账号：需要本人验证' : `学校账号：${meta.label}`}
+      aria-label={`学号登录：${meta.label}`}
+      title={`学号登录：${meta.label}`}
     >
       <span className={dotClass} aria-hidden="true" />
       <AccountIcon size={16} />
@@ -66,6 +66,8 @@ export function SchoolAccountDialog({
   const [busy, setBusy] = useState(false);
   const [credMessage, setCredMessage] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
+  const [editing, setEditing] = useState(false);
+  const formId = useId();
 
   const meta = describeSchoolStatus(schoolStatus);
 
@@ -82,12 +84,14 @@ export function SchoolAccountDialog({
 
   useEffect(() => {
     if (!open) {
+      setEditing(false);
       setUsername('');
       setPassword('');
       setStatusMessage('');
       setCredMessage('');
       return;
     }
+    setCredStatus(null);
     void loadCredStatus();
   }, [open]);
 
@@ -133,9 +137,10 @@ export function SchoolAccountDialog({
       const res = await campusApi('school-credentials-save', payload);
       setCredStatus(res);
       if (res.enabled) {
+        setEditing(false);
         await signIn(false);
       } else if (res.available && !res.requiresLogout) {
-        setCredMessage('没有保存凭据，请检查账号和密码后再试。');
+        setCredMessage('没有保存凭据，请检查学号和密码后再试。');
       }
     } catch (err) {
       setCredMessage(err.message);
@@ -165,7 +170,7 @@ export function SchoolAccountDialog({
       onStatusUpdate?.(res);
       setStatusMessage(
         res.credentialsRemoved && res.cookiesCleared
-          ? '已清除本机保存的账号凭据和学校登录 Cookie。'
+          ? '已清除本机保存的凭据和学校登录 Cookie。'
           : '登录已停用，但凭据或 Cookie 未完全清理，请先重试退出再卸载。'
       );
       await loadCredStatus();
@@ -186,7 +191,7 @@ export function SchoolAccountDialog({
 
   const credNote = credMessage || (credStatus
     ? credStatus.requiresLogout
-      ? '更换账号前，请先退出当前学校账号。'
+      ? '要更换保存的学号，请先退出登录。'
       : !credStatus.available
         ? '现在无法访问 Windows 凭据管理器。'
         : credStatus.enabled
@@ -195,36 +200,24 @@ export function SchoolAccountDialog({
             ? '已保存，自动登录已暂停。'
             : '尚未保存凭据。'
     : '正在读取凭据状态…');
+  const showForm = credStatus?.available && !credStatus.requiresLogout && (!credStatus.saved || editing);
+  const canLogOut = ['connected', 'expired', 'pending'].includes(schoolStatus?.state) || credStatus?.requiresLogout;
 
   return (
     <MdDialog
       open={open}
       onClose={onClose}
-      title="学校账号与登录"
-      footer={(
-        <>
-          <MdButton
-            variant="text"
-            disabled={busy}
-            onClick={handleLogout}
-            style={{ marginInlineEnd: 'auto', color: 'var(--md-sys-color-error)' }}
-          >
-            退出此插件的学校账号
-          </MdButton>
-          <MdButton variant="tonal" onClick={onClose}>
-            关闭
-          </MdButton>
-        </>
-      )}
+      title="学号登录"
+      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
         学校浏览器平时在后台静默运行，仅遇到二次验证或手动登录时才弹出学校窗口。密码仅保存在本机 Windows 凭据管理器。
       </p>
 
       {/* Current Status Card */}
-      <div className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div className="uc-surface-card uc-account-section">
+        <div className="uc-account-row uc-account-row--spread">
+          <div className="uc-account-row">
             <MdBadge tone={meta.tone}>{meta.label}</MdBadge>
             {schoolStatus?.state === 'connected' && Number.isInteger(schoolStatus?.count) ? (
               <span className="uc-tabular uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
@@ -257,9 +250,9 @@ export function SchoolAccountDialog({
       </div>
 
       {/* Credential Form */}
-      <div className="uc-surface-card--outlined uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>统一身份认证自动登录</strong>
+      <div className="uc-surface-card uc-surface-card--outlined uc-account-section">
+        <div className="uc-account-row uc-account-row--spread">
+          <strong>自动登录</strong>
           <SafeLink href="https://jw.ustc.edu.cn/for-std/course-table">官方课表页</SafeLink>
         </div>
 
@@ -267,10 +260,10 @@ export function SchoolAccountDialog({
           {credNote}
         </div>
 
-        {credStatus && credStatus.available && !credStatus.requiresLogout ? (
-          <form onSubmit={handleSaveCredentials} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {showForm ? (
+          <form id={formId} method="post" onSubmit={handleSaveCredentials} className="uc-account-fields">
             <label className="uc-field">
-              <span className="uc-field-label">学校账号（学号 / 邮箱）</span>
+              <span className="uc-field-label">学号</span>
               <input
                 className="uc-input"
                 name="username"
@@ -297,30 +290,50 @@ export function SchoolAccountDialog({
                 onChange={(e) => setPassword(e.target.value)}
               />
             </label>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <MdButton type="submit" variant="filled" disabled={busy}>
-                保存并自动登录
-              </MdButton>
-            </div>
           </form>
         ) : null}
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {credStatus?.enabled ? (
-            <MdButton variant="tonal" size="sm" disabled={busy} onClick={() => signIn(false)}>
+        <div className="uc-account-row" aria-label="登录方式" role="group">
+          {showForm ? (
+            <MdButton type="submit" form={formId} variant={meta.needsMfa ? 'tonal' : 'filled'} disabled={busy}>
+              保存并自动登录
+            </MdButton>
+          ) : credStatus?.enabled ? (
+            <MdButton variant={meta.needsMfa ? 'tonal' : 'filled'} disabled={busy} onClick={() => signIn(false)}>
               后台重新登录
             </MdButton>
           ) : null}
-          <MdButton variant="outlined" size="sm" disabled={busy} onClick={() => signIn(true)}>
-            在学校网页手动登录
-          </MdButton>
-          {credStatus?.saved ? (
-            <MdButton variant="text" size="sm" disabled={busy} onClick={handleForgetCredentials}>
-              删除已保存凭据
+          {!meta.needsMfa ? (
+            <MdButton variant="outlined" disabled={busy} onClick={() => signIn(true)}>
+              网页手动登录
+            </MdButton>
+          ) : null}
+          {credStatus?.saved && !credStatus.requiresLogout ? (
+            <MdButton variant="text" disabled={busy} onClick={() => {
+              setUsername('');
+              setPassword('');
+              setEditing(!editing);
+            }} aria-expanded={Boolean(showForm)}>
+              {editing ? '取消更换' : '更换凭据'}
             </MdButton>
           ) : null}
         </div>
       </div>
+
+      {credStatus?.saved || canLogOut ? (
+        <div className="uc-account-row uc-account-management" aria-label="凭据和会话管理" role="group">
+          {credStatus?.saved ? (
+            <MdButton variant="text" disabled={busy} onClick={handleForgetCredentials}>
+              删除已保存凭据
+            </MdButton>
+          ) : null}
+          {canLogOut ? (
+            <MdButton variant="text" className="uc-account-danger" disabled={busy} onClick={handleLogout}>
+              退出登录
+            </MdButton>
+          ) : null}
+        </div>
+      ) : null}
     </MdDialog>
   );
 }

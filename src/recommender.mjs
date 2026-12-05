@@ -378,6 +378,31 @@ export function extractItemFeatures(item, sourceMeta = null, nowMs = Date.now())
   };
 }
 
+/** Say only what the feed knows: list counts are cached, never live. */
+function enrollmentLabel(item) {
+  const enrollment = item?.enrollment;
+  if (!enrollment || typeof enrollment !== 'object') return null;
+  if (enrollment.series === true) return '名额看子场次';
+  const unlimited = enrollment.unlimited === true || enrollment.capacity === 0;
+  const capacity = Number.isSafeInteger(enrollment.capacity) && enrollment.capacity > 0
+    ? enrollment.capacity
+    : null;
+  const enrolled = Number.isSafeInteger(enrollment.enrolledCount) && enrollment.enrolledCount >= 0
+    ? enrollment.enrolledCount
+    : null;
+  const remaining = Number.isSafeInteger(enrollment.remainingSlots) && enrollment.remainingSlots >= 0
+    ? enrollment.remainingSlots
+    : null;
+  if (unlimited) return enrolled === null ? '名额不限' : `名额不限，已报名 ${enrolled}`;
+  if (capacity === null && enrolled === null && remaining === null) return null;
+  const parts = [];
+  if (enrolled !== null && capacity !== null) parts.push(`已报名 ${enrolled}/${capacity}`);
+  else if (enrolled !== null) parts.push(`已报名 ${enrolled}`);
+  else if (capacity !== null) parts.push(`限额 ${capacity}`);
+  if (remaining !== null) parts.push(remaining === 0 ? '已满' : `余 ${remaining}`);
+  return parts.join('，');
+}
+
 /** Build a zero-click cold-start user context profile from courses, saved events, and explicit query interests. */
 export function buildUserContextProfile(context = {}) {
   const courseTitles = Array.isArray(context?.courseTitles) ? context.courseTitles : [];
@@ -1008,10 +1033,10 @@ export function createRecommender(options = {}) {
       const isActivity = item.intent === 'activity' || feat.kind === 'event' || item.source === 'youth-enrolling';
       if (isActivity && !(feat.kind === 'event' && item.past)) {
         rawScore += 0.12;
-        if (item.requiresRegistration && item.remainingSlots !== 0 && item.registered !== true) {
+        if (item.requiresRegistration && item.registered !== true && item.enrollment?.full !== true) {
           rawScore += 0.06;
         }
-        if (item.source === 'youth-enrolling' && (item.registered === true || item.remainingSlots === 0)) {
+        if (item.source === 'youth-enrolling' && item.registered === true) {
           rawScore -= 0.08;
         }
       } else if (
@@ -1230,7 +1255,8 @@ export function createRecommender(options = {}) {
       reasons.push('近期重要通知');
     }
     if (item.source === 'youth-enrolling') {
-      reasons.push(item.enrollmentRatio ? `二课报名中（${item.enrollmentRatio}）` : '二课报名中');
+      const quota = enrollmentLabel(item);
+      reasons.push(quota ? `二课报名中（${quota}）` : '二课报名中');
     } else if (item.requiresRegistration && item.intent === 'activity') {
       reasons.push('需报名');
     }

@@ -1198,6 +1198,39 @@ dialog.uc-dialog[open]::backdrop {
   flex: none;
 }
 
+.uc-account-section,
+.uc-account-fields {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.uc-account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.uc-account-row--spread {
+  justify-content: space-between;
+}
+
+.uc-account-management {
+  padding-top: 12px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.uc-account-management .uc-account-danger {
+  color: var(--md-sys-color-error);
+}
+
+@media (pointer: coarse) {
+  .uc-account-row > .uc-btn {
+    min-block-size: 48px;
+  }
+}
+
 /* ==========================================================================
    Menu & Snackbar
    ========================================================================== */
@@ -1530,40 +1563,6 @@ dialog.uc-dialog[open]::backdrop {
   background: var(--md-sys-color-tertiary-container);
   color: var(--md-sys-color-on-tertiary-container);
   border-inline-start-color: var(--md-sys-color-tertiary);
-}
-
-.uc-event-block[data-kind="deadline"] {
-  --uc-point-color: var(--md-sys-color-error);
-  border-inline-start: 0;
-  background: transparent;
-  color: var(--md-sys-color-on-error-container);
-  justify-content: center;
-  min-inline-size: 24px;
-  padding: 0;
-}
-
-.uc-event-block[data-kind="deadline"]::before {
-  content: '';
-  position: absolute;
-  inset-inline: 0;
-  top: min(var(--uc-deadline-marker), calc(100% - 2px));
-  border-block-start: 2px solid var(--uc-point-color);
-}
-
-.uc-event-block[data-kind="deadline"] .uc-event-title {
-  z-index: 1;
-  align-self: flex-start;
-  max-inline-size: 100%;
-  box-sizing: border-box;
-  padding: 1px 3px;
-  border-radius: var(--md-sys-shape-corner-extra-small);
-  background: var(--md-sys-color-error-container);
-}
-
-.uc-event-block[data-kind="deadline"]:focus-visible {
-  outline: 2px solid var(--uc-point-color);
-  outline-offset: -2px;
-  z-index: 3;
 }
 
 .uc-event-block[data-kind="reservation"],
@@ -2066,8 +2065,8 @@ dialog.uc-dialog[open]::backdrop {
 
 .uc-quick-links {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 212px), 1fr));
+  gap: 12px;
 }
 
 .uc-quick-link-card {
@@ -2075,38 +2074,132 @@ dialog.uc-dialog[open]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
+  min-block-size: 72px;
+  padding: 12px 16px;
+  border: 0;
   border-radius: var(--md-sys-shape-corner-medium);
-  background: var(--md-sys-color-surface-container-lowest);
+  background: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface);
   text-decoration: none;
-  box-shadow: var(--uc-shadow-sm);
-  transition:
-    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
-    transform var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-standard);
+  transition: background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
 }
 
-.uc-quick-link-card:hover {
-  background: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
-  transform: translateY(-1px);
+.uc-quick-link-card:is(:hover, :focus-visible, :active) {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, var(--md-sys-color-surface-container-highest));
 }
 
-.uc-quick-link-card--action {
-  appearance: none;
-  border: 0;
+button.uc-quick-link-card {
   font: inherit;
   text-align: start;
   cursor: pointer;
   width: 100%;
 }
 
-.uc-quick-card-head {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
+.uc-quick-link-card > svg {
+  flex: none;
+}
+
+.uc-quick-link-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.uc-quick-link-title {
   font-size: var(--md-sys-typescale-title-small-size);
+  font-weight: 600;
+}
+
+.uc-quick-link-desc {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.uc-service-shortcuts {
+  display: grid;
+  gap: 16px;
+}
+
+.uc-quick-links--personal {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+}
+
+.uc-plan-loading {
+  width: 100%;
+  height: 4px;
+  accent-color: var(--md-sys-color-primary);
+}
+
+.uc-plan-summary {
+  display: grid;
+  gap: 8px;
+}
+
+.uc-plan-modules {
+  display: grid;
+  gap: 8px;
+}
+
+.uc-plan-module {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.uc-plan-module > summary {
+  padding: 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.uc-plan-module > summary > span {
+  margin-inline-start: 8px;
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: 1.5;
+}
+
+.uc-plan-requirement {
+  font-variant-numeric: tabular-nums;
+}
+
+.uc-plan-module-body > .uc-plan-module {
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.uc-plan-module-body {
+  display: grid;
+  gap: 8px;
+  padding: 0 12px 10px;
+}
+
+.uc-plan-module-body > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.uc-plan-courses {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.uc-plan-courses > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.uc-plan-courses > li + li {
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.uc-plan-courses .uc-muted {
+  font-size: var(--md-sys-typescale-body-small-size);
 }
 
 .uc-exams-grid {

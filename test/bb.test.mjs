@@ -635,16 +635,26 @@ test('listAssignments prioritizes date/time deadline lines over generic closing 
   assert.match(unchecked.assignments[0].dueText[1], /完成时间/);
 });
 
-test('BB agenda keeps exact deadlines from the catalog and read-only detail, not date-only text or opening times', async () => {
+test('BB agenda reports exact todo deadlines and only confirmed submissions as submitted', async () => {
   const html = (text, status = 200) => ({ status: () => status, headers: () => ({ 'content-type': 'text/html' }), text: async () => text });
   const reviewPaths = [];
   const item = (id, title, text) => `<li><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${id}&mode=view">${title}</a><p>${text}</p></li>`;
+  const form = (id, due, draft = false) => `<h1 id="pageTitleHeader">上载作业</h1>
+    <div id="contentPanel">截止日期 ${due} 满分 100
+    <form id="uploadAssignmentFormId" action="/webapps/assignment/uploadAssignment?action=submit" method="post" enctype="multipart/form-data">
+      <input name="course_id" value="${COURSE}" type="hidden">
+      <input name="content_id" value="${id}" type="hidden">
+      <input name="attempt_id" value="" type="hidden">
+      ${draft ? '<textarea>未提交草稿</textarea>' : ''}
+      <input id="newFile_chooseLocalFile" type="file" multiple>
+      <input name="bottom_提交" value="提交" type="submit">
+    </form></div>`;
   const context = {
     async newPage() { assert.fail('no assignment navigation'); },
     request: {
       async get(url) {
         const { pathname, searchParams } = new URL(url);
-        if (pathname.includes('/portal/')) return html(`<a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">课程 A</a><a href="/webapps/blackboard/execute/launcher?type=Course&id=_9_9">拒绝访问的课</a>`);
+        if (pathname.includes('/portal/')) return html(`<a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">课程 A 2026FA</a><a href="/webapps/blackboard/execute/launcher?type=Course&id=_9_9">拒绝访问的课 2026FA</a>`);
         if (pathname.endsWith('/launcher')) return searchParams.get('id') === COURSE
           ? html(`<div id="courseMenuPalette_contents"><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}">作业</a></div>`)
           : html('', 403);
@@ -657,18 +667,136 @@ test('BB agenda keeps exact deadlines from the catalog and read-only detail, not
         assert.equal(searchParams.get('mode'), 'view');
         const id = searchParams.get('content_id');
         reviewPaths.push(id);
-        const due = id === '_20_2' ? '2026年12月7日 上午5:00' : '2026年12月8日';
-        return html(`<h1 id="pageTitleHeader">复查提交历史记录</h1><div id="assignmentInfo"><h3>截止日期</h3><p>${due}</p></div>`);
+        if (id === '_20_1') return html(`<h1 id="pageTitleHeader">复查提交历史记录</h1>
+          <div id="assignmentInfo"><h3>截止日期</h3><p>2026年12月7日 上午0:01</p></div>
+          <h3 id="currentAttempt_label"><span class="mainLabel">尝试</span><span class="dateStamp">26-12-3 上午10:00</span></h3>`);
+        if (id === '_20_2') return html(form('_20_2', '2026年12月7日 上午5:00'));
+        if (id === '_20_3') return html(form('_20_3', '2026年12月8日', true));
+        return html('<h1 id="pageTitleHeader">上载作业</h1>');
       }
     }
   };
   const bb = createBb({ withSchoolContext: callback => callback(context) });
-  const result = await bb.agenda();
+  const result = await bb.agenda({ term: '2026FA' });
   assert.equal(result.complete, false);
-  assert.deepEqual(result.entries.map(({ title, date, start, end, courseTitle }) => [title, date, new Date(start).toISOString(), end === start, courseTitle]), [
-    ['凌晨截止', '2026-12-07', '2026-12-06T16:01:00.000Z', true, '课程 A'],
-    ['多时间歧义', '2026-12-07', '2026-12-06T21:00:00.000Z', true, '课程 A']
+  assert.deepEqual(result.items.map(({ title, date, time, courseTitle, submitted, status }) =>
+    [title, date, time, courseTitle, submitted, status]), [
+    ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'historical_attempt_present'],
+    ['多时间歧义', '2026-12-07', '05:00', '课程 A 2026FA', false, 'not_submitted']
   ]);
-  assert.deepEqual(reviewPaths.sort(), ['_20_2', '_20_3', '_20_4']);
-  assert.equal(new URL(result.entries[0].url).searchParams.get('content_id'), '_20_1');
+  assert.equal(result.items.filter((row) => row.submitted).length, 1);
+  assert.deepEqual(reviewPaths.sort(), ['_20_1', '_20_2', '_20_3', '_20_4']);
+  assert.equal(new URL(result.items[0].url).searchParams.get('content_id'), '_20_1');
+});
+
+function termAgendaContext(portal) {
+  const scanned = [];
+  const reviewed = [];
+  const page = (text, status = 200) => ({ status: () => status, headers: () => ({ 'content-type': 'text/html' }), text: async () => text });
+  const context = {
+    async newPage() { assert.fail('agenda must not open assignment pages'); },
+    request: {
+      async get(url) {
+        const { pathname, searchParams } = new URL(url);
+        if (pathname === '/webapps/portal/execute/tabs/tabAction') return page(portal);
+        if (pathname.endsWith('/launcher')) {
+          const courseId = searchParams.get('id');
+          scanned.push(courseId);
+          return page(`<div id="courseMenuPalette_contents"><a href="/webapps/blackboard/content/listContent.jsp?course_id=${courseId}">作业</a></div>`);
+        }
+        if (pathname.endsWith('/listContent.jsp')) {
+          const courseId = searchParams.get('course_id');
+          return page(`<ul><li><a href="/webapps/assignment/uploadAssignment?course_id=${courseId}&content_id=_20_1&mode=view">${courseId} 作业</a><p>截止 2025/12/20 23:59</p></li></ul>`);
+        }
+        assert.match(pathname, /uploadAssignment$/);
+        assert.equal(searchParams.get('mode'), 'view');
+        const courseId = searchParams.get('course_id');
+        reviewed.push(courseId);
+        return page(`<h1 id="pageTitleHeader">上载作业</h1>
+          <div id="contentPanel">截止日期 2025年12月20日 下午11:59 满分 100
+          <form id="uploadAssignmentFormId" action="/webapps/assignment/uploadAssignment?action=submit" method="post" enctype="multipart/form-data">
+            <input name="course_id" value="${courseId}" type="hidden">
+            <input name="content_id" value="_20_1" type="hidden">
+            <input name="attempt_id" value="" type="hidden">
+            <input id="newFile_chooseLocalFile" type="file" multiple>
+            <input name="bottom_提交" value="提交" type="submit">
+          </form></div>`);
+      }
+    }
+  };
+  return {
+    bb: createBb({ withSchoolContext: callback => callback(context) }),
+    scanned,
+    reviewed
+  };
+}
+
+test('BB agenda keeps only the official schedule term, excluding old and future courses', async () => {
+  const portal = `
+    <select id="termFilter"><option value="2024FA">2024FA</option><option selected value="2026SP">2026SP</option></select>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">CS1001.01.2025FA: 当前课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">CS1001.01.2024FA: 去年课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_3_1">CS1001.01.2026SP: 下学期课程</a>`;
+  const { bb, scanned } = termAgendaContext(portal);
+  const result = await bb.agenda({ term: '2025FA' });
+  assert.equal(result.term, '2025FA');
+  assert.deepEqual(scanned, ['_1_1']);
+  assert.deepEqual(result.items.map((row) => [row.courseTitle, row.date, row.submitted]), [
+    ['CS1001.01.2025FA: 当前课程', '2025-12-20', false]
+  ]);
+});
+
+test('BB agenda uses marked current term but never selects the newest historical or future term by guess', async () => {
+  const withMark = termAgendaContext(`
+    <select id="termFilter">
+      <option value="2024FA">2024FA</option>
+      <option selected value="2025FA">2025-2026学年第一学期</option>
+      <option value="2026SP">2026SP</option>
+    </select>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">CS1001.01.2025FA: 当前课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">CS1001.01.2024FA: 去年课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_3_1">CS1001.01.2026SP: 下学期课程</a>`);
+  const marked = await withMark.bb.agenda();
+  assert.equal(marked.term, '2025FA');
+  assert.deepEqual(withMark.scanned, ['_1_1']);
+
+  const byNewest = termAgendaContext(`
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">MATH2001.02.2025FA: 本学期课程</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">MATH2001.02.2024FA: 去年课程</a>`);
+  const newest = await byNewest.bb.agenda();
+  assert.equal(newest.state, 'unavailable');
+  assert.deepEqual(byNewest.scanned, []);
+});
+
+test('BB agenda does not include a term-less class just because its code matches', async () => {
+  const { bb, scanned } = termAgendaContext(`
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">MATH1001.01: 线性代数</a>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">MATH1001.01.2024FA: 线性代数（去年）</a>`);
+  const result = await bb.agenda({ term: '2025FA' });
+  assert.equal(result.term, '2025FA');
+  assert.deepEqual(scanned, []);
+  assert.deepEqual(result.items, []);
+});
+
+test('BB course listings expose parsed terms and fall back to portal term headings', async () => {
+  const page = { status: () => 200, headers: () => ({ 'content-type': 'text/html' }), text: async () => `
+    <select id="termFilter"><option selected>2025-2026学年第一学期</option></select>
+    <h3 class="termHeading-course">2025-2026学年第一学期</h3>
+    <div><ul><li><a href="/webapps/blackboard/execute/launcher?type=Course&id=_1_1">MATH3011.01: 线性代数</a></li></ul></div>
+    <a href="/webapps/blackboard/execute/launcher?type=Course&id=_2_1">CS1001.01.2024FA: 计算导论</a>` };
+  const context = {
+    async newPage() { assert.fail('course listing must stay read-only without pages'); },
+    request: { async get(url) {
+      assert.equal(new URL(url).pathname, '/webapps/portal/execute/tabs/tabAction');
+      return page;
+    } }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback(context) });
+  const all = await bb.listCourses({});
+  assert.deepEqual(all.courses.map(({ courseId, term, courseCode }) => [courseId, term, courseCode]), [
+    ['_1_1', '2025FA', 'MATH3011'],
+    ['_2_1', '2024FA', 'CS1001']
+  ]);
+  const current = await bb.listCourses({ term: '2025FA' });
+  assert.deepEqual(current.courses.map((course) => course.courseId), ['_1_1']);
 });

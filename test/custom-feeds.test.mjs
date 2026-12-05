@@ -210,8 +210,7 @@ test('openCampus fuses youth-enrolling and custom feeds, filters by intent, and 
       end: NOW + 3 * 24 * 3600_000 + 5400_000,
       secondClassroom: true,
       organizer: '教务处',
-      enrollmentRatio: '58/130',
-      remainingSlots: 72,
+      enrollment: { state: 'cached', capacity: 130, enrolledCount: 0, remainingSlots: 130, ratio: '0/130' },
       hours: 2,
       registered: false
     }]
@@ -222,7 +221,15 @@ test('openCampus fuses youth-enrolling and custom feeds, filters by intent, and 
   const topIds = mixed.items.slice(0, 2).map((x) => x.id);
   assert.ok(topIds.includes('youth-enrolling:abc123'), `expected youth activity in top2, got ${topIds}`);
   assert.notEqual(mixed.items[0].source, 'finance', 'dry budget notice should stay below engaging activities');
-  assert.match(mixed.items.find((x) => x.id === 'youth-enrolling:abc123').reason, /二课报名中（58\/130）/);
+  const youthItem = mixed.items.find((x) => x.id === 'youth-enrolling:abc123');
+  assert.equal(youthItem.enrollment.state, 'cached');
+  assert.deepEqual(
+    [youthItem.enrollment.enrolledCount, youthItem.enrollment.capacity,
+      youthItem.enrollment.remainingSlots, youthItem.enrollment.ratio],
+    [0, 130, 130, '0/130']
+  );
+  assert.equal('enrollmentRatio' in youthItem, false);
+  assert.match(youthItem.reason, /二课报名中（已报名 0\/130，余 130）/);
 
   const onlyActivities = campus.queryFeed({ intent: 'activity', ...youthExtra });
   assert.ok(onlyActivities.items.every((x) => x.intent === 'activity'));
@@ -238,4 +245,37 @@ test('openCampus fuses youth-enrolling and custom feeds, filters by intent, and 
   const saved = campus.saveEvent({ id: customItem.id });
   assert.equal(saved.status, 'saved');
   assert.match(saved.note, /未报名/);
+});
+
+test('youth feed quota reasons report cached counts without uncertainty wording', (t) => {
+  const campus = openCampus(tempDir(t), {
+    now: () => NOW,
+    fetch: async () => { throw new Error('unexpected fetch'); }
+  });
+  t.after(() => campus.close());
+  const extraSources = [{ id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', fetchedAt: NOW, error: null }];
+  const reason = (id, enrollment) => campus.queryFeed({
+    source: 'youth-enrolling',
+    sort: 'recommended',
+    extraSources,
+    extraItems: [{
+      id: `youth-enrolling:${id}`,
+      source: 'youth-enrolling',
+      category: 'activity',
+      intent: 'activity',
+      requiresRegistration: true,
+      title: `活动 ${id}`,
+      date: '2026-12-06',
+      enrollment
+    }]
+  }).items[0].reason;
+
+  assert.match(reason('zero', { state: 'cached', capacity: 130, enrolledCount: 0, remainingSlots: 130 }),
+    /二课报名中（已报名 0\/130，余 130）/);
+  assert.match(reason('series', { state: 'cached', series: true }), /名额看子场次/);
+  assert.match(reason('unlimited', { state: 'cached', unlimited: true, enrolledCount: 12 }),
+    /名额不限，已报名 12/);
+  assert.match(reason('full', { state: 'cached', capacity: 130, enrolledCount: 130, remainingSlots: 0 }), /已满/);
+  assert.match(reason('capacity-only', { state: 'cached', capacity: 130 }), /限额 130/);
+  assert.doesNotMatch(reason('unknown', { state: 'cached' }), /余量待核实|报名人数待核实/);
 });

@@ -131,6 +131,8 @@ test('dist/client.js bundles cleanly with react external only and registers all 
     'mcp__ustc_campus__school_timetable',
     'mcp__ustc_campus__school_exams',
     'mcp__ustc_campus__campus_shuttle',
+    'mcp__ustc_campus__bb_submit_assignment',
+    'mcp__ustc_campus__bb_submission_status',
     'campus_submit_bb',
     'campus_submit_library_booking',
     'campus_submit_hs_library',

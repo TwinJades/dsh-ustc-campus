@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import { createDecipheriv } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import {
   createYouth,
   deriveCancelPolicy,
+  enrollmentFromSummary,
   formatEnrollmentRatio,
   readEnrolled,
   YOUTH_SERVICE
 } from '../src/youth.mjs';
+import { createSnapshotCache } from '../src/snapshot-cache.mjs';
+import { createAccountData } from '../src/account-data.mjs';
 import { createYouthActions } from '../src/youth-actions.mjs';
 
 const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
@@ -769,6 +775,18 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         marathon: 0,
         itemCategory: '0'
       },
+      zero_item: {
+        id: 'zero_item',
+        itemName: '尚无人报名活动',
+        applySt: '2026-12-01 10:00:00',
+        applyEt: '2026-12-06 14:00:00',
+        peopleNum: 130,
+        applyNum: 0,
+        applyStatus: 26,
+        needSignInfo: '0',
+        marathon: 0,
+        itemCategory: '0'
+      },
       no_cancel: {
         id: 'no_cancel',
         itemName: '不可取消活动',
@@ -903,6 +921,139 @@ test('the feed reader incorporates public activities beyond the first upstream p
   const out = await youth.enrollingFeed();
   assert.deepEqual(out.items.map(row => row.id), publicRows.map(row => row.id));
 });
+
+test('quota summaries report cached counts without inventing absent values', () => {
+  const capped = enrollmentFromSummary({ capacity: 130, enrolledCount: 0, remainingSlots: 130 });
+  assert.deepEqual(capped, {
+    state: 'cached',
+    capacity: 130,
+    enrolledCount: 0,
+    remainingSlots: 130,
+    ratio: '0/130',
+    note: '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。'
+  });
+  const full = enrollmentFromSummary({ capacity: 130, enrolledCount: 130 });
+  assert.equal(full.remainingSlots, 0);
+  assert.equal(full.full, true);
+  assert.equal(full.ratio, '130/130');
+
+  const inconsistent = enrollmentFromSummary({ capacity: 130, enrolledCount: 140, remainingSlots: 0 });
+  assert.equal('remainingSlots' in inconsistent, false);
+  assert.equal('full' in inconsistent, false);
+
+  const missingCount = enrollmentFromSummary({ capacity: 130 });
+  assert.equal(missingCount.state, 'cached');
+  assert.equal(missingCount.capacity, 130);
+  assert.equal('enrolledCount' in missingCount, false);
+  assert.equal('remainingSlots' in missingCount, false);
+  assert.equal('ratio' in missingCount, false);
+
+  const missingCapacity = enrollmentFromSummary({ enrolledCount: 12 });
+  assert.equal(missingCapacity.enrolledCount, 12);
+  assert.equal('capacity' in missingCapacity, false);
+  assert.equal('remainingSlots' in missingCapacity, false);
+
+  const unlimitedSummary = enrollmentFromSummary({ unlimited: true, enrolledCount: 12 });
+  assert.equal(unlimitedSummary.state, 'cached');
+  assert.equal(unlimitedSummary.unlimited, true);
+  assert.equal(unlimitedSummary.enrolledCount, 12);
+  assert.equal(unlimitedSummary.ratio, '12/不限');
+  assert.equal('capacity' in unlimitedSummary, false);
+  assert.equal('remainingSlots' in unlimitedSummary, false);
+
+  const seriesSummary = enrollmentFromSummary({ isSeries: true });
+  assert.equal(seriesSummary.state, 'cached');
+  assert.equal(seriesSummary.series, true);
+  assert.equal('enrolledCount' in seriesSummary, false);
+  assert.equal('capacity' in seriesSummary, false);
+});
+
+test('the feed exposes cached youth counts and preserves the last successful snapshot on failure', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-feed-'));
+  let now = NOW;
+  let live = {
+    state: 'ok',
+    items: [
+      { id: 'zero', title: '零报名活动', capacity: 130, unlimited: false, isSeries: false,
+        enrolledCount: 0, remainingSlots: 130, enrollmentRatio: '0/130',
+        holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00' },
+      { id: 'missing', title: '缺少报名人数', capacity: 80, unlimited: false, isSeries: false,
+        enrolledCount: null, remainingSlots: null, enrollmentRatio: null,
+        holdStart: '2026-12-06 15:00:00', holdEnd: '2026-12-06 16:30:00' }
+    ]
+  };
+  const account = createAccountData({
+    dir,
+    school: { ownsCachedData: () => true, status: () => ({ state: 'connected' }) },
+    youth: { enrollingFeed: async () => live },
+    now: () => now,
+    createExams: () => ({ snapshot: async () => ({}) })
+  });
+  t.after(() => {
+    account.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  await account.refreshFeed(true);
+  const first = account.feed();
+  const zero = first.extraItems.find((item) => item.id === 'youth-enrolling:zero');
+  assert.equal(zero.enrollment.state, 'cached');
+  assert.deepEqual(
+    [zero.enrollment.enrolledCount, zero.enrollment.capacity, zero.enrollment.remainingSlots, zero.enrollment.ratio],
+    [0, 130, 130, '0/130']
+  );
+  assert.equal(first.extraItems.find((item) => item.id === 'youth-enrolling:missing').enrollment.enrolledCount, undefined);
+  assert.equal(first.extraItems.find((item) => item.id === 'youth-enrolling:missing').enrollment.remainingSlots, undefined);
+  assert.equal(first.extraSources[0].fetchedAt, NOW);
+
+  now += 60_000;
+  live = { state: 'failure', items: [] };
+  await account.refreshFeed(true);
+  const stale = account.feed();
+  assert.equal(stale.extraSources[0].fetchedAt, NOW);
+  assert.deepEqual(stale.extraItems.map((item) => item.id), first.extraItems.map((item) => item.id));
+});
+
+test('an old cached youth feed gains safe cached counts without changing its items', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-youth-legacy-'));
+  const file = join(dir, 'school-cache.json');
+  const cache = createSnapshotCache(file, { now: () => NOW });
+  await cache.refresh('enrolling', () => ({
+    extraItems: [
+      { id: 'youth-enrolling:legacy', source: 'youth-enrolling', title: '旧缓存活动',
+        enrollmentRatio: '50/130', remainingSlots: 80 },
+      { id: 'youth-enrolling:legacy-unlimited', source: 'youth-enrolling', title: '旧缓存不限',
+        enrollmentRatio: '12/不限', remainingSlots: null },
+      { id: 'youth-enrolling:legacy-missing', source: 'youth-enrolling', title: '旧缓存无人数' }
+    ],
+    extraSources: [{ id: 'youth-enrolling', label: '青春科大 · 报名中二课', fetchedAt: NOW, error: null }]
+  }));
+  const account = createAccountData({
+    dir,
+    school: { ownsCachedData: () => true, status: () => ({ state: 'connected' }) },
+    youth: { enrollingFeed: async () => ({ state: 'empty', items: [] }) },
+    now: () => NOW,
+    createExams: () => ({ snapshot: async () => ({}) })
+  });
+  t.after(() => {
+    account.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const items = account.feed().extraItems;
+  const legacy = items.find((item) => item.id === 'youth-enrolling:legacy');
+  assert.deepEqual(
+    [legacy.enrollment.enrolledCount, legacy.enrollment.capacity, legacy.enrollment.remainingSlots,
+      legacy.enrollment.ratio],
+    [50, 130, 80, '50/130']
+  );
+  const unlimited = items.find((item) => item.id === 'youth-enrolling:legacy-unlimited');
+  assert.equal(unlimited.enrollment.unlimited, true);
+  assert.equal(unlimited.enrollment.enrolledCount, 12);
+  assert.equal(unlimited.enrollment.ratio, '12/不限');
+  assert.equal('enrollment' in items.find((item) => item.id === 'youth-enrolling:legacy-missing'), false);
+});
+
 
 test('youth lists activities, fetches detail with check-in/cancel info, and reads credits without leaking private IDs', async () => {
   const { youth } = fullYouthHarness();

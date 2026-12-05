@@ -12,7 +12,7 @@ import { createSchool, SCHOOL_STATUS_FILE } from '../src/school.mjs';
 const first = '2026-12-04';
 const next = '2026-12-11';
 const week = date => ({ from: date, through: date });
-const schedule = { state: 'ok', complete: true, warnings: [], mappedDates: [first, next],
+const schedule = { state: 'ok', complete: true, semesterName: '2026年秋季学期', warnings: [], mappedDates: [first, next],
   entries: [{ date: first, title: 'First course' }, { date: next, title: 'Next course' }] };
 const empty = { state: 'empty', complete: true, entries: [] };
 
@@ -48,11 +48,11 @@ test('owner restart slices school snapshots and logout removes the signed-in fee
   await cache.refresh('timetable', () => schedule);
   await cache.refresh('exams', () => ({ ...empty, state: 'ok', entries: [{ date: next, title: 'Exam', kind: 'exam' }] }));
   await cache.refresh('enrolled', () => ({ ...empty, state: 'ok', entries: [{ date: next, title: 'Enrolled activity', kind: 'event' }] }));
-  const start = Date.parse(`${next}T00:01:00+08:00`);
-  await cache.refresh('assignments', () => ({ ...empty, state: 'ok', entries: [
-    { id: 'bb_first', date: first, start: Date.parse(`${first}T12:00:00+08:00`), kind: 'deadline', title: 'Different week' },
-    { id: 'bb_next', date: next, start, end: start, title: 'Deadline', kind: 'deadline', courseTitle: 'Demo course',
-      url: 'https://www.bb.ustc.edu.cn/' }
+  await cache.refresh('assignments-by-term', () => ({ state: 'ok', complete: true, term: '2026FA', items: [
+    { id: 'bb_1:1', title: 'Different week', date: first, time: '12:00',
+      dueAt: `${first}T12:00:00+08:00`, courseTitle: 'Demo', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:2', title: 'Deadline', date: next, time: '00:01',
+      dueAt: `${next}T00:01:00+08:00`, courseTitle: 'Demo course', url: 'https://www.bb.ustc.edu.cn/' }
   ] }));
   await cache.refresh('library-west:2026-12-07', () => ({ ...empty, state: 'ok', entries: [
     { id: 'library_west_1', date: next, startTime: '18:00', endTime: '19:00', title: 'Study room', kind: 'reservation',
@@ -67,9 +67,21 @@ test('owner restart slices school snapshots and logout removes the signed-in fee
   const { post, close } = host(root);
   t.after(close);
   const out = await post('agenda', week(next));
-  assert.deepEqual(out.entries.map(row => row.title), ['Next course', 'Exam', 'Enrolled activity', 'Deadline', 'Study room']);
-  assert.deepEqual(out.entries.slice(-2).map(row => [row.kind, row.url]), [
-    ['deadline', 'https://www.bb.ustc.edu.cn/'], ['reservation', 'https://ic.lib.ustc.edu.cn/']
+  assert.deepEqual(out.entries.map(row => row.title), ['Next course', 'Exam', 'Enrolled activity', 'Study room']);
+  assert.deepEqual(out.entries.slice(-1).map(row => [row.kind, row.url]), [
+    ['reservation', 'https://ic.lib.ustc.edu.cn/']
+  ]);
+  assert.deepEqual(out.assignments.open.map(row => row.id), ['bb_1:1', 'bb_1:2']);
+  assert.deepEqual(out.assignments.open.map(row => row.dueAt), [
+    `${first}T12:00:00+08:00`, `${next}T00:01:00+08:00`
+  ]);
+  assert.equal(out.assignments.state, 'ok');
+  assert.equal(out.assignments.complete, true);
+  assert.equal((await post('bb-todo', { action: 'complete', id: 'bb_1:2' })).status, 'completed');
+  const afterComplete = await post('agenda', week(next));
+  assert.deepEqual(afterComplete.assignments.open.map(row => row.id), ['bb_1:1']);
+  assert.deepEqual(afterComplete.assignments.completed.map(row => [row.id, row.doneReason]), [
+    ['bb_1:2', 'local']
   ]);
   assert.equal(out.reservations.count, 1);
   assert.equal((await post('agenda-local', week(next))).entries.length, 0, 'account snapshots are owner-layout only');
@@ -85,7 +97,68 @@ test('owner restart slices school snapshots and logout removes the signed-in fee
   assert.equal(existsSync(file), false);
   assert.equal(existsSync(`${file}.tmp`), false);
   assert.equal((await post('feed', { source: 'youth-enrolling', page: 1 })).total, 0);
-  assert.deepEqual((await post('agenda', week(next))).entries, []);
+  const signedOut = await post('agenda', week(next));
+  assert.deepEqual(signedOut.entries, []);
+  assert.deepEqual(signedOut.assignments.open, []);
+  assert.deepEqual(signedOut.assignments.completed, []);
+});
+
+test('Blackboard todos complete locally across restart and deadline changes, and clear with the account', async t => {
+  const { dir } = setup(t);
+  const todoFile = join(dir, 'bb-todos.json');
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => schedule,
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const base = [
+    { id: 'bb_1:1', title: 'Submitted', courseTitle: 'Course A', dueAt: `${first}T09:00:00+08:00`,
+      date: first, time: '09:00', submitted: true, status: 'historical_attempt_present', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:2', title: 'Draft', courseTitle: 'Course A', dueAt: `${first}T10:00:00+08:00`,
+      date: first, time: '10:00', submitted: false, status: 'draft_present', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:3', title: 'Unknown', courseTitle: 'Course A', dueAt: `${next}T10:00:00+08:00`,
+      date: next, time: '10:00', submitted: false, status: 'unknown', url: 'https://www.bb.ustc.edu.cn/' }
+  ];
+  let items = base;
+  const options = { dir, school, youth: { read: async () => empty },
+    bb: { agenda: async () => ({ state: 'ok', complete: true, term: '2026FA', items }) },
+    createExams: cache => ({ snapshot: snapshotOptions => cache.refresh('exams', async () => empty, snapshotOptions) }) };
+  let personal = createAccountData(options);
+  t.after(() => personal?.close());
+
+  let view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2', 'bb_1:3']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [
+    ['bb_1:1', 'submitted']
+  ]);
+  assert.equal(personal.mutateAssignment({ action: 'complete', id: 'bb_1:2' }).status, 'completed');
+  view = await personal.agenda(week(first));
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [
+    ['bb_1:2', 'local'], ['bb_1:1', 'submitted']
+  ]);
+
+  items = [base[0], { ...base[1], dueAt: `${next}T11:00:00+08:00`, date: next, time: '11:00' }, base[2]];
+  view = await personal.agenda({ ...week(first), refresh: true });
+  const moved = view.assignments.completed.find(row => row.id === 'bb_1:2');
+  assert.equal(moved.dueAt, `${next}T11:00:00+08:00`);
+  assert.equal(view.assignments.open.some(row => row.id === 'bb_1:2'), false);
+  assert.equal(existsSync(todoFile), true);
+
+  personal.close();
+  personal = createAccountData(options);
+  view = await personal.agenda(week(next));
+  assert.equal(view.assignments.completed.some(row => row.id === 'bb_1:2' && row.doneReason === 'local'), true);
+  assert.equal(personal.mutateAssignment({ action: 'complete', id: 'bb_1:3' }).status, 'completed');
+  assert.equal(personal.mutateAssignment({ action: 'uncomplete', id: 'bb_1:3' }).status, 'uncompleted');
+
+  personal.invalidate();
+  view = await personal.agenda(week(next));
+  assert.equal(view.assignments.completed.some(row => row.doneReason === 'local'), false);
+  assert.equal(existsSync(todoFile), false);
 });
 
 test('stale slices return during coalesced network reads; manual refresh joins; logout fences all completions', { timeout: 4000 }, async t => {
@@ -278,9 +351,11 @@ test('opening the agenda starts automatic supplement sync and a verified change 
 
   state = 'signed_out';
   personal.invalidate();
-  bbGate.resolve({ ...empty, entries: [{ date: next, title: 'Former account deadline' }] });
+  bbGate.resolve({ ...empty, items: [{ id: 'bb_9:1', title: 'Former account deadline', dueAt: `${next}T08:00:00+08:00` }] });
   await settle();
-  assert.deepEqual((await personal.agenda(week(next))).schoolEntries, []);
+  const afterSwitch = await personal.agenda(week(next));
+  assert.deepEqual(afterSwitch.schoolEntries, []);
+  assert.deepEqual(afterSwitch.assignments.open, []);
   assert.equal(existsSync(file), false);
 });
 
@@ -288,7 +363,7 @@ test('stale Blackboard and library snapshots restore an expired session with fre
   const { dir, file } = setup(t);
   let now = Date.now();
   const initial = createSnapshotCache(file, { now: () => now });
-  for (const key of ['assignments', 'library-hs', 'library-west:2026-12-07']) await initial.refresh(key, () => empty);
+  for (const key of ['assignments-by-term', 'library-hs', 'library-west:2026-12-07']) await initial.refresh(key, () => empty);
   now += 31 * 60_000;
   for (const key of ['timetable', 'exams', 'enrolled']) await initial.refresh(key, () => key === 'timetable' ? schedule : empty);
   const reconnect = Promise.withResolvers();
@@ -309,7 +384,14 @@ test('stale Blackboard and library snapshots restore an expired session with fre
   const personal = createAccountData({ dir, now: () => now, school,
     youth: { read: () => assert.fail('the warm enrollments do not need a reload') },
     createExams: () => ({ snapshot: () => assert.fail('the warm exams do not need a reload') }),
-    bb: { agenda: () => load('deadline', 'BB deadline') },
+    bb: { agenda: () => {
+      assert.equal(state, 'connected');
+      seen.push('BB deadline');
+      return { ...empty, state: 'ok', complete: true, term: '2026FA', items: [
+        { id: 'bb_9:2', title: 'BB deadline', date: next, time: '09:00',
+          dueAt: `${next}T09:00:00+08:00`, courseTitle: 'Demo course', url: 'https://www.bb.ustc.edu.cn/' }
+      ] };
+    } },
     libraryBooking: { agenda: () => load('reservation', 'West room') },
     hsLibrary: { agenda: () => load('reservation', 'High-tech room') } });
   t.after(() => { personal.close(); reconnect.resolve(); });
@@ -323,5 +405,93 @@ test('stale Blackboard and library snapshots restore an expired session with fre
   assert.deepEqual(seen.sort(), ['BB deadline', 'High-tech room', 'West room']);
   const restored = await personal.agenda(week(next));
   assert.equal(restored.syncing, false);
-  assert.deepEqual(restored.schoolEntries.map(({ title }) => title), ['Next course', 'BB deadline', 'High-tech room', 'West room']);
+  assert.deepEqual(restored.schoolEntries.map(({ title }) => title), ['Next course', 'High-tech room', 'West room']);
+  assert.deepEqual(restored.assignments.open.map(({ title }) => title), ['BB deadline']);
+});
+
+test('BB local completions are hidden once their assignment leaves the current-term snapshot', async t => {
+  const { dir } = setup(t);
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => schedule,
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const base = [
+    { id: 'bb_1:1', title: 'Current submitted', courseTitle: 'Course A', dueAt: `${first}T09:00:00+08:00`,
+      date: first, time: '09:00', submitted: true, status: 'historical_attempt_present', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:2', title: 'Current local', courseTitle: 'Course A', dueAt: `${first}T10:00:00+08:00`,
+      date: first, time: '10:00', submitted: false, status: 'not_submitted', url: 'https://www.bb.ustc.edu.cn/' }
+  ];
+  let items = base;
+  let scope;
+  const personal = createAccountData({ dir, school, youth: { read: async () => empty },
+    bb: { agenda: async value => { scope = value; return { state: 'ok', complete: true, term: '2026FA', items }; } },
+    createExams: cache => ({ snapshot: snapshotOptions => cache.refresh('exams', async () => empty, snapshotOptions) }) });
+  t.after(() => personal.close());
+
+  let view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(scope, { term: '2026FA' });
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2']);
+  assert.equal(personal.mutateAssignment({ action: 'complete', id: 'bb_1:2' }).status, 'completed');
+  view = await personal.agenda(week(first));
+  assert.deepEqual(view.assignments.completed.map(row => row.id).sort(), ['bb_1:1', 'bb_1:2']);
+
+  items = [base[0]];
+  view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.completed.map(row => row.id), ['bb_1:1']);
+  assert.equal(view.assignments.open.length, 0);
+});
+
+test('a verified BB submission crosses out the exact item and leaves unknown or draft pages open', async t => {
+  const { dir } = setup(t);
+  const todoFile = join(dir, 'bb-todos.json');
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => schedule,
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  let items = [
+    { id: 'bb_1:2', title: 'Verified later', courseTitle: 'Course A', dueAt: `${first}T10:00:00+08:00`,
+      date: first, time: '10:00', submitted: false, status: 'not_submitted', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:3', title: 'Unknown page', courseTitle: 'Course A', dueAt: `${first}T11:00:00+08:00`,
+      date: first, time: '11:00', submitted: false, status: 'unknown', url: 'https://www.bb.ustc.edu.cn/' },
+    { id: 'bb_1:4', title: 'Draft page', courseTitle: 'Course A', dueAt: `${first}T12:00:00+08:00`,
+      date: first, time: '12:00', submitted: false, status: 'draft_present', url: 'https://www.bb.ustc.edu.cn/' }
+  ];
+  const options = { dir, school, youth: { read: async () => empty },
+    bb: { agenda: async () => ({ state: 'ok', complete: true, term: '2026FA', items }) },
+    createExams: cache => ({ snapshot: snapshotOptions => cache.refresh('exams', async () => empty, snapshotOptions) }) };
+  let personal = createAccountData(options);
+  t.after(() => { personal?.close(); });
+
+  let view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2', 'bb_1:3', 'bb_1:4']);
+  assert.equal(personal.markAssignmentSubmitted('1', '2').status, 'completed');
+  view = await personal.agenda(week(first));
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
+  assert.equal(existsSync(todoFile), true);
+
+  // A stale forced reload still reports not_submitted: the verified receipt remains authoritative.
+  view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
+
+  personal.close();
+  personal = createAccountData(options);
+  view = await personal.agenda(week(first));
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
+  assert.throws(() => personal.mutateAssignment({ action: 'uncomplete', id: 'bb_1:2' }), /不能撤销提交记录/);
+
+  items = [{ ...items[0], submitted: true, status: 'historical_attempt_present' }, items[1], items[2]];
+  view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
+  assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
 });

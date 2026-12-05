@@ -641,6 +641,8 @@ const RECEIPT_STATE_META = {
 
 const RECEIPT_TITLES = {
   campus_submit_bb: 'Blackboard 作业提交回执',
+  mcp__ustc_campus__bb_submit_assignment: 'Blackboard 作业提交回执',
+  mcp__ustc_campus__bb_submission_status: 'Blackboard 作业提交回执',
   campus_submit_library_booking: '西区图书馆预约回执',
   campus_submit_hs_library: '高新园区图书馆预约回执',
   campus_submit_youth_action: '第二课堂报名/取消回执'
@@ -650,9 +652,12 @@ export function ReceiptToolCard(props) {
   const parsed = parseToolCallProps(props);
   const { phase, toolName, data, rawText, isError, errorText } = parsed;
   const isLoading = phase === 'preparing' || phase === 'start';
+  const isBb = toolName === 'campus_submit_bb' || toolName === 'mcp__ustc_campus__bb_submit_assignment'
+    || toolName === 'mcp__ustc_campus__bb_submission_status';
   const syncedPlan = !isError && !isLoading && data?.state === 'verified'
-    && (toolName === 'campus_submit_youth_action' || toolName === 'campus_submit_library_booking' || toolName === 'campus_submit_hs_library')
-    ? data.plan?.planId ?? data.planId : null;
+    ? isBb ? data.id : (toolName === 'campus_submit_youth_action' || toolName === 'campus_submit_library_booking' || toolName === 'campus_submit_hs_library')
+      ? data.plan?.planId ?? data.planId : null
+    : null;
   useEffect(() => {
     if (syncedPlan) triggerAgendaRefresh();
   }, [syncedPlan]);
@@ -684,7 +689,7 @@ export function ReceiptToolCard(props) {
   const stMeta = RECEIPT_STATE_META[data.state] ?? { label: data.state ?? '已返回', tone: 'neutral' };
   const details = [];
 
-  if (toolName === 'campus_submit_bb') {
+  if (isBb) {
     if (data.assignment?.title) details.push(`作业：${data.assignment.title}`);
     if (data.preparation?.receipt?.attemptId) details.push(`官方提交编号：${data.preparation.receipt.attemptId}`);
     if (data.preparation?.receipt?.attachmentCount != null) details.push(`附件数：${data.preparation.receipt.attachmentCount}`);

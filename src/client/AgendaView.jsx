@@ -48,6 +48,21 @@ function formatWhen(item) {
   return item.end > item.start ? `${st}–${shClock(item.end)}` : st;
 }
 
+function assignmentDueMs(item) {
+  const due = Date.parse(item?.dueAt ?? '');
+  return Number.isFinite(due) ? due : Infinity;
+}
+
+function isAssignmentOverdue(item, nowMs) {
+  return assignmentDueMs(item) < nowMs;
+}
+
+function orderAssignments(items) {
+  return [...items].sort(
+    (a, b) => assignmentDueMs(a) - assignmentDueMs(b) || String(a.id).localeCompare(String(b.id))
+  );
+}
+
 export function AgendaView({
   active,
   accountVersion,
@@ -66,6 +81,7 @@ export function AgendaView({
   const [errorMsg, setErrorMsg] = useState('');
   const [narrowPane, setNarrowPane] = useState('calendar');
   const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
+  const [showCompletedTodos, setShowCompletedTodos] = useState(false);
 
   // Dialog states
   const [detailTarget, setDetailTarget] = useState(null); // { item, date, removedView? }
@@ -257,6 +273,43 @@ export function AgendaView({
     }
   };
 
+  const handleToggleAssignment = async (assignment, done) => {
+    const nextDone = done ?? !assignment.done;
+    setAgenda((prev) => {
+      const board = prev?.assignments;
+      if (!board) return prev;
+      if (nextDone) {
+        const open = (board.open ?? []).filter((x) => x.id !== assignment.id);
+        const completed = [
+          { ...assignment, done: true, doneReason: 'local', completedAt: Date.now() },
+          ...(board.completed ?? [])
+        ];
+        return { ...prev, assignments: { ...board, open, completed } };
+      }
+      const { done: _done, doneReason: _reason, completedAt: _at, ...openItem } = assignment;
+      const completed = (board.completed ?? []).filter((x) => x.id !== assignment.id);
+      const open = orderAssignments([openItem, ...(board.open ?? [])]);
+      return { ...prev, assignments: { ...board, open, completed } };
+    });
+    try {
+      await campusApi('bb-todo', {
+        action: nextDone ? 'complete' : 'uncomplete',
+        id: assignment.id
+      });
+      if (nextDone) {
+        onShowSnackbar?.({
+          message: `已标记完成「${assignment.title}」`,
+          actionLabel: '撤销',
+          onAction: () => void handleToggleAssignment(assignment, false)
+        });
+      }
+      void loadAgenda(false);
+    } catch (err) {
+      onShowSnackbar?.({ message: err.message });
+      void loadAgenda(false);
+    }
+  };
+
   const todayIso = shIsoDate(Date.now());
   const currentMonday = mondayOf();
   const weekLayout = useMemo(
@@ -271,6 +324,14 @@ export function AgendaView({
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
     [agenda?.unscheduled]
+  );
+  const openAssignments = useMemo(
+    () => agenda?.assignments?.open ?? [],
+    [agenda?.assignments]
+  );
+  const completedAssignments = useMemo(
+    () => agenda?.assignments?.completed ?? [],
+    [agenda?.assignments]
   );
 
   const syncChips = useMemo(() => {
@@ -292,11 +353,11 @@ export function AgendaView({
     }
     const assignments = agenda.assignments;
     if (assignments?.state === 'ok' || assignments?.state === 'partial') {
-      const count = agenda.entries.filter((entry) => entry.kind === 'deadline').length;
+      const count = assignments.open?.length ?? 0;
       chips.push({ tone: assignments.complete ? 'secondary' : 'warning',
-        text: `本周 BB 作业截止：${count} 项${assignments.complete ? '' : '（部分）'}` });
+        text: `本学期 Blackboard 作业待办：${count} 项${assignments.complete ? '' : '（部分）'}` });
     } else if (assignments?.state === 'unavailable' || (assignments?.state === 'not_connected' && agenda.school?.state === 'connected' && !agenda.syncing)) {
-      chips.push({ tone: 'warning', text: '暂时无法同步 BB 作业，请稍后刷新' });
+      chips.push({ tone: 'warning', text: '暂时无法同步本学期 BB 作业，请稍后刷新' });
     }
     const reservations = agenda.reservations;
     if (reservations?.count) {
@@ -328,7 +389,7 @@ export function AgendaView({
       return { tone: 'error', text: '学校登录已失效，重新登录后可恢复日程同步。', actionLabel: '重新登录' };
     }
     if (st === 'signed_out') {
-      return { tone: 'info', text: '登录学校账号后自动同步课表、考试、已报名二课、图书馆预约和 BB 作业截止时间。', actionLabel: '登录学校账号' };
+      return { tone: 'info', text: '登录学校账号后自动同步课表、考试、已报名二课、图书馆预约和 Blackboard 作业待办。', actionLabel: '登录学校账号' };
     }
     return null;
   }, [agenda?.school?.state, schoolStatus]);
@@ -483,7 +544,7 @@ export function AgendaView({
           onChange={setNarrowPane}
           options={[
             { value: 'calendar', label: '周历时间轴' },
-            { value: 'side', label: `待办 (${openTasks.length}) · 便笺 (${openNotes.length})` }
+            { value: 'side', label: `待办 (${openTasks.length + openAssignments.length}) · 便笺 (${openNotes.length})` }
           ]}
         />
       </div>
@@ -569,9 +630,7 @@ export function AgendaView({
                     {day.timed.map((block) => {
                       const item = block.item;
                       const itemDate = item.start == null ? item.date : shIsoDate(item.start);
-                      const deadline = item.kind === 'deadline';
                       const clock = shClock(item.start);
-                      const label = deadline ? `${clock} 截止 · ${item.title}` : item.title;
                       return (
                         <button
                           key={`${item.id}-${block.from}`}
@@ -579,12 +638,10 @@ export function AgendaView({
                           className="uc-event-block"
                           data-kind={item.kind}
                           data-done={item.done ? 'true' : undefined}
-                          aria-label={deadline ? [label, itemDate, item.courseTitle].filter(Boolean).join(' · ') : undefined}
-                          title={deadline ? [label, item.courseTitle].filter(Boolean).join(' · ') : [item.title, clock, item.location].filter(Boolean).join(' · ')}
+                          title={[item.title, clock, item.location].filter(Boolean).join(' · ')}
                           style={{
                             top: block.from - weekLayout.start,
-                            height: deadline ? 24 : Math.max(22, block.visualEnd - block.from),
-                            ...(deadline && { '--uc-deadline-marker': `${block.point - block.from}px` }),
+                            height: Math.max(22, block.visualEnd - block.from),
                             insetInlineStart: `${(block.lane / block.lanes) * 100}%`,
                             width: `calc(${100 / block.lanes}% - 3px)`
                           }}
@@ -593,12 +650,10 @@ export function AgendaView({
                             setDetailTarget({ item, date: itemDate });
                           }}
                         >
-                          <span className="uc-event-title">{label}</span>
-                          {deadline ? null : (
-                            <span className="uc-event-meta uc-tabular">
-                              {[clock, item.location].filter(Boolean).join(' · ')}
-                            </span>
-                          )}
+                          <span className="uc-event-title">{item.title}</span>
+                          <span className="uc-event-meta uc-tabular">
+                            {[clock, item.location].filter(Boolean).join(' · ')}
+                          </span>
                         </button>
                       );
                     })}
@@ -616,7 +671,9 @@ export function AgendaView({
               <h2>
                 <TaskCheckIcon size={18} />
                 <span>待办</span>
-                {openTasks.length ? <MdBadge tone="secondary">{openTasks.length}</MdBadge> : null}
+                {openTasks.length + openAssignments.length ? (
+                  <MdBadge tone="secondary">{openTasks.length + openAssignments.length}</MdBadge>
+                ) : null}
               </h2>
               <MdIconButton
                 label="新建待办"
@@ -625,8 +682,35 @@ export function AgendaView({
                 <PlusIcon size={17} />
               </MdIconButton>
             </div>
-            {openTasks.length ? (
+            {(openTasks.length || openAssignments.length) ? (
               <ul className="uc-task-list">
+                {openAssignments.map((item) => {
+                  const overdue = isAssignmentOverdue(item, Date.now());
+                  return (
+                    <li key={item.id} className="uc-task-row" data-overdue={overdue ? 'true' : undefined}>
+                      <input
+                        type="checkbox"
+                        className="uc-task-check"
+                        checked={false}
+                        aria-label={`完成 Blackboard 作业 ${item.title}`}
+                        onChange={() => void handleToggleAssignment(item, true)}
+                      />
+                      <div className="uc-task-body">
+                        <button
+                          type="button"
+                          className="uc-task-title-btn"
+                          onClick={() => setDetailTarget({ item, date: item.date })}
+                        >
+                          {item.title}
+                        </button>
+                        <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
+                          {[item.courseTitle, `${item.date} ${item.time} 截止`].filter(Boolean).join(' · ')}
+                        </div>
+                      </div>
+                      <MdBadge tone={overdue ? 'error' : 'secondary'}>{overdue ? '已逾期' : '待提交'}</MdBadge>
+                    </li>
+                  );
+                })}
                 {openTasks.map((item) => (
                   <li key={item.id} className="uc-task-row">
                     <input
@@ -656,9 +740,57 @@ export function AgendaView({
               </ul>
             ) : (
               <p className="uc-muted" style={{ margin: 0, fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                没有未排期的待办。
+                没有未完成的待办或 Blackboard 作业。
               </p>
             )}
+            {completedAssignments.length ? (
+              <div style={{ marginTop: 10 }}>
+                <MdButton
+                  variant="text"
+                  size="sm"
+                  aria-expanded={showCompletedTodos}
+                  onClick={() => setShowCompletedTodos((value) => !value)}
+                >
+                  {showCompletedTodos ? '收起已完成' : `已完成 (${completedAssignments.length})`}
+                </MdButton>
+                {showCompletedTodos ? (
+                  <ul className="uc-task-list" style={{ marginTop: 6 }}>
+                    {completedAssignments.map((item) => {
+                      const local = item.doneReason === 'local';
+                      return (
+                        <li key={item.id} className="uc-task-row">
+                          <input
+                            type="checkbox"
+                            className="uc-task-check"
+                            checked
+                            disabled={!local}
+                            readOnly={!local}
+                            aria-label={local ? `取消完成 ${item.title}` : `${item.title} 已在 Blackboard 提交`}
+                            onChange={local ? () => void handleToggleAssignment(item, false) : undefined}
+                          />
+                          <div className="uc-task-body">
+                            <button
+                              type="button"
+                              className="uc-task-title-btn"
+                              data-done="true"
+                              onClick={() => setDetailTarget({ item, date: item.date })}
+                            >
+                              {item.title}
+                            </button>
+                            <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
+                              {[
+                                item.courseTitle,
+                                local ? `${item.date} ${item.time} 截止` : 'Blackboard 已提交'
+                              ].filter(Boolean).join(' · ')}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
           </section>
 
           <section className="uc-surface-card" aria-label="便笺">
@@ -767,13 +899,15 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
           <MdButton variant="tonal" onClick={onClose}>关闭</MdButton>
         ) : (
           <>
-            <MdButton
-              variant="text"
-              style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}
-              onClick={() => onRequestRemove(item, date)}
-            >
-              {item.school ? '隐藏这一次' : '移除'}
-            </MdButton>
+            {item.kind === 'assignment' ? null : (
+              <MdButton
+                variant="text"
+                style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}
+                onClick={() => onRequestRemove(item, date)}
+              >
+                {item.school ? '隐藏这一次' : '移除'}
+              </MdButton>
+            )}
             {item.personal ? (
               <MdButton variant="outlined" onClick={() => onEdit(item)}>
                 编辑
@@ -812,7 +946,7 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
             ) : null}
             {item.url ? (
               <div>
-                <SafeLink href={item.url}>{item.kind === 'deadline' ? '打开 Blackboard' : '查看来源详情'}</SafeLink>
+                <SafeLink href={item.url}>{item.kind === 'assignment' ? '打开 Blackboard' : '查看来源详情'}</SafeLink>
               </div>
             ) : null}
           </div>

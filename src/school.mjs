@@ -1062,11 +1062,15 @@ export function createSchool({
         : { kind: 'unavailable', reason: 'incompatible' };
     }
     let currentSemesterId = null;
+    let semesterName;
     select.find('option[value]').each((_, element) => {
       if (currentSemesterId !== null) return;
       const value = $(element).attr('value');
       if (!/^\d+$/.test(String(value ?? ''))) return;
-      if ($(element).is('[selected]')) currentSemesterId = Number(value);
+      if ($(element).is('[selected]')) {
+        currentSemesterId = Number(value);
+        semesterName = boundedText($(element).text(), 100);
+      }
     });
     const bizType = /bizTypeId\s*:\s*(\d+)/.exec(html);
     if (currentSemesterId === null || !bizType) {
@@ -1101,7 +1105,7 @@ export function createSchool({
       return { kind: 'unavailable', reason: 'incompatible' };
     }
     if (!data || !Array.isArray(data.lessons)) return { kind: 'unavailable', reason: 'incompatible' };
-    return { kind: 'connected', studentId, semesterId: currentSemesterId, data };
+    return { kind: 'connected', studentId, semesterId: currentSemesterId, semesterName, data };
   }
 
   function countLessons(lessons) {
@@ -1155,7 +1159,7 @@ export function createSchool({
   async function readAgenda(context, priorConnected) {
     const course = await readCourseData(context, priorConnected);
     if (course.kind !== 'connected') return course;
-    const { data, studentId, semesterId } = course;
+    const { data, studentId, semesterId, semesterName } = course;
 
     const printUrl = new URL(`${READ_CONTEXT_PATH}/semester/${semesterId}/print-data/${studentId}`, SCHOOL_ORIGIN);
     printUrl.searchParams.set('weekIndex', '');
@@ -1279,10 +1283,19 @@ export function createSchool({
     if (unmappedWeeks) warnings.push(`week_date_mapping_missing:${unmappedWeeks}`);
     if (custom) warnings.push(`custom_dates_not_expanded:${custom}`);
     if (invalid) warnings.push(`activity_shape_unverified:${invalid}`);
+    const codes = new Set();
+    let courseCodesComplete = true;
+    for (const lesson of data.lessons) {
+      const code = boundedText(lesson?.course?.code, 64);
+      if (code) codes.add(code);
+      else courseCodesComplete = false;
+    }
     return {
       kind: 'ok',
       complete: missing === 0 && unmappedWeeks === 0 && custom === 0 && invalid === 0,
       count: countLessons(data.lessons),
+      semesterName,
+      selectedCourses: { codes: [...codes], complete: courseCodesComplete },
       entries: events,
       mappedDates: [...new Set(allDates.values())].sort(),
       warnings,

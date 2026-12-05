@@ -27,14 +27,15 @@ test('all-day and unknown-time items are not assigned invented times; midnight e
   assert.deepEqual(days.slice(0,2).map(d=>d.timed.map(x=>[x.from,x.through])),[[[1410,1440]],[[0,30]]]);
 });
 
-test('deadlines land at the exact Beijing minute without spilling into the following day or week', () => {
-  const midnight = { kind: 'deadline', ...event('Monday', '2026-11-30', '00:01', '00:01') };
-  const last = { kind: 'deadline', ...event('Sunday', '2026-12-06', '23:59', '23:59') };
-  const next = { kind: 'deadline', ...event('Next Monday', '2026-12-07', '00:00', '00:00') };
+test('zero-length timed items stay inside their Beijing day', () => {
+  const midnight = event('Monday', '2026-11-30', '00:00', '00:00');
+  const last = event('Sunday', '2026-12-06', '23:59', '23:59');
+  const next = event('Next Monday', '2026-12-07', '00:00', '00:00');
   const result = layoutWeek(week, [last, midnight, next]);
-  assert.deepEqual(result.days.flatMap(day => day.timed.map(({ item, point }) => [day.date, item.title, point])), [
-    ['2026-11-30', 'Monday', 1], ['2026-12-06', 'Sunday', 1439]
+  assert.deepEqual(result.days.flatMap(day => day.timed.map(({ item }) => [day.date, item.title])), [
+    ['2026-11-30', 'Monday'], ['2026-12-06', 'Sunday']
   ]);
-  assert.deepEqual(result.days[6].timed.map(({ from, visualEnd }) => [from, visualEnd]), [[1416, 1440]]);
-  assert.deepEqual(layoutWeek(week + 7 * 86_400_000, [last, next]).days[0].timed.map(({ item, point }) => [item.title, point]), [['Next Monday', 0]]);
+  assert.deepEqual(result.days[6].timed.map(({ from, visualEnd }) => [from, visualEnd]), [[1439, 1440]]);
+  assert.deepEqual(layoutWeek(week + 7 * 86_400_000, [last, next]).days[0].timed.map(({ item }) => item.title),
+    ['Next Monday']);
 });

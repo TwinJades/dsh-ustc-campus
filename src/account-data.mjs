@@ -1,12 +1,15 @@
 import { join } from 'node:path';
 import { createSnapshotCache } from './snapshot-cache.mjs';
-import { localTime, YOUTH_SERVICE } from './youth.mjs';
+import { enrollmentFromSummary, localTime, YOUTH_SERVICE } from './youth.mjs';
 import { DAY } from './calendar.mjs';
+import { BbTodoError, createBbTodos } from './bb-todos.mjs';
+import { termCodeFromLabel } from './bb.mjs';
 
 const HOUR = 60 * 60_000;
 const RECOVERY_RETRY_MS = 60_000;
 const AGES = { timetable: 6 * HOUR, exams: 2 * HOUR, enrolled: HOUR / 2 };
 const AGENDA_KEYS = Object.keys(AGES);
+const ASSIGNMENT_CACHE = 'assignments-by-term';
 const ASSIGNMENT_AGE = HOUR / 2;
 const RESERVATION_AGE = 5 * 60_000;
 const EMPTY = { state: 'not_connected', complete: false, entries: [] };
@@ -39,15 +42,130 @@ function toFeed(act) {
     title: act.title, url: YOUTH_SERVICE, date: start?.date ?? null,
     time: startClock && endClock ? `${startClock}-${endClock}` : startClock,
     location: act.location, start: start?.epoch ?? null, end: end?.epoch ?? null,
-    secondClassroom: true, organizer: act.organizer, enrollmentRatio: act.enrollmentRatio,
-    remainingSlots: act.remainingSlots, hours: act.hours, registered: act.registered
+    secondClassroom: true, organizer: act.organizer, enrollment: enrollmentFromSummary(act),
+    hours: act.hours, registered: act.registered
   };
+}
+
+function normalizeCachedEnrollment(item) {
+  if (!item || typeof item !== 'object') return item;
+  const existing = item.enrollment;
+  if (existing && typeof existing === 'object') {
+    return existing.state === 'cached' ? item : { ...item, enrollment: enrollmentFromSummary(existing) };
+  }
+  let enrolledCount = null;
+  let capacity = null;
+  let unlimited = false;
+  let series = false;
+  const ratio = typeof item.enrollmentRatio === 'string' ? item.enrollmentRatio.trim() : '';
+  if (ratio.includes('系列')) series = true;
+  else {
+    const match = /^(\d+)\/(\d+|不限|未知)$/.exec(ratio);
+    if (match) {
+      enrolledCount = Number(match[1]);
+      if (match[2] === '不限') unlimited = true;
+      else if (match[2] !== '未知') capacity = Number(match[2]);
+    }
+  }
+  const remainingSlots = Number.isSafeInteger(item.remainingSlots) && item.remainingSlots >= 0
+    ? item.remainingSlots
+    : null;
+  if (!series && !unlimited && capacity === null && enrolledCount === null && remainingSlots === null) return item;
+  return {
+    ...item,
+    enrollment: enrollmentFromSummary({ enrolledCount, capacity, unlimited, isSeries: series, remainingSlots })
+  };
+}
+
+const normalizedFeeds = new WeakMap();
+function normalizedFeed(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.extraItems)) return NO_FEED;
+  let normalized = normalizedFeeds.get(value);
+  if (!normalized) {
+    normalized = { ...value, extraItems: value.extraItems.map(normalizeCachedEnrollment) };
+    normalizedFeeds.set(value, normalized);
+  }
+  return normalized;
+}
+
+const BB_ID = /^bb_[A-Za-z0-9_]+:[A-Za-z0-9_]+$/;
+const BB_DUE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):00\+08:00$/;
+const BB_URL = /^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\//;
+
+function assignmentView(item, extra = {}) {
+  if (!item || typeof item !== 'object' || !BB_ID.test(item.id)) return null;
+  const title = typeof item.title === 'string' ? item.title.trim().slice(0, 300) : '';
+  const due = typeof item.dueAt === 'string' ? BB_DUE.exec(item.dueAt) : null;
+  if (!title || !due) return null;
+  const url = typeof item.url === 'string' && BB_URL.test(item.url) ? item.url : null;
+  return {
+    id: item.id,
+    kind: 'assignment',
+    title,
+    courseTitle: typeof item.courseTitle === 'string' ? item.courseTitle.trim().slice(0, 300) : '',
+    source: 'Blackboard',
+    dueAt: item.dueAt,
+    date: due[1],
+    time: due[2],
+    ...(url ? { url } : {}),
+    ...extra
+  };
+}
+
+/**
+ * Split one synced Blackboard snapshot into the right-hand todo lists.
+ * Confirmed submissions and verified submissions made from this app leave the
+ * open list; drafts and unknown pages stay open. A local completion is only
+ * shown while its assignment remains in the current-term snapshot, so records
+ * from a past term can never leak back into the dashboard.
+ */
+function assignmentBoard(snapshotItems, completedRecords, verified = new Set()) {
+  const current = new Map();
+  for (const item of Array.isArray(snapshotItems) ? snapshotItems : []) {
+    if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
+    const view = assignmentView(item);
+    if (view) current.set(item.id, { view, submitted: item.submitted === true });
+  }
+  const done = new Map();
+  for (const record of Array.isArray(completedRecords) ? completedRecords : []) {
+    if (record && typeof record.id === 'string') done.set(record.id, record);
+  }
+  const open = [];
+  const completed = [];
+  for (const { view, submitted } of current.values()) {
+    if (submitted || verified.has(view.id) || done.get(view.id)?.verified) {
+      completed.push({ ...view, done: true, doneReason: 'submitted' });
+    } else if (!done.has(view.id)) open.push(view);
+  }
+  for (const record of done.values()) {
+    const existing = current.get(record.id);
+    if (!existing || record.verified || existing.submitted || verified.has(record.id)) continue;
+    const view = assignmentView(existing.view);
+    if (!view) continue;
+    completed.push({ ...view, done: true, doneReason: 'local', completedAt: record.completedAt });
+  }
+  open.sort((a, b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));
+  completed.sort((a, b) => {
+    if (a.doneReason !== b.doneReason) return a.doneReason === 'local' ? -1 : 1;
+    if (a.doneReason === 'local') {
+      return (b.completedAt ?? 0) - (a.completedAt ?? 0) || a.dueAt.localeCompare(b.dueAt);
+    }
+    return a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id);
+  });
+  return { open, completed };
+}
+
+function assignmentState(snapshot, items) {
+  if (!usable(snapshot)) return items.length ? 'partial' : (snapshot?.state ?? 'not_connected');
+  if (snapshot.complete !== true) return 'partial';
+  return items.length ? 'ok' : 'empty';
 }
 
 export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary, createExams, now = Date.now }) {
   const cache = createSnapshotCache(join(dir, 'school-cache.json'), { now });
   if (!school.ownsCachedData()) cache.clear();
   const exams = createExams(cache);
+  const todos = createBbTodos(dir ? join(dir, 'bb-todos.json') : null, { now });
   let epoch = 0;
   let closed = false;
   let restoring;
@@ -55,6 +173,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   let titledSnapshot;
   let titles = [];
   const supplementStatus = new Map();
+  const verifiedAssignments = new Set();
   let lastSchoolState = school.status().state;
 
   function timetable(force) {
@@ -73,7 +192,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     return cache.refresh(key, async () => {
       const owner = epoch;
       let snapshot;
-      try { snapshot = await load(); }
+      try { snapshot = await load(force); }
       catch (error) {
         const disconnected = ['SCHOOL_NOT_CONNECTED', 'authentication_required'].includes(error?.code);
         snapshot = { ...EMPTY, state: disconnected ? 'not_connected' : 'unavailable' };
@@ -85,18 +204,31 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       }
       return snapshot;
     }, { maxAge, force, accept: value => value?.complete || ((usable(value) || value?.state === 'partial')
-      && (key !== 'assignments' || !cache.get(key)?.value.complete)) });
+      && (key !== ASSIGNMENT_CACHE || !cache.get(key)?.value.complete || cache.get(key)?.value.term !== value.term)) });
   }
 
-  const assignmentsSource = bb && { key: 'assignments', load: bb.agenda, maxAge: ASSIGNMENT_AGE };
+  function assignmentScope(snapshot = cache.get('timetable')?.value) {
+    return termCodeFromLabel(snapshot?.semesterName);
+  }
+
+  const assignmentsSource = bb && { key: ASSIGNMENT_CACHE, maxAge: ASSIGNMENT_AGE, async load(force) {
+    const current = cache.get('timetable');
+    const term = assignmentScope(current?.value);
+    if (!force && term && now() - current.at < AGES.timetable) return bb.agenda({ term });
+    const snapshot = await timetable(force || !term).catch(() => undefined);
+    return bb.agenda({ term: assignmentScope(snapshot) });
+  } };
   const hsSource = hsLibrary && { key: 'library-hs', load: () => hsLibrary.agenda({}), maxAge: RESERVATION_AGE };
   const westSource = window => ({ key: window.key, load: () => libraryBooking.agenda(window), maxAge: RESERVATION_AGE });
 
-  function refreshAfterWrite(key, load) {
+  function refreshAfterWrite(key, load, after) {
     const owner = epoch;
     const pending = cache.syncing(key) && load(false);
     const refresh = () => owner === epoch && !closed && load(true);
-    void (pending ? pending.then(refresh, refresh) : refresh()).catch(() => {});
+    const task = pending ? pending.then(refresh, refresh) : refresh();
+    void Promise.resolve(task).then(() => {
+      if (owner === epoch && !closed) after?.();
+    }).catch(() => {});
   }
 
   function refreshReservations(campus, date) {
@@ -155,6 +287,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     function syncSupplements() {
       for (const source of supplements) {
         if (force) reads.push(refreshSupplement(source, true));
+        else if (source === assignmentsSource && assignmentScope() && cache.get(source.key)?.value?.term
+          && cache.get(source.key)?.value.term !== assignmentScope()) void refreshSupplement(source, true);
         else if (cache.due(source.key, source.maxAge)) void refreshSupplement(source, false);
       }
     }
@@ -208,28 +342,46 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       if (!visible || !source) return EMPTY;
       const cached = cache.get(source.key)?.value ?? EMPTY;
       const last = supplementStatus.get(source.key);
-      return last ? { ...last, entries: cached.entries } : cached;
+      return last ? { ...cached, ...last } : cached;
     }
     const [schoolData, exam = EMPTY, enrolled = EMPTY] = rows;
     const course = schoolData && school.sliceAgenda(schoolData, { from, through });
     const examRows = exam.entries.filter(entry => inRange(entry, from, through));
     const youthRows = enrolled.entries.filter(entry => inRange(entry, from, through));
-    const assignments = supplemental(assignmentsSource);
-    const deadlines = assignments.entries.filter(entry => inRange(entry, from, through));
+    const cachedAssignments = supplemental(assignmentsSource);
+    const currentTerm = assignmentScope(schoolData);
+    const assignments = currentTerm && cachedAssignments.term !== currentTerm ? EMPTY : cachedAssignments;
+    const assignmentItems = Array.isArray(assignments.items) ? assignments.items : [];
+    const assignmentRows = assignmentBoard(assignmentItems, visible ? todos.list() : [],
+      visible ? verifiedAssignments : new Set());
     const bookings = reservationSources.map(supplemental);
     const reservationRows = bookings.flatMap(snapshot => snapshot.entries.filter(entry => inRange(entry, from, through)));
     return {
       school: { state: course?.state ?? school.status().state, complete: course?.complete ?? false },
       exams: { state: usable(exam) ? examRows.length ? 'ok' : 'empty' : exam.state, complete: exam.complete },
       youth: { state: enrolled.state, complete: enrolled.complete, verifiedCount: youthRows.length },
-      assignments: { state: deadlines.length ? 'ok' : usable(assignments) ? assignments.complete ? 'empty' : 'partial' : assignments.state,
-        complete: assignments.complete },
+      assignments: {
+        state: assignmentState(assignments, assignmentItems),
+        complete: assignments.complete === true,
+        term: assignments.term ?? null,
+        open: assignmentRows.open,
+        completed: assignmentRows.completed
+      },
       reservations: { count: reservationRows.length, complete: bookings.every(snapshot => snapshot.complete) },
-      schoolEntries: [...(course?.entries ?? []), ...examRows, ...youthRows, ...deadlines, ...reservationRows],
+      schoolEntries: [...(course?.entries ?? []), ...examRows, ...youthRows, ...reservationRows],
       stale: current && !force && (hit || syncing),
       syncing: current && syncing,
       cachedAt: school.ownsCachedData() ? cache.get('timetable')?.at ?? null : null
     };
+  }
+
+  async function selectedCourses() {
+    if (closed || !school.ownsCachedData()) return null;
+    const owner = epoch;
+    const cached = cache.get('timetable');
+    const result = cached?.value.selectedCourses && now() - cached.at < AGES.timetable
+      ? cached.value : await timetable(true);
+    return owner === epoch && !closed ? result?.selectedCourses ?? null : null;
   }
 
   function courseTitles() {
@@ -242,7 +394,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   }
 
   function feed() {
-    return (school.ownsCachedData() && cache.get('enrolling')?.value) || NO_FEED;
+    const cached = school.ownsCachedData() && cache.get('enrolling')?.value;
+    return cached ? normalizedFeed(cached) : NO_FEED;
   }
 
   function refreshFeed(force) {
@@ -258,7 +411,45 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     }, { maxAge: 5 * 60_000, force, accept: Boolean });
   }
 
-  return { cache, exams, agenda, timetableFor, courseTitles, feed, refreshFeed, refreshReservations,
+  function mutateAssignment(data) {
+    if (!school.ownsCachedData()) throw new BbTodoError('请先连接学校账号再管理 Blackboard 作业。');
+    if (!data || typeof data !== 'object' || typeof data.id !== 'string' || !BB_ID.test(data.id)) {
+      throw new BbTodoError('Blackboard 作业 ID 无效');
+    }
+    if (data.action === 'uncomplete') return todos.uncomplete(data.id);
+    if (data.action !== 'complete') throw new BbTodoError('操作须为 complete 或 uncomplete');
+    const snapshot = cache.get(ASSIGNMENT_CACHE)?.value;
+    const item = (Array.isArray(snapshot?.items) ? snapshot.items : []).find((row) => row?.id === data.id);
+    if (!item) throw new BbTodoError('该 Blackboard 作业不在当前同步结果中，请刷新后再试');
+    if (item.submitted === true) throw new BbTodoError('该作业已确认在 Blackboard 提交，不需要再标记完成');
+    return todos.complete(item);
+  }
+
+  function markAssignmentSubmitted(courseId, contentId) {
+    if (!school.ownsCachedData()) return { status: 'ignored' };
+    const id = `bb_${courseId}:${contentId}`;
+    if (!BB_ID.test(id)) throw new BbTodoError('Blackboard 作业 ID 无效');
+    const alreadyVerified = verifiedAssignments.has(id);
+    verifiedAssignments.add(id);
+    const completeCached = () => {
+      const snapshot = cache.get(ASSIGNMENT_CACHE)?.value;
+      const item = (Array.isArray(snapshot?.items) ? snapshot.items : []).find((row) => row?.id === id);
+      if (!item || item.submitted === true) return;
+      try { todos.complete(item, { verified: true }); }
+      catch (error) { if (!(error instanceof BbTodoError)) throw error; }
+    };
+    // The verified receipt makes the dashboard item done in this session even
+    // while the cached snapshot still says "not submitted". A local record
+    // keeps it crossed out across restarts until the official state catches up.
+    completeCached();
+    if (!alreadyVerified) {
+      refreshAfterWrite(ASSIGNMENT_CACHE, (force) => refreshSupplement(assignmentsSource, force), completeCached);
+    }
+    return { status: 'completed', id };
+  }
+
+  return { cache, exams, agenda, timetableFor, selectedCourses, courseTitles, feed, refreshFeed, refreshReservations,
+    mutateAssignment, markAssignmentSubmitted,
     refreshEnrollment: () => refreshAfterWrite('enrolled', refreshYouth),
     invalidate() {
       epoch++;
@@ -267,12 +458,15 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       lastSchoolState = 'signed_out';
       titledSnapshot = undefined;
       supplementStatus.clear();
+      verifiedAssignments.clear();
       titles = [];
+      todos.clear();
       cache.clear();
     },
     close() {
       closed = true;
       epoch++;
+      verifiedAssignments.clear();
       cache.cancelPending();
     }
   };

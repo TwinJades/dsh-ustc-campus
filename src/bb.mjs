@@ -260,6 +260,78 @@ async function fetchPage(context, rawUrl, { timeout = REQUEST_TIMEOUT_MS, stopAt
   throw new BbError('BB 页面跳转次数超过限制，已停止。', 'upstream_error');
 }
 
+const TERM_CODE = /^20\d{2}(?:FA|SP|SU|WI)$/;
+const TERM_IN_TEXT = /\b(20\d{2})(FA|SP|SU|WI)\b/i;
+
+export function termCodeFromLabel(raw) {
+  const text = cleanText(raw, 200);
+  if (!text) return null;
+  const code = TERM_IN_TEXT.exec(text);
+  if (code) return `${code[1]}${code[2].toUpperCase()}`;
+  const range = /(20\d{2})\s*[-–—~至]\s*(20\d{2})/.exec(text);
+  if (range) {
+    if (/第三|夏季|暑期|夏学期|Summer/i.test(text)) return `${range[2]}SU`;
+    if (/第二|春季|春学期|Spring/i.test(text)) return `${range[2]}SP`;
+    if (/第一|秋季|秋学期|Autumn|Fall/i.test(text)) return `${range[1]}FA`;
+  }
+  const year = /(20\d{2})\s*年?/.exec(text);
+  if (year) {
+    if (/秋|Fall|Autumn/i.test(text)) return `${year[1]}FA`;
+    if (/春|Spring/i.test(text)) return `${year[1]}SP`;
+    if (/夏|暑期|Summer/i.test(text)) return `${year[1]}SU`;
+    if (/冬|Winter/i.test(text)) return `${year[1]}WI`;
+  }
+  const season = /(Fall|Spring|Summer|Winter)\s*(20\d{2})/i.exec(text);
+  if (season) {
+    const kind = /^fall$/i.test(season[1]) ? 'FA' : /^spring$/i.test(season[1]) ? 'SP'
+      : /^summer$/i.test(season[1]) ? 'SU' : 'WI';
+    return `${season[2]}${kind}`;
+  }
+  return null;
+}
+
+function parseCourseIdentity(raw) {
+  const text = cleanText(raw, MAX_TITLE_CHARS);
+  const colon = text.search(/[:：]/);
+  const identifier = colon > 0 ? text.slice(0, colon).trim() : '';
+  const local = identifier ? TERM_IN_TEXT.exec(identifier) : null;
+  const remote = local ? null : TERM_IN_TEXT.exec(text);
+  const match = local ?? remote;
+  const term = match ? `${match[1]}${match[2].toUpperCase()}` : null;
+  let courseCode = null;
+  if (identifier) {
+    const prefix = identifier.slice(0, local ? local.index : identifier.length).replace(/[._\s-]+$/, '');
+    const match = /^([A-Za-z][A-Za-z0-9]{1,19})(?:[._-]\d+)?$/.exec(prefix);
+    if (match) courseCode = match[1].toUpperCase();
+  }
+  return { term, courseCode };
+}
+
+function parsePortalTerm(html) {
+  const $ = load(html);
+  let selected = null;
+  $('select').each((_, node) => {
+    if (selected) return;
+    const select = $(node);
+    if (!/term|semester|xueqi|xq/i.test(`${select.attr('name') ?? ''} ${select.attr('id') ?? ''}`)) return;
+    const option = select.find('option').filter((_, child) => {
+      const node = $(child);
+      return node.is('[selected]') || node.attr('selected') !== undefined;
+    }).first();
+    if (option.length) selected = termCodeFromLabel(`${option.attr('value') ?? ''} ${option.text()}`);
+  });
+  if (selected) return selected;
+  let current = null;
+  $('[class*="termHeading"]').each((_, node) => {
+    if (current) return;
+    const item = $(node);
+    if (/\bcurrent\b|当前|本学期/i.test(`${item.attr('class') ?? ''} ${item.text()}`)) {
+      current = termCodeFromLabel(item.text());
+    }
+  });
+  return current;
+}
+
 function parseCourses(html) {
   const $ = load(html);
   const courses = new Map();
@@ -279,15 +351,27 @@ function parseCourses(html) {
     const title = cleanText($(anchor).text());
     if (!title) return;
     if (!courses.has(identifier)) {
+      const identity = parseCourseIdentity(title);
+      let term = identity.term;
+      if (!term) {
+        const list = $(anchor).closest('ul');
+        const heading = list.length
+          ? list.parent().prevAll('h3, h4').filter((_, node) => /termHeading/i.test($(node).attr('class') ?? '')).first()
+          : null;
+        if (heading?.length) term = termCodeFromLabel(heading.text());
+      }
       courses.set(identifier, {
         courseId: identifier,
         title,
-        path: `${url.pathname}${url.search}`
+        path: `${url.pathname}${url.search}`,
+        term: term ?? null,
+        courseCode: identity.courseCode
       });
     }
   });
   return [...courses.values()];
 }
+
 
 function parseMenuLinks(html, courseId) {
   const $ = load(html);
@@ -605,26 +689,40 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
   return next;
 }
 
-async function readAssignmentAgenda(context) {
+function catalogDue(assignment) {
+  for (const line of assignment.dueText ?? []) {
+    if (!/截止|到期|提交时限|最后提交|\bdue\b|\bdeadline\b/i.test(line)) continue;
+    const first = DEADLINE_PATTERN.exec(line);
+    // Two timed dates can describe an opening and a deadline. Prefer the labelled detail field.
+    if (!first || DEADLINE_PATTERN.test(line.slice(first.index + first[0].length))) continue;
+    const dueAt = deadline(first[0]);
+    if (dueAt) return dueAt;
+  }
+  return null;
+}
+
+function confirmedSubmission(review) {
+  return review.pageKind === 'submission_history'
+    && review.submissionState === 'historical_attempt_present';
+}
+
+async function readAssignmentAgenda(context, scope = null) {
   const stopAt = performance.now() + AGENDA_SCAN_MS;
   const portal = await fetchPage(context, BB_PORTAL_PATH, { stopAt });
-  const courses = parseCourses(portal.text);
-  if (!courses.length) return { state: 'unavailable', complete: false, entries: [] };
+  const portalCourses = parseCourses(portal.text);
+  if (!portalCourses.length) return { state: 'unavailable', complete: false, items: [], term: null };
+  const term = (scope && TERM_CODE.test(scope.term ?? '') ? scope.term : null) ?? parsePortalTerm(portal.text);
+  if (!term || !portalCourses.some(course => course.term)) {
+    return { state: 'unavailable', complete: false, items: [], term: null };
+  }
+  const courses = portalCourses.filter(course => course.term === term);
+  if (!courses.length) return { state: 'empty', complete: true, items: [], term };
 
   const listings = await mapLimited(courses, 4, course =>
     listAssignmentsInternal(context, course.courseId, 15, 50, false, stopAt));
   let complete = true;
   let listed = false;
-  const entries = [];
-  const missing = [];
-  function add(assignment, course, dueAt, url) {
-    const start = Date.parse(dueAt);
-    entries.push({
-      id: `bb_${course.courseId}:${assignment.contentId}`, kind: 'deadline',
-      title: assignment.title, courseTitle: course.title, source: 'Blackboard',
-      date: dueAt.slice(0, 10), start, end: start, url
-    });
-  }
+  const candidates = [];
   for (const [i, listing] of listings.entries()) {
     if (listing.status === 'rejected') {
       if (listing.reason?.code === 'authentication_required') throw listing.reason;
@@ -638,32 +736,66 @@ async function readAssignmentAgenda(context) {
       let url;
       try { url = reviewUrl(assignment, course.courseId, assignment.contentId); }
       catch (error) { if (!(error instanceof BbError)) throw error; }
-      let dueAt;
-      for (const line of assignment.dueText) {
-        if (!/截止|到期|提交时限|最后提交|\bdue\b|\bdeadline\b/i.test(line)) continue;
-        const first = DEADLINE_PATTERN.exec(line);
-        // Two timed dates can describe an opening and a deadline. Prefer the labelled detail field.
-        if (!first || DEADLINE_PATTERN.test(line.slice(first.index + first[0].length))) continue;
-        dueAt = deadline(first[0]);
-        if (dueAt) break;
-      }
-      if (dueAt) add(assignment, course, dueAt, url ?? new URL(course.path, BB_ORIGIN).href);
-      else if (url) missing.push({ assignment, course, url });
-      else complete = false;
+      candidates.push({ assignment, course, url, dueAt: catalogDue(assignment) });
     }
   }
-  const details = await mapLimited(missing, 4, async ({ assignment, course, url }) => {
-    const page = await fetchPage(context, url, { timeout: REVIEW_TIMEOUT_MS, stopAt });
-    const { dueAt } = parseReview(page.text, { assignment });
-    if (dueAt) add(assignment, course, dueAt, url);
+
+  // One read-only review page per assignment reveals the official submission
+  // state. A timed-out or unverified page stays unknown and therefore open:
+  // drafts and unknown pages are never reported as submitted.
+  const checked = await mapLimited(candidates, 4, async (entry) => {
+    if (!entry.url) return { ...entry, status: 'unknown', timedOut: false };
+    if (performance.now() >= stopAt) return { ...entry, status: 'unknown', timedOut: true };
+    try {
+      const page = await fetchPage(context, entry.url, { timeout: REVIEW_TIMEOUT_MS, stopAt });
+      const review = parseReview(page.text, { assignment: entry.assignment });
+      return {
+        ...entry,
+        dueAt: entry.dueAt ?? review.dueAt,
+        status: review.submissionState,
+        submitted: confirmedSubmission(review),
+        submittedAt: review.attemptTimeText ?? null
+      };
+    } catch (error) {
+      if (error instanceof BbError && error.code === 'authentication_required') throw error;
+      return { ...entry, status: 'unknown', timedOut: false };
+    }
   });
-  for (const detail of details) {
-    if (detail.status === 'fulfilled') continue;
-    if (detail.reason?.code === 'authentication_required') throw detail.reason;
-    complete = false;
+
+  const items = [];
+  for (const outcome of checked) {
+    if (outcome.status === 'rejected') {
+      if (outcome.reason?.code === 'authentication_required') throw outcome.reason;
+      complete = false;
+      continue;
+    }
+    const entry = outcome.value;
+    if (entry.timedOut || entry.status === 'unknown') complete = false;
+    if (!entry.dueAt) continue;
+    const title = cleanText(entry.assignment.title);
+    if (!title) continue;
+    const id = `bb_${entry.course.courseId}:${entry.assignment.contentId}`;
+    items.push({
+      id,
+      title,
+      courseTitle: cleanText(entry.course.title),
+      source: 'Blackboard',
+      dueAt: entry.dueAt,
+      date: entry.dueAt.slice(0, 10),
+      time: entry.dueAt.slice(11, 16),
+      url: entry.url ?? new URL(entry.course.path, BB_ORIGIN).href,
+      submitted: entry.submitted === true,
+      status: entry.status,
+      ...(entry.submittedAt ? { submittedAt: cleanText(entry.submittedAt, 200) } : {})
+    });
   }
-  return { state: entries.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable', complete,
-    entries: entries.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id)) };
+  items.sort((a, b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));
+  return {
+    state: items.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable',
+    complete,
+    items,
+    term
+  };
 }
 
 function formValues($, form, name) {
@@ -1306,20 +1438,30 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
   };
 
   const api = {
-    agenda() {
-      return run(readAssignmentAgenda, true);
+    agenda(scope = null) {
+      if (scope != null) {
+        requireValue(typeof scope === 'object' && !Array.isArray(scope), 'BB 日程范围无效。');
+        requireValue(scope.term == null || (typeof scope.term === 'string' && TERM_CODE.test(scope.term)),
+          'BB 学期格式无效；示例为 2026FA。');
+        requireValue(scope.startDate == null || (typeof scope.startDate === 'string'
+          && /^20\d{2}-\d{2}-\d{2}$/.test(scope.startDate)), 'BB 日程起始日期无效。');
+        requireValue(scope.courseCodes == null || (Array.isArray(scope.courseCodes)
+          && scope.courseCodes.length <= 100
+          && scope.courseCodes.every((code) => typeof code === 'string' && code.length <= 64)),
+        'BB 课程代码无效。');
+      }
+      return run((context) => readAssignmentAgenda(context, scope), true);
     },
 
     async listCourses({ keyword = '', term = '' } = {}) {
       boundedText(keyword, 200, '课程关键字');
-      requireValue(!term || /^20\d{2}(?:FA|SP|SU|WI)$/.test(term),
-        '学期格式无效；示例为 2026FA。');
+      requireValue(!term || TERM_CODE.test(term), '学期格式无效；示例为 2026FA。');
       return run(async (context) => {
         const page = await fetchPage(context, BB_PORTAL_PATH);
         const courses = parseCourses(page.text);
         const filtered = courses.filter((course) =>
           course.title.toLowerCase().includes(keyword.toLowerCase())
-          && (!term || course.title.includes(term)));
+          && (!term || course.term === term || course.title.toUpperCase().includes(term)));
         return {
           courses: filtered,
           count: filtered.length,

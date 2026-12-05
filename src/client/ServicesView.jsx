@@ -25,8 +25,19 @@ import {
   MdStatusBanner,
   SafeLink
 } from './ui.jsx';
+import { TrainingPlanDialog } from './TrainingPlanDialog.jsx';
 
 const QUICK_LINKS = [
+  {
+    title: '我的科大网页版',
+    desc: '第三方校园服务导航',
+    url: 'https://wdkd.feixu.site/'
+  },
+  {
+    title: 'USTC 评课社区',
+    desc: '第三方课程评价与教师检索',
+    url: 'https://icourse.club/'
+  },
   {
     title: '也西书架',
     desc: '公开课程资料与往年试卷索引',
@@ -56,6 +67,11 @@ const QUICK_LINKS = [
     title: '高新园区图书馆预约',
     desc: '高新图书馆研讨室与座位预约',
     url: 'https://hs.lib.ustc.edu.cn/'
+  },
+  {
+    title: '教务办事指南',
+    desc: '缓考、补考、成绩单与在读证明',
+    url: 'https://www.teach.ustc.edu.cn/service/svc-student/'
   }
 ];
 
@@ -69,6 +85,7 @@ function formatCountdown(diffMin) {
 
 export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoolDialog }) {
   const [gradesOpen, setGradesOpen] = useState(false);
+  const [planOpen, setPlanOpen] = useState(false);
 
   return (
     <div className="uc-page-container">
@@ -84,8 +101,8 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
             onOpenSchoolDialog={onOpenSchoolDialog}
           />
         </div>
-        <div className="uc-col-span-12">
-          <QuickLinksSection onOpenGrades={() => setGradesOpen(true)} />
+        <div className="uc-col-span-12 uc-service-shortcuts">
+          <QuickLinksSection onOpenGrades={() => setGradesOpen(true)} onOpenPlan={() => setPlanOpen(true)} />
         </div>
       </div>
 
@@ -98,6 +115,13 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
           setGradesOpen(false);
           onOpenSchoolDialog?.();
         }}
+      />
+      <TrainingPlanDialog
+        open={planOpen}
+        onClose={() => setPlanOpen(false)}
+        accountVersion={accountVersion}
+        schoolStatus={schoolStatus}
+        onOpenSchoolDialog={onOpenSchoolDialog}
       />
     </div>
   );
@@ -632,50 +656,52 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   );
 }
 
-function QuickLinksSection({ onOpenGrades }) {
+function QuickLinkContent({ title, desc, external }) {
   return (
-    <section className="uc-surface-card" aria-label="成绩与校内常用直达">
-      <div className="uc-section-head">
-        <h2 className="uc-section-title">个人查询与校内常用直达</h2>
-      </div>
-      <div className="uc-quick-links">
-        <button
-          type="button"
-          className="uc-quick-link-card uc-quick-link-card--action"
-          onClick={onOpenGrades}
-        >
-          <div style={{ minWidth: 0 }}>
-            <div className="uc-quick-card-head">
-              <GradeIcon size={16} />
-              <span>成绩与绩点</span>
-            </div>
-            <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
-              点击查看
-            </div>
-          </div>
-          <ChevronRightIcon size={16} />
-        </button>
+    <>
+      <span className="uc-quick-link-text">
+        <span className="uc-quick-link-title">{title}</span>
+        <span className="uc-quick-link-desc">{desc}</span>
+      </span>
+      {external ? <ExternalLinkIcon size={16} /> : <ChevronRightIcon size={16} />}
+    </>
+  );
+}
 
-        {QUICK_LINKS.map((item) => (
-          <a
-            key={item.url}
-            href={item.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="uc-quick-link-card"
-          >
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 600, fontSize: 'var(--md-sys-typescale-title-small-size)' }}>
-                {item.title}
-              </div>
-              <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
-                {item.desc}
-              </div>
-            </div>
-            <ExternalLinkIcon size={16} />
-          </a>
-        ))}
-      </div>
-    </section>
+function QuickLinksSection({ onOpenGrades, onOpenPlan }) {
+  return (
+    <>
+      <section className="uc-surface-card" aria-label="个人学业">
+        <div className="uc-section-head">
+          <h2 className="uc-section-title">个人学业</h2>
+        </div>
+        <div className="uc-quick-links uc-quick-links--personal">
+          <button type="button" className="uc-quick-link-card" onClick={onOpenGrades} aria-haspopup="dialog">
+            <QuickLinkContent title="成绩与绩点" desc="查看成绩单与学期汇总" />
+          </button>
+          <button type="button" className="uc-quick-link-card" onClick={onOpenPlan} aria-haspopup="dialog">
+            <QuickLinkContent title="培养方案进度" desc="读取本人教务方案，按模块查看修读要求" />
+          </button>
+        </div>
+      </section>
+      <section className="uc-surface-card" aria-label="常用网站直达">
+        <div className="uc-section-head">
+          <h2 className="uc-section-title">常用网站直达</h2>
+        </div>
+        <div className="uc-quick-links">
+          {QUICK_LINKS.map((item) => (
+            <a
+              key={item.url}
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="uc-quick-link-card"
+            >
+              <QuickLinkContent title={item.title} desc={item.desc} external />
+            </a>
+          ))}
+        </div>
+      </section>
+    </>
   );
 }

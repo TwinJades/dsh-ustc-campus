@@ -14,7 +14,7 @@ const MAX_SCHOOL_ENTRIES = 2000;
 const FEED_SNAPSHOT_LIMIT = 12;
 const NO_EXTRA_ITEMS = [];
 const localKinds = new Set(['course', 'exam']);
-const schoolKinds = new Set(['exam', 'event', 'deadline', 'reservation']);
+const schoolKinds = new Set(['exam', 'event', 'reservation']);
 const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
 export class CampusInputError extends Error {}
 function clockMinutes(value) {
@@ -142,7 +142,6 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
         allDay: item.allDay === true || (startClock == null && !Number.isFinite(item.start)),
         location,
         source,
-        ...(item.kind === 'deadline' && { courseTitle: sanitizeText(item.courseTitle, 300) }),
         ...(item.url && { url: item.url }),
         school: true,
         external: true,

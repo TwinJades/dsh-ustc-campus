@@ -35,6 +35,42 @@ import {
 
 const PAGE_SIZE = 20;
 
+function YouthQuotaBadges({ item }) {
+  const enrollment = item?.enrollment;
+  if (!enrollment || typeof enrollment !== 'object') return null;
+  const series = enrollment.series === true;
+  const unlimited = enrollment.unlimited === true || enrollment.capacity === 0;
+  const capacity = Number.isSafeInteger(enrollment.capacity) && enrollment.capacity > 0
+    ? enrollment.capacity
+    : null;
+  const enrolled = Number.isSafeInteger(enrollment.enrolledCount) && enrollment.enrolledCount >= 0
+    ? enrollment.enrolledCount
+    : null;
+  const remaining = Number.isSafeInteger(enrollment.remainingSlots) && enrollment.remainingSlots >= 0
+    ? enrollment.remainingSlots
+    : null;
+  if (!series && !unlimited && capacity === null && enrolled === null && remaining === null) return null;
+  return (
+    <>
+      {series ? <MdBadge tone="neutral">名额看子场次</MdBadge> : null}
+      {!series && unlimited ? <MdBadge tone="neutral">名额不限</MdBadge> : null}
+      {!series && !unlimited && capacity !== null && enrolled === null ? (
+        <MdBadge tone="neutral" className="uc-tabular">限额 {capacity}</MdBadge>
+      ) : null}
+      {!series && enrolled !== null ? (
+        <MdBadge tone={remaining === 0 ? 'error' : 'neutral'} className="uc-tabular">
+          {capacity !== null ? `已报名 ${enrolled}/${capacity}` : `已报名 ${enrolled}`}
+        </MdBadge>
+      ) : null}
+      {!series && remaining !== null ? (
+        <MdBadge tone={remaining === 0 ? 'error' : 'success'} className="uc-tabular">
+          {remaining === 0 ? '已满' : `余 ${remaining}`}
+        </MdBadge>
+      ) : null}
+    </>
+  );
+}
+
 function buildPageNumbers(current, total) {
   if (total <= 7) {
     return Array.from({ length: total }, (_, i) => i + 1);
@@ -93,6 +129,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const [likedIds, setLikedIds] = useState(() => new Set());
   const [hiddenIds, setHiddenIds] = useState(() => new Set());
   const [showSourcesSummary, setShowSourcesSummary] = useState(false);
+  const [youthFetchedAt, setYouthFetchedAt] = useState(null);
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
@@ -154,11 +191,12 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     }
   }, [buildQueryArgs, loadFeed]);
 
-  // Reset to page 1 when account changes
+  // Reset to the first page and forget the previous account's youth cache time.
   useEffect(() => {
     if (prevAccountRef.current !== accountVersion) {
       prevAccountRef.current = accountVersion;
       setPage(1);
+      setYouthFetchedAt(null);
     }
   }, [accountVersion]);
 
@@ -195,6 +233,11 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
       map.set(s.id, s.label);
     }
     return map;
+  }, [feedData?.sources]);
+
+  useEffect(() => {
+    const fetchedAt = (feedData?.sources ?? []).find((s) => s.id === 'youth-enrolling')?.fetchedAt;
+    if (Number.isFinite(fetchedAt)) setYouthFetchedAt(fetchedAt);
   }, [feedData?.sources]);
 
   const visibleItems = useMemo(
@@ -298,6 +341,12 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
   return (
     <div ref={containerRef} className="uc-page-container uc-page-container--narrow">
+      {youthFetchedAt ? (
+        <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+          青春科大二课缓存更新于 {shIsoDate(youthFetchedAt)} {shClock(youthFetchedAt)}
+        </div>
+      ) : null}
+
       {/* Controls & Filters */}
       <div className="uc-surface-card uc-feed-controls">
         <div className="uc-feed-bar-top">
@@ -504,14 +553,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                       {isYouth ? <MdBadge tone="tertiary">第二课堂</MdBadge> : null}
                       {item.registered === true ? <MdBadge tone="success">已报名</MdBadge> : null}
                       {item.hours != null ? <MdBadge tone="secondary" className="uc-tabular">{item.hours} 学时</MdBadge> : null}
-                      {item.enrollmentRatio ? (
-                        <MdBadge tone="neutral" className="uc-tabular">名额 {item.enrollmentRatio}</MdBadge>
-                      ) : null}
-                      {typeof item.remainingSlots === 'number' ? (
-                        <MdBadge tone={item.remainingSlots > 0 ? 'success' : 'error'} className="uc-tabular">
-                          {item.remainingSlots > 0 ? `余 ${item.remainingSlots}` : '已满'}
-                        </MdBadge>
-                      ) : null}
+                      {isYouth ? <YouthQuotaBadges item={item} /> : null}
                       {item.past && item.start != null ? <MdBadge tone="neutral">已结束</MdBadge> : null}
                     </div>
 

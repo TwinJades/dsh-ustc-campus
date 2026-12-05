@@ -1,0 +1,148 @@
+import React, { useEffect, useId, useState } from 'react';
+import { campusApi } from './api.mjs';
+import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
+
+const PERSONAL_PLAN_URL = 'https://jw.ustc.edu.cn/for-std/program';
+const COURSE_STATES = {
+  matched: { label: '已通过', tone: 'success' },
+  in_progress: { label: '本学期在修', tone: 'primary' },
+  failed: { label: '未通过', tone: 'error' },
+  unmatched: { label: '未见修读记录', tone: 'neutral' },
+  unknown: { label: '待核对', tone: 'warning' }
+};
+
+function usePlanRequest(key) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (key == null) return;
+    const controller = new AbortController();
+    const finish = (result) => {
+      if (!controller.signal.aborted) setSnapshot({ key, attempt, ...result });
+    };
+    campusApi('plan-read', {}, controller.signal).then(
+      value => finish({ value }),
+      error => finish({ error: error.message })
+    );
+    return () => controller.abort();
+  }, [key, attempt]);
+  const current = snapshot?.key === key && snapshot.attempt === attempt ? snapshot : null;
+  return { value: current?.value, error: current?.error, retry: () => setAttempt(n => n + 1) };
+}
+
+function CourseRow({ course }) {
+  const status = COURSE_STATES[course.match];
+  return (
+    <li>
+      <div>
+        <strong>{course.name || course.code}</strong>
+        <div className="uc-muted">
+          {[course.code, course.required ? '必修' : '选修候选', course.credits != null && `${course.credits} 学分`, ...course.terms].filter(Boolean).join(' · ')}
+        </div>
+      </div>
+      {status && (course.required || course.match !== 'unmatched') ? <MdBadge tone={status.tone}>{status.label}</MdBadge> : null}
+    </li>
+  );
+}
+
+function ModuleRequirements({ module }) {
+  const constraints = [
+    module.requiredCredits > 0 && `要求 ${module.requiredCredits} 学分`,
+    module.requiredCourseCount > 0 && `要求 ${module.requiredCourseCount} 门`,
+    module.requiredSubmoduleCount > 0 && `要求 ${module.requiredSubmoduleCount} 个子模块`,
+    module.creditsUpperLimit > 0 && `最多 ${module.creditsUpperLimit} 学分`,
+    module.courseUpperLimit > 0 && `最多 ${module.courseUpperLimit} 门`
+  ].filter(Boolean);
+  return constraints.length ? <span className="uc-plan-requirement uc-muted">{constraints.join(' · ')}</span> : null;
+}
+
+function PlanModules({ modules }) {
+  return modules.map((module, index) => (
+    <details className="uc-plan-module" key={`${module.name}:${index}`}>
+      <summary>
+        <strong>{module.name}</strong>
+        <ModuleRequirements module={module} />
+        {module.note && module.note.length <= 32 ? <span className="uc-muted">{module.note}</span> : null}
+      </summary>
+      <div className="uc-plan-module-body">
+        {module.note?.length > 32 ? <p className="uc-muted">{module.note}</p> : null}
+        {module.external ? <p className="uc-muted">此组引用其他培养要求，未列出的课程请到校方页面核对。</p> : null}
+        {module.courses.length ? (
+          <>
+            {module.courses.some(course => !course.required) ? <p className="uc-muted">选修候选不必全修，按本模块或上一级模块的要求选课。</p> : null}
+            <ul className="uc-plan-courses" role="list">
+              {module.courses.map((course, i) => <CourseRow key={`${course.code}:${i}`} course={course} />)}
+            </ul>
+          </>
+        ) : null}
+        {module.children.length ? <PlanModules modules={module.children} /> : null}
+        {!module.children.length && !module.courses.length && !module.note && !module.external ? (
+          <p className="uc-muted">该模块没有列出具体课程，请到校方页面核对。</p>
+        ) : null}
+      </div>
+    </details>
+  ));
+}
+
+function PlanProgress({ plan }) {
+  const { progress } = plan;
+  const titleId = useId();
+  return (
+    <>
+      <div>
+        <h3 className="uc-section-title">我的教务培养方案{plan.year ? ` · ${plan.year} 级` : ''}</h3>
+      </div>
+      <div className="uc-kpi-grid">
+        <div className="uc-kpi-card">
+          <span className="uc-kpi-label">方案要求总学分</span>
+          <span className="uc-kpi-value uc-tabular">{plan.requiredCredits ?? '—'}</span>
+        </div>
+        {progress.state === 'ok' ? (
+          <>
+            <div className="uc-kpi-card">
+              <span className="uc-kpi-label">主修成绩单已通过学分</span>
+              <span className="uc-kpi-value uc-tabular">{progress.passedCredits ?? '—'}</span>
+            </div>
+          </>
+        ) : null}
+      </div>
+      {progress.state === 'ok' ? (
+        <MdStatusBanner>课程状态按课号对照成绩单和本学期已选课程。选修候选不等于必修；替代课和学分认定以教务审核为准。</MdStatusBanner>
+      ) : (
+        <MdStatusBanner tone="warning">暂时无法核对本人主修成绩；下方仍是教务分配给你的方案。</MdStatusBanner>
+      )}
+      <section aria-labelledby={titleId} className="uc-plan-modules">
+        <h3 id={titleId} className="uc-section-title">培养方案模块</h3>
+        <PlanModules modules={plan.modules} />
+      </section>
+    </>
+  );
+}
+
+export function TrainingPlanDialog({ open, onClose, schoolStatus, accountVersion, onOpenSchoolDialog }) {
+  const details = usePlanRequest(open ? `${accountVersion}:${schoolStatus?.state}` : null);
+  const plan = details.value;
+
+  return (
+    <MdDialog open={open} onClose={onClose} size="lg" title="培养方案进度"
+      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}>
+      <SafeLink href={PERSONAL_PLAN_URL}>在教务系统核对本人培养方案</SafeLink>
+      {plan?.state === 'not_connected' ? (
+        <MdStatusBanner action={<MdButton onClick={onOpenSchoolDialog}>学号登录</MdButton>}>
+          登录后自动读取教务分配给你的培养方案，无需选择院系、专业或年级。
+        </MdStatusBanner>
+      ) : details.error || plan?.state === 'unavailable' ? (
+        <MdStatusBanner tone="warning" action={<MdButton onClick={details.retry}>重试</MdButton>}>
+          {plan?.message ?? '暂时无法读取本人培养方案，请稍后重试。'}
+        </MdStatusBanner>
+      ) : plan?.state === 'ok' ? (
+        <PlanProgress plan={plan} />
+      ) : (
+        <div className="uc-plan-summary">
+          <span className="uc-muted">正在读取本人培养方案与修读记录…</span>
+          <progress className="uc-plan-loading" aria-label="正在读取本人培养方案与修读记录" />
+        </div>
+      )}
+    </MdDialog>
+  );
+}

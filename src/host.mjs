@@ -8,12 +8,14 @@ import { createAccountData } from './account-data.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
 import { createBbActions, openBbSession } from './bb-actions.mjs';
+import { BbTodoError } from './bb-todos.mjs';
 import { createGrades, GradesError } from './grades.mjs';
 import { createLibrarySpaces } from './library-spaces.mjs';
 import { createLibraryBooking } from './library-booking.mjs';
 import { createHsLibrary } from './hs-library.mjs';
 import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
+import { createTrainingPlan } from './training-plan.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
@@ -65,6 +67,23 @@ export function apply(ctx) {
   const { exams } = personal;
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
+  const trainingPlan = createTrainingPlan({
+    withSchoolContext: school.withSchoolContext,
+    readGrades: async () => {
+      const state = school.status().state;
+      if (state !== 'connected' && state !== 'pending' && !school.ownsCachedData()) {
+        return { state: 'not_connected' };
+      }
+      try {
+        return await grades.read({ trainTypeId: 1, includeDetails: true });
+      } catch (error) {
+        if (error?.code === 'not_found') return { state: 'not_applicable' };
+        throw error;
+      }
+    },
+    readSelectedCourses: personal.selectedCourses,
+    currentEpoch: () => accountEpoch
+  });
   const transit = createCampusTransit({ dir });
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
@@ -154,6 +173,18 @@ export function apply(ctx) {
     return result;
   }
 
+  async function verifiedBb(operation) {
+    const epoch = accountEpoch;
+    const result = await operation;
+    const assignment = result?.assignment;
+    if (epoch === accountEpoch && result?.preparation?.state === 'verified'
+      && typeof assignment?.courseId === 'string' && typeof assignment?.contentId === 'string') {
+      try { personal.markAssignmentSubmitted(assignment.courseId, assignment.contentId); }
+      catch { /* the official receipt still stands even if the local list cannot be updated */ }
+    }
+    return result;
+  }
+
   async function dispatchOwner(op,data) {
     if(op==='agenda-local') return campus.agenda(data);
     if(op==='agenda') {
@@ -163,12 +194,18 @@ export function apply(ctx) {
       if (epoch !== accountEpoch) {
         const unavailable = { state: 'not_connected', complete: false };
         return { ...campus.agenda(data), school: { state: school.status().state, complete: false },
-          exams: unavailable, assignments: unavailable, reservations: { count: 0, complete: false },
+          exams: unavailable, assignments: { ...unavailable, open: [], completed: [] }, reservations: { count: 0, complete: false },
           youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
       return { ...campus.agenda(data, { schoolEntries }), ...metadata };
     }
-    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth|bb|library)_/.test(data.id)) {
+    if(op==='bb-todo') {
+      const epoch = accountEpoch;
+      const result = personal.mutateAssignment(data);
+      if(epoch!==accountEpoch) throw new CampusInputError('学校账号已切换，请重新打开日程');
+      return result;
+    }
+    if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth|library)_/.test(data.id)) {
       const epoch = accountEpoch;
       localMidnight(data.date);
       const { schoolEntries } = await personal.agenda({ from: data.date, through: data.date });
@@ -184,6 +221,7 @@ export function apply(ctx) {
     if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
+    if(op==='plan-read') return trainingPlan.read();
     if(op==='school-exams') return exams.read(data);
     if(op==='campus-shuttle') return transit.read({ ...data, autoResolve: true });
     if(op==='library-space-categories') return librarySpaces.categories();
@@ -217,9 +255,10 @@ export function apply(ctx) {
     campus.validateAgendaRange(data?.from, data?.through);
     return personal.timetableFor(data);
   } });
-  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,status:bbActions.status,
-    confirm:(data,approve,signal)=>bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal])),
-    submitDirect:(data,signal)=>bbActions.submitDirect(data,signal?AbortSignal.any([signal,accountSignal.signal]):accountSignal.signal)});
+  ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,
+    status:data=>verifiedBb(bbActions.status(data)),
+    confirm:(data,approve,signal)=>verifiedBb(bbActions.confirm(data,approve,AbortSignal.any([signal,accountSignal.signal]))),
+    submitDirect:(data,signal)=>verifiedBb(bbActions.submitDirect(data,signal?AbortSignal.any([signal,accountSignal.signal]):accountSignal.signal))});
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking',{prepare:prepareBooking,status:bookingStatus,reservations,confirm:confirmBooking});
@@ -265,7 +304,7 @@ export function apply(ctx) {
         const value = await dispatchOwner(body.op, body.data ?? {});
         return Response.json({ value }, { headers });
       } catch (error) {
-        if (error instanceof CampusInputError || error instanceof BbError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });
+        if (error instanceof CampusInputError || error instanceof BbError || error instanceof BbTodoError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });
         if (error?.code === 'SCHOOL_NOT_CONNECTED') return Response.json({ error: '请先连接学校账号' }, { status: 409, headers });
         return Response.json({ error: '校园操作失败；请检查本地存储或稍后重试' }, { status: 500, headers });
       }

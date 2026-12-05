@@ -746,6 +746,53 @@ export function formatEnrollmentRatio(enrolledCount, capacity) {
   return `${enrolledCount}/未知`;
 }
 
+/**
+ * Describe the enrollment counts a public list row reports.
+ *
+ * The list endpoint returns an upstream-cached `applyNum`/`peopleNum`.  Those
+ * counts are presented as cached, never as live: an absent field stays absent
+ * instead of becoming zero, while an explicit upstream zero is kept.
+ */
+export function enrollmentFromSummary(summary) {
+  if (summary?.isSeries === true) {
+    return { state: 'cached', series: true, note: '系列项目：名额与余量以各子场次为准（列表缓存）。' };
+  }
+  const rawCapacity = intOrNull(summary?.capacity);
+  const unlimited = summary?.unlimited === true || rawCapacity === 0;
+  const capacity = unlimited || rawCapacity === null || rawCapacity < 0 ? null : rawCapacity;
+  const rawEnrolled = intOrNull(summary?.enrolledCount);
+  const enrolledCount = rawEnrolled !== null && rawEnrolled >= 0 ? rawEnrolled : null;
+  const rawRemaining = intOrNull(summary?.remainingSlots);
+  let remainingSlots = null;
+  if (enrolledCount !== null && capacity !== null) {
+    if (enrolledCount <= capacity) remainingSlots = capacity - enrolledCount;
+  } else if (rawRemaining !== null && rawRemaining >= 0) {
+    remainingSlots = rawRemaining;
+  }
+  if (capacity !== null && remainingSlots !== null && remainingSlots > capacity) remainingSlots = null;
+  const enrollment = { state: 'cached' };
+  if (unlimited) enrollment.unlimited = true;
+  if (capacity !== null) enrollment.capacity = capacity;
+  if (enrolledCount !== null) enrollment.enrolledCount = enrolledCount;
+  if (remainingSlots !== null) enrollment.remainingSlots = remainingSlots;
+  const ratio = enrolledCount === null || (!unlimited && capacity === null)
+    ? null
+    : formatEnrollmentRatio(enrolledCount, unlimited ? 0 : capacity);
+  if (ratio !== null) enrollment.ratio = ratio;
+  if (capacity !== null && capacity > 0 && remainingSlots === 0
+    && (enrolledCount === null || enrolledCount <= capacity)) enrollment.full = true;
+  enrollment.note = unlimited
+    ? '人数不限；已报名人数来自列表缓存，可能不是实时数据。'
+    : enrolledCount === null && capacity === null
+      ? '列表未提供报名人数或人数上限。'
+      : enrolledCount === null
+        ? '人数上限来自列表缓存；列表未提供报名人数，余量未知。'
+        : capacity === null
+          ? '已报名人数来自列表缓存；列表未提供人数上限，可能不是实时数据。'
+          : '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。';
+  return enrollment;
+}
+
 export function deriveCancelPolicy(record, { enrolledRow = null } = {}) {
   if (!record || typeof record !== 'object') {
     return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，暂无法确定是否可取消报名' };

@@ -41,7 +41,7 @@ npm pack
 - stdio MCP 子进程仅通过显式命名管道与 Host 交换归一化后的结果，不接触浏览器目录、密码或内部凭据。
 - 校园页日程先读账号缓存，再后台更新；手动刷新才等待上游。退出学校账号或换号时删除个人快照；校车时刻表是独立的公开缓存，不受退出影响。资讯查询只读缓存，取新数据走 `refresh`。
 - **真账号测试规范**：开展真账号实时功能或对话体验测试时，必须先把待测包直接安装进用户日常使用的 `desktop` 配置（`dsh plugin --profile desktop add <tgz>`），并在用户日常默认工作区（`C:\Users\user\Documents\deepseek-harness-default-workspace`）下触发实测对话，使全部测试记录与工具调用过程直接保留在桌面端会话历史中方便用户回看。
-- **GitHub 与 npm 发布规范**：包内代码、依赖或构建产物有实质改动时，更新 `package.json` 和 `package-lock.json` 的版本号，推送 `main`，创建带 `.tgz` 的 GitHub Release，再运行 `gh workflow run publish-npm.yml --ref main -f version=<版本号>`，并核对 npm 官方源上的 `latest`。纯文档更新无需升版或重复发布。不要在发布包或 Release 中附加校验文件。
+- **GitHub 推送与 npm 发布分开**：验收通过的改动可直接提交并推送 `main`，不要求同时发 npm 或创建 GitHub Release。只有明确安排发布时，才按发布范围更新版本号、打包和创建 Release；如要发 npm，再触发 `publish-npm.yml` 并核对 npm 官方源。不要在发布包或 Release 中附加校验文件。
 - **首次配置 npm 自动发布**：在 npm 包的 **Settings → Trusted Publisher** 中绑定 GitHub Actions，填写 `TwinJades`、`dsh-ustc-campus`、`publish-npm.yml` 和环境 `npm-publish`，启用直接执行 `npm publish` 的权限。GitHub 上的 `npm-publish` 环境只允许 `main`。之后触发工作流即可发布，无需保存 npm Token 或逐次审批。
 - 第三方依赖许可见 [`third_party/`](../third_party/)；各校务接入现状见 [学生事务接入现状](campus-capabilities.md)，验收进度见 [验证记录](verification.md)。
 

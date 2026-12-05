@@ -1297,8 +1297,7 @@ function publicItem(item, interests, agenda, nowMs, coverage, sourceMeta = null)
     past
   };
   if (item.organizer) projected.organizer = item.organizer;
-  if (item.enrollmentRatio) projected.enrollmentRatio = item.enrollmentRatio;
-  if (item.remainingSlots !== undefined && item.remainingSlots !== null) projected.remainingSlots = item.remainingSlots;
+  if (item.enrollment && typeof item.enrollment === 'object') projected.enrollment = item.enrollment;
   if (item.hours !== undefined && item.hours !== null) projected.hours = item.hours;
   if (item.youthItemId) projected.youthItemId = item.youthItemId;
   if (item.registered !== undefined && item.registered !== null) projected.registered = item.registered;

@@ -205,6 +205,7 @@ test('school status exposes only fixed safe keys and never timetable fields', as
     'calendar_edit',
     'calendar_list',
     'campus_public_search',
+    'course_reviews',
     'school_timetable',
     'school_timetable_status'
   ]);
@@ -532,6 +533,83 @@ test('campus_public_search returns verified clickable public links and validates
     arguments: { limit: 1000 }
   });
   assert.equal(invalid.isError, true);
+});
+
+test('campus_public_search projects cached enrollment fields for youth items', async (t) => {
+  const campus = {
+    queryFeed: () => ({
+      items: [{
+        id: 'youth-enrolling:abc123',
+        source: 'youth-enrolling',
+        category: 'activity',
+        intent: 'activity',
+        requiresRegistration: true,
+        title: '二课活动',
+        url: 'https://young.ustc.edu.cn/',
+        date: '2026-12-06',
+        time: null,
+        location: null,
+        start: null,
+        end: null,
+        reason: '二课报名中（已报名 0/130，余 130）',
+        past: false,
+        enrollment: {
+          state: 'cached',
+          capacity: 130,
+          enrolledCount: 0,
+          remainingSlots: 130,
+          ratio: '0/130',
+          note: '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。'
+        },
+        enrolledCount: 999,
+        remainingSlots: 1,
+        enrollmentRatio: '999/130'
+      }],
+      total: 1,
+      sources: [{ id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', fetchedAt: 1, error: null }]
+    })
+  };
+  const entry = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { campus });
+  const client = await connect(t, entry);
+  const payload = parseText(await client.callTool({
+    name: 'campus_public_search',
+    arguments: { source: 'youth-enrolling' }
+  }));
+  const [item] = payload.feed.items;
+  assert.deepEqual(item.enrollment, {
+    state: 'cached',
+    capacity: 130,
+    enrolledCount: 0,
+    remainingSlots: 130,
+    ratio: '0/130',
+    note: '报名人数、人数上限与余量来自列表缓存，可能不是实时数据；报名时以官方校验为准。'
+  });
+  assert.equal(item.enrollmentRatio, undefined);
+  assert.equal(item.remainingSlots, undefined);
+  assert.equal(item.enrolledCount, undefined);
+});
+
+test('course_reviews is registered read-only and validates input before any request', async (t) => {
+  const entry = await registrationFor(t, async () => ({ status: 'ok', count: 1 }));
+  const client = await connect(t, entry);
+  const { tools } = await client.listTools();
+  const tool = tools.find((candidate) => candidate.name === 'course_reviews');
+  assert.ok(tool);
+  assert.equal(tool.annotations?.readOnlyHint, true);
+  assert.equal(tool.annotations?.openWorldHint, true);
+  assert.ok(tool.inputSchema.properties.query);
+  assert.ok(tool.inputSchema.properties.teachers);
+  assert.ok(tool.inputSchema.properties.courseId);
+  assert.equal(tool.inputSchema.properties.source, undefined);
+
+  const missing = await client.callTool({ name: 'course_reviews', arguments: {} });
+  assert.equal(missing.isError, true);
+
+  const badLimit = await client.callTool({ name: 'course_reviews', arguments: { query: '数据结构', limit: 50 } });
+  assert.equal(badLimit.isError, true);
+
+  const badId = await client.callTool({ name: 'course_reviews', arguments: { courseId: -3 } });
+  assert.equal(badId.isError, true);
 });
 
 test('host registration uses a random local pipe, the expected script and safe status transport', async (t) => {
