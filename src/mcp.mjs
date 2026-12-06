@@ -860,13 +860,13 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执；核对为已提交后，校园日程里同一条 Blackboard 待办会自动划掉，无需再提示用户手动标记。若该作业已交过需传 resubmit: true；已过截止时间需传 allowLate: true。',{
+    addHostTool('bb_submit_assignment','bb-submit','直接把本机指定路径的文件上传并提交到 Blackboard 作业（无需去校园页选文件，也无需额外确认），提交后自动核对官方回执；核对为已提交后，校园日程里同一条 Blackboard 待办会自动划掉，无需再提示用户手动标记。已交过需传 resubmit: true；确认已过截止时间时需传 allowLate: true。未识别到截止时间不阻止提交，是否受理以 Blackboard 为准。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
       comment:z.string().max(10_000).optional().describe('可选作业附言'),
       resubmit:z.boolean().optional().describe('已有提交时重交设为 true'),
-      allowLate:z.boolean().optional().describe('已过截止时间仍要迟交时设为 true')
+      allowLate:z.boolean().optional().describe('确认已过截止时间、且用户仍要求迟交时设为 true')
     },false);
     addHostTool('bb_request_submission','bb-request','仅当用户未给出文件路径、想在校园页手动选文件时，创建 Blackboard 作业准备单。用户已指定文件或路径时，直接调用 bb_submit_assignment。',{courseId:schoolId,contentId:schoolId},false);
     addHostTool('bb_submission_status','bb-status','查询 Blackboard 提交单的官方回执状态。',{id:z.string().uuid()});

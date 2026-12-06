@@ -228,7 +228,7 @@ test('uncertain submission only recovers through read-only verification', async 
   assert.equal(fake.sim.posts, 1);
 });
 
-test('unknown deadline or a past deadline stops before the write', async (t) => {
+test('a known past deadline blocks submission unless late submission is allowed', async (t) => {
   const { bb, fake } = makeBb(t);
   const file = material();
   fake.sim.formDue = '2000年1月1日 下午11:59';
@@ -240,7 +240,16 @@ test('unknown deadline or a past deadline stops before the write', async (t) => 
     expectedSha256: prepared.contentSha256
   }, approve);
   assert.equal(result.state, 'stopped_before_write');
+  assert.match(result.result.message, /作业已逾期/);
   assert.equal(fake.sim.posts, 0);
+
+  const late = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [file], allowLate: true });
+  const submitted = await bb.submitAssignment({
+    preparationId: late.preparationId,
+    expectedSha256: late.contentSha256
+  }, approve);
+  assert.equal(submitted.state, 'verified');
+  assert.equal(fake.sim.posts, 1);
 });
 
 test('duplicate preparation for the same frozen plan returns one id', async (t) => {
@@ -285,8 +294,9 @@ test('a durable job cannot execute after the preparing process is gone', async (
   assert.equal(status.ownerBound, false);
 });
 
-test('BB accepts only an exact conversation decision for the prepared materials', async t => {
+test('BB without a known deadline still requires an exact conversation decision for the prepared materials', async t => {
   const {bb,fake}=makeBb(t);
+  fake.sim.formDue = '';
   let decision='不提交', onApproval, shown, readOnly=false;
   const agent={session:{header:{}}};
   const approve=conversationApproval({get:key=>key==='userQuestions'?{async ask(request){
@@ -307,6 +317,7 @@ test('BB accepts only an exact conversation decision for the prepared materials'
   assert.equal(shown.id,'bb');
   assert.equal(shown.intent.always,undefined);
   assert.match(shown.detail,/作业："合成作业"\n    课程编号："_1_1"/);
+  assert.match(shown.detail,/截止：未识别/);
   assert.match(shown.detail,/synthetic\.pdf.*核对附件/s);
   decision='unavailable';
   await assert.rejects(confirm(), /没有收到对话确认/);
@@ -557,8 +568,9 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
   assert.match(result.assignments[2].statusNote, /小组作业/);
 });
 
-test('submitDirect reads local file paths and submits directly with official receipt without confirmation', async (t) => {
+test('submitDirect verifies the official receipt with no deadline or additional confirmation', async (t) => {
   const { fake, bb } = makeBb(t);
+  fake.sim.formDue = '';
   const actions = createBbActions({ bb });
   const tempDir = mkdtempSync(join(tmpdir(), 'dsh-bb-direct-'));
   t.after(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -583,6 +595,7 @@ test('submitDirect reads local file paths and submits directly with official rec
     comment: '直交测试'
   });
   assert.equal(submitted.preparation.state, 'verified');
+  assert.equal(submitted.preparation.lateNow, null);
   assert.equal(submitted.preparation.result.newAttemptId, NEW_ATTEMPT);
   assert.equal(fake.sim.posts, 1);
   assert.equal(fake.sim.files[0].name, 'synthetic.pdf');

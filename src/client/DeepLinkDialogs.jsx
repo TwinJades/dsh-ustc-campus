@@ -154,7 +154,7 @@ export function BbUploadDialog({ open, bbId, onClose }) {
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                    {[prepared.dueText, prepared.resubmit ? '重交' : '首次提交', prepared.lateNow ? '已过截止' : ''].filter(Boolean).join(' · ')}
+                    {[prepared.deadlineKnown ? prepared.dueText : '截止时间未识别', prepared.resubmit ? '重交' : '首次提交', prepared.lateNow ? '已过截止' : ''].filter(Boolean).join(' · ')}
                   </div>
                   {(prepared.files ?? []).map((f, idx) => (
                     <div key={idx} className="uc-tool-item uc-tabular">
@@ -173,10 +173,8 @@ export function BbUploadDialog({ open, bbId, onClose }) {
                     </MdStatusBanner>
                   ) : prepared.result?.message ? (
                     <MdStatusBanner tone="info">{prepared.result.message}</MdStatusBanner>
-                  ) : prepared.state === 'ready' && !prepared.canExecute ? (
-                    <MdStatusBanner tone="warning">
-                      {prepared.deadlineKnown ? '已过截止时间，当前未允许迟交。' : '无法核实截止时间，不会提交。'}
-                    </MdStatusBanner>
+                  ) : prepared.state === 'ready' && prepared.lateNow && !prepared.allowLate ? (
+                    <MdStatusBanner tone="warning">已过截止时间，当前未允许迟交。</MdStatusBanner>
                   ) : null}
 
                   {prepared.state === 'uncertain' ? (

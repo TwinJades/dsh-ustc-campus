@@ -1217,7 +1217,7 @@ function statusFor(job, durable, ownerBound = false) {
   const dueMs = plan.baseline.dueAt ? Date.parse(plan.baseline.dueAt) : NaN;
   const deadlineKnown = Number.isFinite(dueMs);
   const lateNow = deadlineKnown ? Date.now() > dueMs : null;
-  const canExecute = ownerBound && job.state === 'ready' && deadlineKnown && (!lateNow || plan.allowLate);
+  const canExecute = ownerBound && job.state === 'ready' && (!lateNow || plan.allowLate);
   const nextAction = job.state === 'ready'
     ? 'review_materials_and_authorization'
     : job.state === 'executing' || job.state === 'uncertain'
@@ -1622,8 +1622,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
           const current = await readSnapshot(context, assignment);
           requireValue(canonicalJson(baseline(current)) === canonicalJson(job.plan.baseline),
             '已有提交或截止条件发生变化，请重新准备。', 'state_changed');
-          requireValue(current.dueAt, '无法确定截止时间，暂不自动提交。', 'deadline_unknown');
-          requireValue(job.plan.allowLate || Date.now() <= Date.parse(current.dueAt),
+          requireValue(job.plan.allowLate || !current.dueAt || Date.now() <= Date.parse(current.dueAt),
             '作业已逾期，需要在用户知情下重新准备并允许迟交。', 'late');
 
           await sendForm(
