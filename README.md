@@ -90,7 +90,7 @@
 
 ## 相关文档
 
-- [学生事务范围与接入现状](docs/campus-capabilities.md)：各校务模块实测状态、明确不做/受限/暂缓功能边界及官方入口汇总。
+- [校园工作台功能指南与接入现状](docs/campus-capabilities.md)：日程、资讯、校务三页用法，对话工具索引，以及各模块的实测状态和限制。
 - [开发说明](docs/development.md)：面向开发者与 AI Agent 的仓库结构、本地构建测试命令、接口约束与真账号测试规范。
 - [验证记录](docs/verification.md)：各版本构建验证与实测边界记录。
 
