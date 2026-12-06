@@ -121,8 +121,8 @@ export function createBbActions({bb}) {
         if(signal?.aborted || epoch!==generation || drafts.get(id)!==row || Date.now()-row.created>TTL) throw new BbError('确认已失效，没有提交');
         return true;
       },signal);
-      return view(row);
     } finally { row.busy=false; }
+    return view(row);
   }
   async function submitDirect({ courseId, contentId, filePaths, comment = '', resubmit = false, allowLate = false } = {}, signal) {
     prune();
@@ -142,10 +142,10 @@ export function createBbActions({bb}) {
         async () => true,
         signal
       );
-      return view(row);
     } finally {
       row.busy = false;
     }
+    return view(row);
   }
   async function status(id) {
     prune();

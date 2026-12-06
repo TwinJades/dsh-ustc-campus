@@ -81,6 +81,11 @@ function requireValue(condition, message, code = 'invalid_input') {
   if (!condition) throw new BbError(message, code);
 }
 
+function stoppedBeforeWrite({ phase, plan }) {
+  return phase === 'preflight' || (phase === 'materials_verified'
+    && plan.resubmit === false && plan.baseline.kind === 'new_form');
+}
+
 function boundedInt(value, fallback, min, max, label) {
   if (value === undefined || value === null) return fallback;
   requireValue(Number.isSafeInteger(value) && value >= min && value <= max,
@@ -1032,15 +1037,19 @@ async function checkMultipart(body, contentType, plan) {
     '提交请求携带了未授权的附件操作。', 'unexpected_form');
   const attachments = [];
   for (const [key,value] of parsed) {
-    if (typeof value !== 'string') attachments.push(value);
+    // Blackboard's picker renames a spent file input to this placeholder.
+    // Chromium serializes it alongside the real newFile_LocalFile<N> parts.
+    if (typeof value !== 'string' && !(key === 'anythingButCurrentName' && value.name === '' && value.size === 0)) {
+      attachments.push({ key, file: value });
+    }
     requireValue(!(key.toLowerCase().includes('group') && value),
       '小组作业不支持。', 'unsupported_assignment');
   }
   requireValue(attachments.length === plan.files.length,'待传附件数量与准备记录不一致。','unexpected_form');
-  for (const [index,file] of attachments.entries()) {
-    const expected=plan.files[index];
-    requireValue(file.name===expected.filename && file.size===expected.sizeBytes
-      && sha256(Buffer.from(await file.arrayBuffer()))===expected.sha256,'待传附件与准备记录不一致。','unexpected_form');
+  for (const [index, { key, file }] of attachments.entries()) {
+    const expected = plan.files[index];
+    requireValue(key === `newFile_LocalFile${index}` && file.name === expected.filename && file.size === expected.sizeBytes
+      && sha256(Buffer.from(await file.arrayBuffer())) === expected.sha256, '待传附件与准备记录不一致。', 'unexpected_form');
   }
   requireValue(!stripHtml(field('studentSubmission.text').join(' ')),
     '出现未授权的正文内容。', 'unexpected_form');
@@ -1084,7 +1093,8 @@ async function sendForm(context, plan, current, html, target, advance, files, si
   }
   const postTarget = formContract(formHtml, plan.assignment);
   const page = await context.newPage();
-  const state = { rendered: false, armed: false, posted: false, dialog: false, error: null };
+  const state = { rendered: false, armed: false, posted: false, dialog: false };
+  const routeFailure = Promise.withResolvers();
   const dismiss = async (dialog) => {
     state.dialog = true;
     try { await dialog.dismiss(); } catch { /* already closed */ }
@@ -1121,10 +1131,10 @@ async function sendForm(context, plan, current, html, target, advance, files, si
       }
       await route.abort();
     } catch (error) {
-      state.error = error instanceof BbError
-        ? error.message
-        : '提交前校验或请求记录失败，已停止，不能自动重试。';
+      const failure = error instanceof BbError ? error
+        : new BbError('提交前校验或请求记录失败，已停止。');
       try { await route.abort(); } catch { /* page already gone */ }
+      routeFailure.resolve({ error: failure });
     }
   });
   try {
@@ -1172,8 +1182,7 @@ async function sendForm(context, plan, current, html, target, advance, files, si
       { timeout: 30_000 }
     ).then(response=>({response}),error=>({error}));
     await page.locator('input[name="bottom_提交"]').click({ timeout: 10_000 });
-    const {response,error} = await settled;
-    requireValue(!state.error, state.error ?? '提交请求校验失败，已停止。', 'uncertain');
+    const { response, error } = await Promise.race([settled, routeFailure.promise]);
     if(error) throw error;
     requireValue(state.posted, '未观察到最终提交请求；结果不明，请只读核实。', 'uncertain');
     requireValue(response, '提交请求已发出但未收到响应；结果不明，请只读核实。', 'uncertain');
@@ -1265,6 +1274,13 @@ function createStore(dataDir) {
     try {
       const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
       if (parsed?.version !== 1 || !Array.isArray(parsed.jobs)) throw new Error('Invalid BB journal');
+      for (const job of parsed.jobs) {
+        // Older versions marked an aborted first submission as uncertain even
+        // though the final POST was never authorized. Keep the original result.
+        if (job.state === 'uncertain' && stoppedBeforeWrite(job)) {
+          job.state = 'stopped_before_write';
+        }
+      }
       state = parsed;
     } catch (error) {
       if (error.code === 'ENOENT') {
@@ -1643,8 +1659,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
       } catch (error) {
         if (!claimed) throw error;
         const latest = await store.get(preparationId);
-        const phase = latest.phase;
-        const state = phase === 'preflight' ? 'stopped_before_write' : 'uncertain';
+        const state = stoppedBeforeWrite(latest) ? 'stopped_before_write' : 'uncertain';
         const message = error instanceof BbError
           ? error.message
           : '浏览器或网络操作未完成；已停止，不自动重复写入。';

@@ -161,6 +161,67 @@ test('submits once, verifies a new attempt and never posts again', async (t) => 
   assert.equal(fake.sim.posts, 1, 'repeated submit must not POST again');
 });
 
+test('a nonempty picker placeholder is blocked before POST; a legacy false-uncertain record does not block a fresh submission', async (t) => {
+  const { bb, fake, dir } = makeBb(t);
+  const args = { courseId: COURSE, contentId: CONTENT, files: [material()] };
+  async function submit() {
+    const p = await bb.prepareSubmission(args);
+    return bb.submitAssignment({ preparationId: p.preparationId, expectedSha256: p.contentSha256 }, approve);
+  }
+  fake.sim.pickerPlaceholder = 'unexpected';
+  const blocked = await submit();
+  assert.equal(blocked.state, 'stopped_before_write');
+  assert.equal(blocked.phase, 'materials_verified');
+  assert.match(blocked.result.message, /待传附件数量与准备记录不一致/);
+  assert.equal(fake.sim.posts, 0);
+
+  const journal = join(dir, 'bb-submissions.json');
+  const old = JSON.parse(readFileSync(journal, 'utf8'));
+  old.jobs[0].state = 'uncertain';
+  writeFileSync(journal, JSON.stringify(old));
+
+  fake.sim.pickerPlaceholder = 'empty';
+  const submitted = await submit();
+  assert.equal(submitted.state, 'verified');
+  assert.equal(submitted.result.newAttemptId, NEW_ATTEMPT);
+  assert.equal(fake.sim.posts, 1);
+  const prior = await bb.submissionStatus({ preparationId: blocked.preparationId, verify: true });
+  assert.equal(prior.state, 'stopped_before_write');
+});
+
+test('a failed reattempt stays uncertain before final POST, including after reloading the ledger', async t => {
+  for (const expectedPhase of ['new_attempt_requested', 'materials_verified']) {
+    await t.test(expectedPhase, async t => {
+      const { bb, fake, dir } = makeBb(t);
+      fake.sim.history = true;
+      fake.sim.attempt = OLD_ATTEMPT;
+      let openings = 0;
+      const get = fake.context.request.get;
+      fake.context.request.get = async url => {
+        if (new URL(url).searchParams.get('action') === 'newAttempt') {
+          openings++;
+          if (expectedPhase === 'new_attempt_requested') throw new Error('Connection lost opening attempt');
+        }
+        return get(url);
+      };
+      fake.sim.pickerPlaceholder = 'unexpected';
+      const args = { courseId: COURSE, contentId: CONTENT, files: [material()], resubmit: true };
+      const ready = await bb.prepareSubmission(args);
+      const result = await bb.submitAssignment({ preparationId: ready.preparationId, expectedSha256: ready.contentSha256 }, approve);
+      assert.equal(result.phase, expectedPhase);
+      assert.equal(result.state, 'uncertain');
+      assert.equal(openings, 1);
+      assert.equal(fake.sim.posts, 0);
+
+      const restarted = createBb({ dataDir: dir, withSchoolContext: fn => fn(fake.context) });
+      const fresh = await restarted.prepareSubmission(args);
+      await assert.rejects(restarted.submitAssignment({ preparationId: fresh.preparationId, expectedSha256: fresh.contentSha256 }, approve), /结果待核实/);
+      assert.equal(openings, 1);
+      assert.equal(fake.sim.posts, 0);
+    });
+  }
+});
+
 test('a preparation can only execute in the exact context that prepared it', async (t) => {
   const { bb, fake, holder } = makeBb(t);
   const file = material();
@@ -571,6 +632,7 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
 test('submitDirect verifies the official receipt with no deadline or additional confirmation', async (t) => {
   const { fake, bb } = makeBb(t);
   fake.sim.formDue = '';
+  fake.sim.pickerPlaceholder = 'empty';
   const actions = createBbActions({ bb });
   const tempDir = mkdtempSync(join(tmpdir(), 'dsh-bb-direct-'));
   t.after(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -594,6 +656,7 @@ test('submitDirect verifies the official receipt with no deadline or additional 
     filePaths: [reportPath],
     comment: '直交测试'
   });
+  assert.equal(submitted.busy, false);
   assert.equal(submitted.preparation.state, 'verified');
   assert.equal(submitted.preparation.lateNow, null);
   assert.equal(submitted.preparation.result.newAttemptId, NEW_ATTEMPT);

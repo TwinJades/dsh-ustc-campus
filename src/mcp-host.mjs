@@ -540,13 +540,15 @@ const bbStatusMessages = {
   processing: '正在处理本次提交，请稍候。',
   executing: '正在提交并核对官方记录，请稍候。',
   verified: '已提交并在 Blackboard 记录中核实成功。',
-  stopped_before_write: '已取消本次提交。',
-  uncertain: '提交状态暂未核实，请查看 Blackboard 官方记录或用 bb_submission_status 复查。'
+  stopped_before_write: '提交请求未发出。',
+  uncertain: '提交状态暂未核实，请用 bb_submission_status 或查看 Blackboard 官方记录；不要重复提交。'
 };
 export function bbFeedback({ id, assignment, preparation: p, busy, state: status, message }) {
   if (status === 'not_found') return { state: status, id, message };
   const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
-  return { id, assignment, state, message: bbStatusMessages[state], preparation: p ? {
+  const detail = (state === 'stopped_before_write' || state === 'uncertain') ? p.result?.message : null;
+  const summary = bbStatusMessages[state];
+  return { id, assignment, state, message: detail ? `${summary} ${detail}` : summary, preparation: p ? {
     state: p.state,
     receipt: p.state === 'verified' ? {
       attemptId: p.result.newAttemptId,

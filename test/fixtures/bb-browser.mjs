@@ -77,6 +77,7 @@ export function createFake({ assignmentIds } = {}) {
     formDue: DUE,
     posts: 0,
     postBody: null,
+    pickerPlaceholder: null,
     files: null,
     comment: '',
     receiptWrong: false,
@@ -127,9 +128,14 @@ export function createFake({ assignmentIds } = {}) {
                 course_id:COURSE,content_id:CONTENT,dispatch:'submit',attempt_id:'',remove_file_id:'',
                 'studentSubmission.text':'',student_commentstext:sim.comment
               })) form.append(name,value);
+              if (sim.pickerPlaceholder === 'empty') form.append('anythingButCurrentName', new Blob([]), 'blank-picker-placeholder');
+              if (sim.pickerPlaceholder === 'unexpected') form.append('anythingButCurrentName', new Blob(['extra']), 'unexpected.zip');
               for(const [index,file] of sim.files.entries()) form.append(`newFile_LocalFile${index}`,new Blob([file.buffer],{type:'application/pdf'}),file.name);
               const post=new Response(form);
-              const body=Buffer.from(await post.arrayBuffer());
+              let body=Buffer.from(await post.arrayBuffer());
+              if (sim.pickerPlaceholder === 'empty') {
+                body = Buffer.from(body.toString('latin1').replace('filename="blank-picker-placeholder"', 'filename=""'), 'latin1');
+              }
               const request = {
                 url: () => absolute(POST_URL),
                 method: () => 'POST',

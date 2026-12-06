@@ -239,7 +239,7 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
     inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
     request:async args=>{calls.push(args);return {id,assignment,preparation:calls.length===1?null:{state:status}};},
     submitDirect:async args=>{submitCalls.push(args);return {id,assignment,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:args.filePaths.length}}};},
-    status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}}}),
+    status:async()=>({id,assignment,preparation:{state:status,comment:'PRIVATE-COMMENT',files:[{filename:'private-name.pdf'}],result:status==='verified'?{newAttemptId:'_3_1',submittedAtText:'10:00',attachmentCount:1}:{message:'待传附件数量与准备记录不一致。'}}}),
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
@@ -272,6 +272,10 @@ test('BB MCP supports inspecting, direct file-path submission, and optional owne
   assert.equal(uncertain.state,'uncertain');
   assert.equal(uncertain.preparation.receipt,null);
   assert.equal(uncertain.review.url,assignment.reviewUrl);
+  status='stopped_before_write';
+  const stopped=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
+  assert.equal(stopped.state,'stopped_before_write');
+  assert.match(stopped.message,/提交请求未发出。 待传附件数量与准备记录不一致。/);
   status='verified';
   const receipt=parseText(await client.callTool({name:'bb_submission_status',arguments:{id}}));
   assert.deepEqual(receipt.preparation,{state:'verified',receipt:{attemptId:'_3_1',submittedAt:'10:00',attachmentCount:1}});
