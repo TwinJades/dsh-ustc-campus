@@ -1,13 +1,17 @@
 const DAY = 86_400_000, MINUTE = 60_000, HOUR = 60;
-// The timeline renders one CSS pixel per minute; short items get a readable
-// hit target without changing their real start/end.
+// Time geometry is expressed in minutes; short entries reserve room for a label.
 const TARGET_POINTS = 24;
 
 export const COURSE_COLOR_SLOTS = 8;
+// The agenda opens at the normal Beijing day window. The grid itself may grow
+// to show early or late items, but items outside this window are presented as
+// pinned one-line markers until the reader scrolls to their real position.
+export const DEFAULT_START = 7 * HOUR + 50;
+export const DEFAULT_END = 18 * HOUR + 20;
 
 export function layoutWeek(weekUtc, entries, assignments = []) {
   const first = weekUtc - 8 * HOUR * MINUTE;
-  let start = 8 * HOUR, end = 22 * HOUR;
+  let start = DEFAULT_START, end = DEFAULT_END;
   const deadlines = Array.from({ length: 7 }, () => []);
   for (const assignment of assignments) {
     if (assignment.done || typeof assignment.dueAt !== 'string') continue;
@@ -17,8 +21,9 @@ export function layoutWeek(weekUtc, entries, assignments = []) {
     deadlines[index].push({ item: assignment, point: (due - first - index * DAY) / MINUTE });
   }
   function deadlineBlock(item, point) {
-    const from = Math.min(point, 24 * HOUR - TARGET_POINTS);
-    start = Math.min(start, Math.floor(from / HOUR) * HOUR);
+    // Keep the label for an in-window deadline inside the daytime viewport.
+    const from = Math.min(point, (point <= DEFAULT_END ? DEFAULT_END : 24 * HOUR) - TARGET_POINTS);
+    if (from < start) start = Math.floor(from / HOUR) * HOUR;
     return { item, point, from, through: point };
   }
   const days = Array.from({ length: 7 }, (_, index) => {
@@ -40,18 +45,31 @@ export function layoutWeek(weekUtc, entries, assignments = []) {
       }
       const from = (Math.max(midnight, item.start) - midnight) / MINUTE;
       const through = (Math.min(next, finish) - midnight) / MINUTE;
-      start = Math.min(start, Math.floor(from / HOUR) * HOUR);
-      end = Math.max(end, Math.ceil(through / HOUR) * HOUR);
+      if (from < start) start = Math.floor(from / HOUR) * HOUR;
       day.timed.push({ item, from, through });
     }
     for (const { item, point } of deadlines[index]) day.timed.push(deadlineBlock(item, point));
     day.timed = arrangeDay(day.timed, date);
+    markPins(day.timed);
     for (const block of day.timed) {
-      end = Math.max(end, Math.ceil(block.visualEnd / HOUR) * HOUR);
+      if (block.visualEnd > end) end = Math.ceil(block.visualEnd / HOUR) * HOUR;
     }
     return day;
   });
-  return { start, end, days };
+  return { start, end, defaultStart: DEFAULT_START, defaultEnd: DEFAULT_END, days };
+}
+
+function markPins(blocks) {
+  for (const block of blocks) {
+    if (block.point !== undefined) {
+      if (block.point < DEFAULT_START) block.pin = 'early';
+      else if (block.point > DEFAULT_END) block.pin = 'late';
+    } else if (block.through <= DEFAULT_START) {
+      block.pin = 'early';
+    } else if (block.from >= DEFAULT_END) {
+      block.pin = 'late';
+    }
+  }
 }
 
 // Official rows carry a local opaque key derived from the course code.

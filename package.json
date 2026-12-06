@@ -27,7 +27,7 @@
     "cordis.patch.yml",
     "src/*.mjs",
     "dist/client.js",
-    "third_party/"
+    "docs/third_party/"
   ],
   "dsh": {
     "bundle": {

@@ -1493,14 +1493,19 @@ export function createFeed(options = {}) {
     const nowMs = now();
 
     const extraSourceMap = new Map();
+    const availableExtraSources = [];
     const matchedExtraSources = [];
     for (const src of Array.isArray(queryOptions?.extraSources) ? queryOptions.extraSources : []) {
       if (!src || typeof src !== 'object' || !src.id) continue;
+      if (!extraSourceMap.has(src.id)) availableExtraSources.push(src);
       extraSourceMap.set(src.id, src);
       const srcOk = !sourceTokens || sourceTokens.includes(String(src.id).toLowerCase());
       const catOk = !categoryTokens || categoryTokens.includes(String(src.category ?? 'campus').toLowerCase());
       if (srcOk && catOk) matchedExtraSources.push(src);
     }
+    // The source picker offers every feed that exists; the active filters only
+    // narrow `sources`, which stays the result statistic.
+    const availableIds = [...SOURCE_IDS];
 
     let items = [];
     for (const id of selectedIds) {
@@ -1557,7 +1562,8 @@ export function createFeed(options = {}) {
 
     return {
       items: sorted,
-      sources: statuses(selectedIds, matchedExtraSources)
+      sources: statuses(selectedIds, matchedExtraSources),
+      availableSources: statuses(availableIds, availableExtraSources)
     };
   }
 

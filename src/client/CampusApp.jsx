@@ -3,41 +3,42 @@ import { ensureCampusStyles } from '../material.mjs';
 import {
   CAMPUS_REPOSITORY_URL,
   campusApi,
-  cycleThemePref,
+  getNavOrder,
   getResolvedTheme,
   getThemePreference,
+  getThemePalette,
+  saveNavOrder,
   subscribeCampusResult,
   subscribeTheme,
-  takePendingCampusResult,
-  themeToggleLabel
+  takePendingCampusResult
 } from './api.mjs';
 import { AgendaView } from './AgendaView.jsx';
+import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
 import { FeedView } from './FeedView.jsx';
 import {
   CalendarIcon,
-  CampusCapIcon,
   GitHubIcon,
-  MonitorIcon,
-  MoonIcon,
   NewspaperIcon,
-  ServicesIcon,
-  SunIcon
+  ServicesIcon
 } from './icons.jsx';
 import { AccountStatusPill, SchoolAccountDialog } from './SchoolAccountDialog.jsx';
 import { ServicesView } from './ServicesView.jsx';
-import { MdIconButton, MdSnackbar } from './ui.jsx';
+import { MdSnackbar } from './ui.jsx';
+import { WorkbenchNav } from './WorkbenchNav.jsx';
 
-const NAV_ITEMS = [
-  { id: 'agenda', label: '日程', subtitle: '北京时间 · 周历与待办', icon: CalendarIcon },
-  { id: 'feed', label: '资讯', subtitle: '25 官方源 · 二课与推荐', icon: NewspaperIcon },
-  { id: 'services', label: '校务', subtitle: '班车 · 成绩考试 · 直达', icon: ServicesIcon }
-];
+const NAV_ITEMS = {
+  agenda: { label: '日程', subtitle: '北京时间 · 周历与待办', icon: CalendarIcon },
+  feed: { label: '资讯', subtitle: '25 官方源 · 二课与推荐', icon: NewspaperIcon },
+  services: { label: '校务', subtitle: '班车 · 成绩考试 · 直达', icon: ServicesIcon }
+};
 
 export function CampusApp() {
-  const [activeTab, setActiveTab] = useState('agenda');
+  const [navOrder, setNavOrder] = useState(getNavOrder);
+  const [activeTab, setActiveTab] = useState(() => navOrder[0]);
   const [themePreference, setThemePreference] = useState(() => getThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
+  const [palette, setPalette] = useState(getThemePalette);
   const [schoolStatus, setSchoolStatus] = useState(null);
   const [accountVersion, setAccountVersion] = useState(0);
   const [schoolDialogOpen, setSchoolDialogOpen] = useState(false);
@@ -57,6 +58,7 @@ export function CampusApp() {
     return subscribeTheme(() => {
       setThemePreference(getThemePreference());
       setResolvedTheme(getResolvedTheme());
+      setPalette(getThemePalette());
     });
   }, []);
 
@@ -139,36 +141,12 @@ export function CampusApp() {
     return unsub;
   }, [handleOpenResult]);
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const currentNav = NAV_ITEMS[activeTab];
 
   return (
-    <div className="uc-workbench" data-uc-theme={resolvedTheme}>
-      {/* Adaptive Navigation Rail (Desktop) / Bottom Bar (Narrow) */}
-      <nav className="uc-nav-rail" aria-label="校园工作台导航">
-        <div className="uc-brand-mark" aria-hidden="true">
-          <CampusCapIcon size={22} />
-        </div>
-        <div className="uc-nav-items">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const current = item.id === activeTab;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className="uc-nav-item"
-                aria-current={current ? 'page' : undefined}
-                onClick={() => setActiveTab(item.id)}
-              >
-                <span className="uc-nav-indicator">
-                  <Icon size={20} />
-                </span>
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+    <div className="uc-workbench" data-uc-theme={resolvedTheme} data-uc-palette={palette}>
+      <WorkbenchNav order={navOrder} items={NAV_ITEMS} active={activeTab} onSelect={setActiveTab}
+        onReorder={order => setNavOrder(saveNavOrder(order))} />
 
       {/* Main Content Area */}
       <div className="uc-main-column">
@@ -183,16 +161,7 @@ export function CampusApp() {
               aria-label="打开项目 GitHub 仓库（新窗口）" title="项目 GitHub 仓库">
               <GitHubIcon />
             </a>
-            <MdIconButton
-              label={themeToggleLabel(themePreference, resolvedTheme)}
-              onClick={() => cycleThemePref()}
-            >
-              {themePreference === 'system'
-                ? <MonitorIcon size={18} />
-                : themePreference === 'dark'
-                  ? <MoonIcon size={18} />
-                  : <SunIcon size={18} />}
-            </MdIconButton>
+            <AppearanceSettings preference={themePreference} palette={palette} />
 
             <AccountStatusPill
               schoolStatus={schoolStatus}

@@ -3,7 +3,7 @@ import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
-import { createYouth } from './youth.mjs';
+import { createYouth, localTime } from './youth.mjs';
 import { createAccountData } from './account-data.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
@@ -63,6 +63,10 @@ export function apply(ctx) {
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
   const personal = createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary,
+    onYouthRegistrations: snapshot => {
+      campus.setFeedAccount(snapshot.accountKey);
+      campus.syncYouthRegistrationSnapshot(snapshot);
+    },
     createExams: cache => createExams({ withSchoolContext: school.withSchoolContext, cache }) });
   const { exams } = personal;
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
@@ -97,9 +101,14 @@ export function apply(ctx) {
     hsLibrary.clear();
     youthActions.clear();
     campus.clearExtraFeedData();
+    campus.setFeedAccount(null);
     personal.invalidate();
   }
-  const queryFeed = (data = {}) => campus.queryFeed({ ...data, courseTitles: personal.courseTitles(), ...personal.feed() });
+  campus.setFeedAccount(school.feedAccountKey());
+  const queryFeed = (data = {}) => {
+    campus.setFeedAccount(school.feedAccountKey());
+    return campus.queryFeed({ ...data, courseTitles: personal.courseTitles(), ...personal.feed() });
+  };
   async function refreshFeed(options = {}) {
     const [result] = await Promise.all([
       campus.refresh(options), personal.refreshFeed(options.force === true)
@@ -169,7 +178,29 @@ export function apply(ctx) {
   async function refreshOnVerified(operation, refresh) {
     const epoch = accountEpoch;
     const result = await operation;
-    if (epoch === accountEpoch && result.state === 'verified') refresh();
+    if (epoch === accountEpoch && result.state === 'verified') refresh(result);
+    return result;
+  }
+
+  function verifiedYouth(result) {
+    const accountKey = school.feedAccountKey();
+    if (accountKey && Number.isFinite(result.verifiedAt)) {
+      campus.setFeedAccount(accountKey);
+      const { itemId, title, holdStart, holdEnd, seriesKey } = result.plan;
+      if (result.action === 'cancel') {
+        campus.cancelYouthRegistration({ accountKey, itemId, verifiedAt: result.verifiedAt });
+      } else if (result.action === 'enroll') {
+        campus.syncYouthRegistrationSnapshot({ accountKey, complete: false, readAt: result.verifiedAt,
+          items: [{ itemId, title, start: localTime(holdStart)?.epoch, end: localTime(holdEnd)?.epoch, seriesKey }] });
+      }
+    }
+    personal.refreshEnrollment();
+  }
+
+  async function readYouthDetail({ itemId }) {
+    const epoch = accountEpoch;
+    const result = await youth.getActivityDetail({ itemId });
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
     return result;
   }
 
@@ -179,7 +210,7 @@ export function apply(ctx) {
     const assignment = result?.assignment;
     if (epoch === accountEpoch && result?.preparation?.state === 'verified'
       && typeof assignment?.courseId === 'string' && typeof assignment?.contentId === 'string') {
-      try { personal.markAssignmentSubmitted(assignment.courseId, assignment.contentId); }
+      try { personal.markAssignmentSubmitted(assignment.courseId, assignment.contentId, result.preparation.result?.submittedAtText); }
       catch { /* the official receipt still stands even if the local list cannot be updated */ }
     }
     return result;
@@ -205,11 +236,11 @@ export function apply(ctx) {
       const range = { from: data.from, through: data.through, includeDemo: demoAvailable };
       if (epoch !== accountEpoch) {
         const unavailable = { state: 'not_connected', complete: false };
-        return { ...campus.agenda(range), demoAvailable, accountState, school: { state: accountState, complete: false },
+        return { ...campus.agenda(range), localTasks: campus.localTaskBoard(), demoAvailable, accountState, school: { state: accountState, complete: false },
           exams: unavailable, assignments: { ...unavailable, open: [], completed: [] }, reservations: { count: 0, complete: false },
           youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
-      return { ...campus.agenda(range, { schoolEntries }), ...metadata, demoAvailable, accountState };
+      return { ...campus.agenda(range, { schoolEntries }), localTasks: campus.localTaskBoard(), ...metadata, demoAvailable, accountState };
     }
     if(op==='bb-todo') {
       const epoch = accountEpoch;
@@ -242,13 +273,21 @@ export function apply(ctx) {
     if(op==='library-booking-status') return bookingStatus(data);
     if(op==='library-booking-reservations') return reservations(data);
     if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
-    if(op==='feed') return queryFeed(data);
+    if(op==='youth-detail') return readYouthDetail(data);
+    if(op==='feed') return queryFeed({ ...data, searchChannel: 'feed' });
     if(op==='refresh') {
       await refreshFeed({ force: data.force === true });
-      return queryFeed(data);
+      return queryFeed({ ...data, recordSearch: false });
     }
     if(op==='feed-feedback') return campus.recordFeedFeedback(data);
-    if(op==='feed-profile') return campus.feedProfile();
+    if(op==='feed-profile') {
+      campus.setFeedAccount(school.feedAccountKey());
+      return campus.feedProfile();
+    }
+    if(op==='feed-tune') {
+      if (data.action !== 'undo') throw new CampusInputError('请通过对话工具调整单个话题。');
+      return campus.undoFeedTopicAdjustment(data);
+    }
     if(op==='feed-custom-list') return campus.listCustomFeeds();
     if(op==='feed-custom-add') {
       const added = campus.addCustomFeed(data);
@@ -289,9 +328,9 @@ export function apply(ctx) {
   ctx.provide('ustcYouthActions', {
     prepareEnroll: youthActions.prepareEnroll,
     prepareCancel: youthActions.prepareCancel,
-    status: data => refreshOnVerified(youthActions.status(data), personal.refreshEnrollment),
+    status: data => refreshOnVerified(youthActions.status(data), verifiedYouth),
     confirm: (data, approve, signal) => refreshOnVerified(
-      youthActions.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal])), personal.refreshEnrollment)
+      youthActions.confirm(data, approve, AbortSignal.any([signal, accountSignal.signal])), verifiedYouth)
   });
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);

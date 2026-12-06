@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | 教务 | `school_timetable_status`、`school_timetable`、`school_grade_terms`、`school_grades`、`school_exams` | — |
 | 本地日程 | `calendar_list`、`calendar_edit` | `campus_save_event` |
-| 资讯、资料、评课 | `campus_public_search`、`course_reviews`、`campus_feed_feedback`、`campus_custom_feeds` | — |
+| 资讯、资料、评课 | `campus_public_search`、`course_reviews`、`campus_feed_feedback`、`campus_tune_feed_topic`、`campus_custom_feeds` | — |
 | 班车 | `campus_shuttle` | — |
 | 第二课堂 | `youth_list_activities`、`youth_activity_detail`、`youth_credits_attendance`、`youth_request_enroll`、`youth_request_cancel`、`youth_action_status` | `campus_submit_youth_action` |
 | 西区图书馆 | `library_space_categories`、`library_space_availability`、`library_my_reservations`、`library_request_booking`、`library_booking_status` | `campus_submit_library_booking` |

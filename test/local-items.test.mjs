@@ -272,3 +272,31 @@ test('local item validation rejects unsafe values, guessed edits and removes, an
   assert.throws(() => mismatch.mutateItem({ action: 'create', kind: 'note', title: '不应覆盖' }), /格式无法读取/);
   assert.equal(readFileSync(join(shaped, 'items.json'), 'utf8'), JSON.stringify({ version: 2 }));
 });
+
+test('completed local tasks record a real completion time that survives edits and restarts', t => {
+  let now = FIXED;
+  const dir = directory(t);
+  let campus = openCampus(dir, { fetch: offline, now: () => now });
+  const created = campus.mutateItem({ action: 'create', kind: 'task', title: '完成我',
+    date: '2026-12-04', startTime: '18:00' });
+  assert.equal(created.item.completedAt, undefined);
+  assert.equal(campus.mutateItem({ action: 'create', kind: 'task', title: '生来完成', done: true }).item.completedAt, FIXED);
+  now += 5 * 60_000;
+  const done = campus.mutateItem({ action: 'update', id: created.item.id, done: true });
+  assert.equal(done.item.completedAt, FIXED + 5 * 60_000);
+  const entry = campus.agenda(FRIDAY).entries.find(item => item.id === created.item.id);
+  assert.equal(entry.completedAt, FIXED + 5 * 60_000);
+  now += 5 * 60_000;
+  const renamed = campus.mutateItem({ action: 'update', id: created.item.id, title: '改名但仍已完成' });
+  assert.equal(renamed.item.completedAt, FIXED + 5 * 60_000, 'an unrelated edit keeps the completion time');
+  campus.close();
+
+  campus = openCampus(dir, { fetch: offline, now: () => now });
+  t.after(() => campus.close());
+  const reopened = campus.findItems({ keyword: '改名' }).items[0];
+  assert.equal(reopened.completedAt, FIXED + 5 * 60_000);
+  assert.equal(campus.localTaskBoard().find(item => item.id === created.item.id).completedAt, FIXED + 5 * 60_000);
+  const undone = campus.mutateItem({ action: 'update', id: created.item.id, done: false });
+  assert.equal(Object.hasOwn(undone.item, 'completedAt'), false);
+  assert.equal(campus.findItems({ keyword: '改名' }).items[0].completedAt, undefined);
+});

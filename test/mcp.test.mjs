@@ -12,6 +12,7 @@ import {
   apply,
   buildMcpRegistration,
   createCampusPipe,
+  createHostHandlers,
   normalizeSchoolStatus
 } from '../src/mcp-host.mjs';
 import { parseCalendar } from '../src/calendar.mjs';
@@ -1163,4 +1164,88 @@ test('host tools return an explicit error instead of emitting bare null when ups
   const res = await client.callTool({ name: 'library_my_reservations', arguments: { date: '2026-12-04' } });
   assert.equal(res.isError, true);
   assert.doesNotMatch(res.content[0].text, /^null$/);
+});
+
+test('feed MCP search is explicit, and topic tuning cannot bypass host verification', async (t) => {
+  let feedArgs;
+  const tuneCalls = [];
+  const sources = [{ id: 'news', label: '新闻网', category: 'campus', fetchedAt: 1, error: null }];
+  const availableSources = [...sources, { id: 'lug', label: 'LUG', category: 'tech', fetchedAt: 1, error: null }];
+  const campus = {
+    queryFeed(args) {
+      feedArgs = args;
+      return {
+        items: [{
+          id: 'news:1', source: 'news', category: 'campus', title: '古琴音乐会',
+          url: 'https://news.ustc.edu.cn/1', date: '2026-12-05', time: null,
+          location: null, start: null, end: null, reason: '校园新闻', past: false
+        }],
+        sources,
+        availableSources
+      };
+    },
+    refresh() { return { sources }; },
+    recordFeedFeedback(args) { return { status: 'recorded', action: args.action }; },
+    feedProfile() { return { topics: [], topicAdjustments: [] }; },
+    tuneFeedTopic(data, options) {
+      tuneCalls.push({ data, options });
+      if (data.strength === 'heavy' && options?.verifiedInstruction !== true) {
+        return { status: 'forbidden', message: '宿主无法核实明确指令。' };
+      }
+      return {
+        status: 'adjusted',
+        undoId: '00000000-0000-4000-8000-000000000001',
+        adjustment: { topic: data.topic, direction: data.direction, strength: data.strength }
+      };
+    },
+    undoFeedTopicAdjustment() { return { status: 'undone' }; }
+  };
+  const entry = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { campus });
+  const client = await connect(t, entry);
+  const { tools } = await client.listTools();
+  const feedback = tools.find((tool) => tool.name === 'campus_feed_feedback');
+  assert.ok(feedback);
+  assert.equal(feedback.inputSchema.properties.action.enum.includes('set_interests'), false);
+  assert.equal(feedback.inputSchema.properties.action.enum.includes('reset'), false);
+  assert.equal(feedback.inputSchema.properties.interests, undefined);
+  const tune = tools.find((tool) => tool.name === 'campus_tune_feed_topic');
+  assert.ok(tune);
+  assert.equal(tune.inputSchema.properties.weight, undefined);
+
+  const search = parseText(await client.callTool({
+    name: 'campus_public_search',
+    arguments: { keyword: '音乐会', source: 'news', limit: 5 }
+  }));
+  assert.equal(feedArgs.recordSearch, true);
+  assert.equal(feedArgs.searchChannel, 'chat');
+  assert.equal(feedArgs.keyword, '音乐会');
+  assert.deepEqual(search.feed.availableSources.map((item) => item.id), ['news', 'lug']);
+
+  const heavy = parseText(await client.callTool({
+    name: 'campus_tune_feed_topic',
+    arguments: { topic: 'activity_club', direction: 'more', strength: 'heavy' }
+  }));
+  assert.equal(heavy.status, 'forbidden');
+  assert.equal(tuneCalls.length, 0, 'heavy must be rejected before the state API');
+
+  const light = parseText(await client.callTool({
+    name: 'campus_tune_feed_topic',
+    arguments: { topic: 'activity_club', direction: 'less', strength: 'light' }
+  }));
+  assert.equal(light.status, 'adjusted');
+  assert.equal(tuneCalls[0].options.verifiedInstruction, false);
+  assert.equal(tuneCalls[0].data.source ?? 'chat', 'chat');
+
+  const history = await client.callTool({
+    name: 'campus_feed_feedback',
+    arguments: { action: 'set_interests', interests: ['古琴'] }
+  });
+  assert.equal(history.isError, true);
+
+  const handlers = createHostHandlers({ ustcCampus: campus });
+  assert.throws(() => handlers['feed-feedback']({ action: 'reset' }), /校园页/);
+  const direct = handlers['feed-tune']({ topic: 'activity_club', direction: 'more', strength: 'heavy' });
+  assert.equal(direct.status, 'forbidden');
+  assert.equal(tuneCalls.length, 1);
+  assert.deepEqual(handlers['feed-tune']({ action: 'undo', adjustmentId: '00000000-0000-4000-8000-000000000001' }), { status: 'undone' });
 });

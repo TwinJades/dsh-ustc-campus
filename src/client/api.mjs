@@ -4,6 +4,36 @@ export const DAY_MS = 86_400_000;
 export const SHANGHAI_TZ = 'Asia/Shanghai';
 export const PANEL_ID = 'ustc-campus';
 export const THEME_STORAGE_KEY = 'ustc-campus.theme';
+const PALETTE_STORAGE_KEY = 'ustc-campus.palette';
+const NAV_STORAGE_KEY = 'ustc-campus.navigation';
+export const DEFAULT_NAV_ORDER = Object.freeze(['agenda', 'feed', 'services']);
+let sessionNavOrder;
+
+function normalizeNavOrder(order) {
+  if (!Array.isArray(order)) return DEFAULT_NAV_ORDER;
+  const valid = [...new Set(order.filter(id => DEFAULT_NAV_ORDER.includes(id)))];
+  return [...valid, ...DEFAULT_NAV_ORDER.filter(id => !valid.includes(id))];
+}
+
+export function getNavOrder() {
+  if (sessionNavOrder !== undefined) return sessionNavOrder;
+  try {
+    return normalizeNavOrder(JSON.parse(localStorage.getItem(NAV_STORAGE_KEY)));
+  } catch {
+    return DEFAULT_NAV_ORDER;
+  }
+}
+
+export function saveNavOrder(order) {
+  const next = normalizeNavOrder(order);
+  try {
+    localStorage.setItem(NAV_STORAGE_KEY, JSON.stringify(next));
+    sessionNavOrder = undefined;
+  } catch {
+    sessionNavOrder = next;
+  }
+  return next;
+}
 export const INTERESTS_STORAGE_KEY = 'ustc-campus.interests';
 
 export const KIND_LABELS = Object.freeze({
@@ -131,15 +161,26 @@ export async function campusUploadBb(formData, signal) {
    Theme Store (explicit System / Light / Dark preference, shared by all surfaces)
    ========================================================================== */
 
-export const THEME_PREFERENCES = Object.freeze(['system', 'light', 'dark']);
 export const THEME_PREFERENCE_LABELS = Object.freeze({
   system: '跟随系统',
   light: '浅色',
   dark: '深色'
 });
 
+export const THEME_PALETTE_LABELS = Object.freeze({
+  cobalt: '钴蓝',
+  paper: '宣纸',
+  celadon: '青瓷',
+  forest: '森林绿',
+  matcha: '抹茶',
+  clay: '陶土',
+  ink: '松烟',
+  slate: '石板灰'
+});
+
 const themeListeners = new Set();
 let sessionThemePreference;
+let sessionThemePalette;
 
 function normalizeThemePreference(value) {
   return value === 'light' || value === 'dark' ? value : 'system';
@@ -180,24 +221,36 @@ export function getResolvedTheme() {
   return preference === 'system' ? readSystemTheme() : preference;
 }
 
-export function nextThemePreference(preference = getThemePreference()) {
-  const index = THEME_PREFERENCES.indexOf(normalizeThemePreference(preference));
-  return THEME_PREFERENCES[(index + 1) % THEME_PREFERENCES.length];
+function normalizePalette(value) {
+  return typeof value === 'string' && Object.hasOwn(THEME_PALETTE_LABELS, value) ? value : 'cobalt';
 }
 
-export function themeToggleLabel(preference = getThemePreference(), resolved = getResolvedTheme()) {
-  const current = preference === 'system'
-    ? `${THEME_PREFERENCE_LABELS.system}（当前${resolved === 'dark' ? '深色' : '浅色'}）`
-    : THEME_PREFERENCE_LABELS[preference];
-  return `主题：${current}，点击切换为${THEME_PREFERENCE_LABELS[nextThemePreference(preference)]}`;
+export function getThemePalette() {
+  if (sessionThemePalette !== undefined) return sessionThemePalette;
+  try {
+    return normalizePalette(localStorage.getItem(PALETTE_STORAGE_KEY));
+  } catch {
+    return 'cobalt';
+  }
+}
+
+export function setThemePalette(value) {
+  const next = normalizePalette(value);
+  try {
+    localStorage.setItem(PALETTE_STORAGE_KEY, next);
+    sessionThemePalette = undefined;
+  } catch {
+    sessionThemePalette = next;
+  }
+  notifyTheme();
 }
 
 function notifyTheme() {
   for (const fn of themeListeners) fn();
 }
 
-export function cycleThemePref() {
-  const next = nextThemePreference();
+export function setThemePreference(value) {
+  const next = normalizeThemePreference(value);
   try {
     if (next === 'system') localStorage.removeItem(THEME_STORAGE_KEY);
     else localStorage.setItem(THEME_STORAGE_KEY, next);
@@ -206,37 +259,34 @@ export function cycleThemePref() {
     sessionThemePreference = next;
   }
   notifyTheme();
-  return next;
 }
 
 export function subscribeTheme(fn) {
+  if (themeListeners.size === 0) startThemeObservers();
   themeListeners.add(fn);
-  let mq;
-  const onChange = () => notifyTheme();
-  const onStorage = (e) => {
-    if (!e || e.key === THEME_STORAGE_KEY || e.key === null) notifyTheme();
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('storage', onStorage);
-    if (typeof window.matchMedia === 'function') {
-      mq = window.matchMedia('(prefers-color-scheme: dark)');
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', onChange);
-      } else {
-        mq.addListener?.(onChange);
-      }
-    }
-  }
   return () => {
     themeListeners.delete(fn);
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('storage', onStorage);
-      if (typeof mq?.removeEventListener === 'function') {
-        mq.removeEventListener('change', onChange);
-      } else {
-        mq?.removeListener?.(onChange);
-      }
-    }
+    if (themeListeners.size === 0) stopThemeObservers?.();
+  };
+}
+
+let stopThemeObservers;
+
+function startThemeObservers() {
+  if (typeof window === 'undefined') return;
+  const target = window;
+  const onStorage = (event) => {
+    if (event.key === THEME_STORAGE_KEY || event.key === PALETTE_STORAGE_KEY || event.key === null) notifyTheme();
+  };
+  const media = target.matchMedia?.('(prefers-color-scheme: dark)');
+  target.addEventListener('storage', onStorage);
+  if (media?.addEventListener) media.addEventListener('change', notifyTheme);
+  else media?.addListener?.(notifyTheme);
+  stopThemeObservers = () => {
+    target.removeEventListener('storage', onStorage);
+    if (media?.removeEventListener) media.removeEventListener('change', notifyTheme);
+    else media?.removeListener?.(notifyTheme);
+    stopThemeObservers = undefined;
   };
 }
 

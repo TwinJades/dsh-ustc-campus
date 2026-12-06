@@ -15,7 +15,8 @@ const sheet = {state:'ok',trainTypeId:1,complete:true,overview:{passedCredits:11
 ]};
 const shape = (status, url, value, headers={}) => ({status:()=>status,url:()=>url,headers:()=>headers,text:async()=>typeof value==='string'?value:JSON.stringify(value)});
 function make({entry = shape(302,PERSONAL_PLAN_URL,'',{location:info}), html = page, root=tree,
-  grades=async()=>sheet, selection=async()=>({codes:['001002'],complete:true}), epoch=()=>0}={}) {
+  grades=async()=>sheet, selection=async()=>({codes:['001002'],complete:true}), epoch=()=>0,
+  catalog=async()=>new Map()}={}) {
   const requested=[];
   const request = {get:async (url,options)=>{
     requested.push(url);
@@ -25,7 +26,8 @@ function make({entry = shape(302,PERSONAL_PLAN_URL,'',{location:info}), html = p
     assert.equal(url,modules);
     return shape(200,url,root);
   }};
-  const service=createTrainingPlan({withSchoolContext:operation=>operation({request}),readGrades:grades,readSelectedCourses:selection,currentEpoch:epoch});
+  const service=createTrainingPlan({withSchoolContext:operation=>operation({request}),readGrades:grades,
+    readSelectedCourses:selection,currentEpoch:epoch,readCourseCatalog:catalog});
   return {read:service.read,requested};
 }
 
@@ -281,4 +283,165 @@ test('several required subgroups cannot share proof evidence to reach the quota'
   ), selection: async () => ({ codes: [], complete: true }) }).read();
   assert.deepEqual(plan.modules[0].children.map(module => module.progress.state), ['met', 'met', 'met', 'met']);
   assert.deepEqual(plan.modules[0].progress, { state: 'unknown', credits: 3, courses: 3, submodules: 2, reason: 'shared' });
+});
+
+const fourHistoryPage = page.replace('2026', '2025');
+const fourHistoryModule = { type: { nameZh: '四史一课' }, remark: '选择性必修课', requireInfo: { requiredCredits: 1 } };
+const catalogEntry = (code, category, classify = '', credits = 1) => ({
+  code, name: `课程 ${code}`, credits, category, classify, valid: true
+});
+
+test('a 2025 four-history requirement without candidates is filled from the official catalog by exact code', async () => {
+  const calls = [];
+  const catalog = new Map([['marx1503', catalogEntry('MARX1503', '核心通识', '四史')]]);
+  const plan = await make({ html: fourHistoryPage, root: planRoot(fourHistoryModule),
+    grades: gradesOf([creditRow('MARX1503', true, 1)]),
+    catalog: async codes => { calls.push(codes); return catalog; } }).read();
+  assert.equal(calls.length, 1);
+  assert.deepEqual([...calls[0]].sort(), ['HS1585M', 'MARX1501M', 'MARX1502M', 'MARX1503']);
+  assert.equal(plan.modules[0].officialCandidates, 'catalog');
+  assert.deepEqual(plan.modules[0].courses.map(course => course.code), ['MARX1503']);
+  assert.deepEqual(plan.modules[0].progress, { state: 'met', credits: 1, courses: 1, submodules: null });
+  assert.equal(plan.freeElectives.verifiedCredits, 0);
+});
+
+test('a graduate course named like a four-history course is never promoted by name', async () => {
+  const catalog = new Map([['marx1503', catalogEntry('MARX1503', '研究生课程', '四史')]]);
+  const plan = await make({ html: fourHistoryPage, root: planRoot(fourHistoryModule),
+    grades: gradesOf([creditRow('MARX1503', true, 1)]), catalog: async () => catalog }).read();
+  assert.deepEqual(plan.modules[0].courses, []);
+  assert.deepEqual(plan.modules[0].progress, { state: 'unknown', credits: null, courses: null, submodules: null });
+  assert.deepEqual(plan.freeElectives.courses.map(course => [course.code, course.status]), [['MARX1503', 'excluded']]);
+  assert.equal(plan.freeElectives.verifiedCredits, 0);
+  assert.equal(plan.freeElectives.state, 'partial');
+});
+
+test('the frozen four-history list is only a transient fallback, not a live-catalog override', async () => {
+  const fallback = await make({ html: fourHistoryPage, root: planRoot(fourHistoryModule),
+    grades: gradesOf([creditRow('MARX1503', true, 1)]),
+    catalog: async () => { throw new Error('offline'); } }).read();
+  assert.equal(fallback.modules[0].officialCandidates, 'frozen');
+  assert.deepEqual(fallback.modules[0].courses.map(course => course.code).sort(),
+    ['HS1585M', 'MARX1501M', 'MARX1502M', 'MARX1503']);
+  assert.deepEqual(fallback.modules[0].progress, { state: 'met', credits: 1, courses: 1, submodules: null });
+  const liveEmpty = await make({ html: fourHistoryPage, root: planRoot(fourHistoryModule),
+    grades: gradesOf([creditRow('MARX1503', true, 1)]), catalog: async () => new Map() }).read();
+  assert.deepEqual(liveEmpty.modules[0].courses, []);
+  assert.equal(liveEmpty.modules[0].progress.state, 'unknown');
+  const laterCohort = await make({ root: planRoot(fourHistoryModule),
+    grades: gradesOf([creditRow('MARX1503', true, 1)]),
+    catalog: async () => { throw new Error('offline'); } }).read();
+  assert.deepEqual(laterCohort.modules[0].courses, []);
+  assert.equal(laterCohort.modules[0].progress.state, 'unknown');
+});
+
+test('the 2026 plan keeps its own political elective candidates and is not duplicated', async () => {
+  let calls = 0;
+  const module = { type: { nameZh: '思政选修' }, requireInfo: { requiredCredits: 2, requiredCourseNum: 1 },
+    planCourses: ['MARX1504', 'MARX1505', 'MARX1506'].map(code => courseLesson(code, 2, optional())) };
+  const plan = await make({ root: planRoot(module), grades: gradesOf([creditRow('MARX1505', true, 2)]),
+    catalog: async () => { calls += 1; return new Map(); } }).read();
+  assert.equal(calls, 0);
+  assert.deepEqual(plan.modules[0].courses.map(course => course.code), ['MARX1504', 'MARX1505', 'MARX1506']);
+  assert.deepEqual(plan.modules[0].progress, { state: 'met', credits: 2, courses: 1, submodules: null });
+  assert.equal(plan.freeElectives.verifiedCredits, 0);
+});
+
+test('free electives count only positively classified undergraduate and joint courses after explicit modules', async () => {
+  const catalog = new Map([
+    ['c', catalogEntry('C', '本科计划内课程', '', 3)],
+    ['cs50001', catalogEntry('CS50001', '研究生课程', '', 3)],
+    ['e', catalogEntry('E', '研究生课程', '', 3)],
+    ['f', catalogEntry('F', '素能拓展课程', '', 1)]
+  ]);
+  const root = planRoot(
+    { type: { nameZh: '通修' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('A', 2)] },
+    { type: { nameZh: '专业选修' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('B', 3)] },
+    { type: { nameZh: '自由选修课' }, remark: '见本科学习指南', requireInfo: { requiredCredits: 0 } }
+  );
+  const plan = await make({ root, grades: gradesOf([
+    creditRow('A', true, 2), creditRow('B', true, 3), creditRow('C', true, 3),
+    creditRow('CS50001', true, 3), creditRow('E', true, 3), creditRow('F', true, 1), creditRow('G', true, 1)
+  ]), catalog: async () => catalog }).read();
+  const free = plan.freeElectives;
+  assert.equal(free.requiredCredits, 13);
+  assert.equal(free.verifiedCredits, 7);
+  assert.equal(free.unlistedCredits, 6);
+  assert.equal(free.excessCredits, 1);
+  assert.equal(free.pendingCount, 2);
+  assert.equal(free.state, 'partial');
+  assert.deepEqual(free.courses.filter(course => course.status === 'eligible').map(course => course.code), ['C', 'CS50001']);
+  assert.deepEqual(free.courses.filter(course => course.status === 'excluded').map(course => course.code), ['E']);
+  assert.deepEqual(free.courses.filter(course => course.status === 'pending').map(course => course.code), ['F', 'G']);
+});
+
+test('a complete plan needs no catalog call for free electives that are fully assigned', async () => {
+  let calls = 0;
+  const plan = await make({ root: planRoot(
+    { type: { nameZh: '通修' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('A', 2)] }
+  ), grades: gradesOf([creditRow('A', true, 2)]),
+  catalog: async () => { calls += 1; throw new Error('must not be called'); } }).read();
+  assert.equal(calls, 0);
+  assert.deepEqual(plan.freeElectives, {
+    state: 'ok', verifiedCredits: 0, unlistedCredits: 0, excessCredits: 0,
+    requiredCredits: 13, pendingCount: 0, courses: [], message: null
+  });
+});
+
+test('an unavailable catalog leaves unlisted courses pending instead of claiming zero', async () => {
+  const plan = await make({ root: planRoot(
+    { type: { nameZh: '通修' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('A', 2)] }
+  ), grades: gradesOf([creditRow('A', true, 2), creditRow('C', true, 3)]),
+  catalog: async () => { throw new Error('offline'); } }).read();
+  assert.equal(plan.freeElectives.verifiedCredits, 0);
+  assert.equal(plan.freeElectives.state, 'partial');
+  assert.equal(plan.freeElectives.pendingCount, 1);
+  assert.match(plan.freeElectives.message, /课程目录/);
+  assert.deepEqual(plan.freeElectives.courses.map(course => [course.code, course.status]), [['C', 'pending']]);
+});
+
+test('the free elective floor follows the cohort guide', async () => {
+  const plan = await make({ html: page.replace('2026', '2024'), root: planRoot(
+    { type: { nameZh: '自由选修课' }, requireInfo: { requiredCredits: 0 } }
+  ), grades: gradesOf([]) }).read();
+  assert.equal(plan.freeElectives.requiredCredits, 16);
+  assert.equal(plan.freeElectives.state, 'ok');
+});
+
+test('a course still attributed to an open requirement is not offered as free elective credit', async () => {
+  const catalog = new Map([['out', catalogEntry('OUT', '本科计划内课程', '', 3)]]);
+  const module = { type: { nameZh: '专业选修' }, requireInfo: { requiredCredits: 2, requiredCourseNum: 3 },
+    planCourses: ['A', 'B', 'C'].map(code => courseLesson(code, 2)) };
+  const plan = await make({ root: planRoot(module), grades: gradesOf([
+    creditRow('A', true, 2), creditRow('B', true, 2), creditRow('OUT', true, 3)
+  ]), catalog: async () => catalog }).read();
+  assert.equal(plan.modules[0].progress.state, 'open');
+  assert.equal(plan.freeElectives.excessCredits, 0);
+  assert.equal(plan.freeElectives.unlistedCredits, 3);
+  assert.equal(plan.freeElectives.verifiedCredits, 3);
+});
+
+test('a shared course is allocated once instead of reducing the free elective total twice', async () => {
+  const catalog = new Map([['out', catalogEntry('OUT', '本科计划内课程', '', 3)]]);
+  const root = planRoot(
+    { type: { nameZh: '甲' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('X', 2)] },
+    { type: { nameZh: '乙' }, requireInfo: { requiredCredits: 2 }, planCourses: [courseLesson('X', 2)] }
+  );
+  const plan = await make({ root, grades: gradesOf([creditRow('X', true, 2), creditRow('OUT', true, 3)]),
+    catalog: async () => catalog }).read();
+  assert.deepEqual(plan.modules.map(module => module.progress.state), ['met', 'met']);
+  assert.equal(plan.freeElectives.excessCredits, 0);
+  assert.equal(plan.freeElectives.verifiedCredits, 3);
+});
+
+test('a course listed only in a no-requirement module is looked up instead of silently pending', async () => {
+  const calls = [];
+  const catalog = new Map([['free1', catalogEntry('FREE1', '本科计划内课程', '', 2)]]);
+  const plan = await make({ root: planRoot(
+    { type: { nameZh: '自由选修课' }, requireInfo: { requiredCredits: 0 }, planCourses: [courseLesson('FREE1', 2)] }
+  ), grades: gradesOf([creditRow('FREE1', true, 2)]),
+  catalog: async codes => { calls.push(codes); return catalog; } }).read();
+  assert.deepEqual(calls, [['FREE1']]);
+  assert.equal(plan.freeElectives.verifiedCredits, 2);
+  assert.deepEqual(plan.freeElectives.courses.map(course => [course.code, course.status]), [['FREE1', 'eligible']]);
 });

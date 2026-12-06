@@ -75,6 +75,11 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   let snapshotsVersion;
   let indexedExtras;
 
+  function invalidateRecommendations() {
+    feedbackVersion++;
+    feedSnapshots.clear();
+  }
+
   function clearExtraFeedData() {
     lastExtraItemsById.clear();
     indexedExtras = undefined;
@@ -264,6 +269,12 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       indexedExtras = hostExtraItems;
       for (const item of hostExtraItems) if (item?.id) lastExtraItemsById.set(item.id, item);
     }
+    if (options.recordSearch === true && typeof options.keyword === 'string' && options.keyword.trim()) {
+      recommender.recordSearch({
+        keyword: options.keyword,
+        channel: options.searchChannel === 'chat' ? 'chat' : 'feed'
+      });
+    }
     const version = `${feed.revision()}/${customFeeds.revision()}/${feedbackVersion}/${Math.floor(nowMs / 60_000)}`;
     if (snapshotsVersion !== version) {
       snapshotsVersion = version;
@@ -278,7 +289,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       if (feedSnapshots.size >= FEED_SNAPSHOT_LIMIT) feedSnapshots.delete(feedSnapshots.keys().next().value);
       feedSnapshots.set(key, snapshot);
     }
-    const { items, sources } = snapshot.result;
+    const { items, sources, availableSources } = snapshot.result;
     const total = items.length;
     const paginated = options.page != null || options.pageSize != null;
     const rawSize = options.pageSize == null ? 20 : Number(options.pageSize);
@@ -286,7 +297,8 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const totalPages = Math.ceil(total / pageSize);
     const page = paginated ? Math.max(1, Math.min(totalPages, Math.trunc(Number(options.page) || 1))) : 1;
     const visible = paginated ? items.slice((page - 1) * pageSize, page * pageSize) : items;
-    return { sources, total, page, pageSize, totalPages, hasMore: page < totalPages,
+    return { sources, availableSources: Array.isArray(availableSources) ? availableSources : sources,
+      total, page, pageSize, totalPages, hasMore: page < totalPages,
       items: visible.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
 
@@ -372,6 +384,41 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   function feedProfile() {
     return recommender.getProfile();
   }
+  function setFeedAccount(accountKey) {
+    const result = recommender.setAccountKey(accountKey);
+    invalidateRecommendations();
+    return result;
+  }
+  function syncYouthRegistrationSnapshot(data = {}) {
+    const result = recommender.syncRegistrationSnapshot(data);
+    invalidateRecommendations();
+    return result;
+  }
+  function cancelYouthRegistration(data = {}) {
+    const result = recommender.cancelRegistration(data);
+    invalidateRecommendations();
+    return result;
+  }
+  function tuneFeedTopic(data = {}, options = {}) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new CampusInputError('推荐微调参数无效');
+    }
+    // The source is never taken from caller data. Only an explicit desktop
+    // user interaction may use the direct/manual path and heavy strength.
+    const directUserAction = options?.directUserAction === true;
+    const result = recommender.tuneTopic(
+      { topic: data.topic, direction: data.direction, strength: data.strength,
+        source: directUserAction ? 'desktop' : 'chat' },
+      { verifiedInstruction: options?.verifiedInstruction === true }
+    );
+    invalidateRecommendations();
+    return result;
+  }
+  function undoFeedTopicAdjustment(data = {}) {
+    const result = recommender.undoTopicAdjustment(data);
+    invalidateRecommendations();
+    return result;
+  }
   function listCustomFeeds() {
     return customFeeds.list();
   }
@@ -415,7 +462,9 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
   }
   return { agenda, importCalendar, forgetCalendar, setDemoAgenda, queryFeed, saveEvent, mutateItem, findItems,
-    recordFeedFeedback, feedProfile, listCustomFeeds, addCustomFeed, removeCustomFeed,
+    localTaskBoard: localItems.taskBoard,
+    recordFeedFeedback, feedProfile, setFeedAccount, syncYouthRegistrationSnapshot, cancelYouthRegistration,
+    tuneFeedTopic, undoFeedTopicAdjustment, listCustomFeeds, addCustomFeed, removeCustomFeed,
     validateAgendaRange: range, clearExtraFeedData,
     refresh: async options => {
       const [feedResult] = await Promise.all([feed.refresh(options), customFeeds.refresh(options)]);

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assignCourseSlot,
   courseIdentity,
@@ -19,6 +19,7 @@ import {
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
+  CheckIcon,
   MoreVertIcon,
   NoteIcon,
   PlusIcon,
@@ -73,6 +74,82 @@ function orderAssignments(items) {
   );
 }
 
+const COMPLETED_AT_FORMAT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23'
+});
+
+function formatCompletedAt(ms) {
+  return Number.isFinite(ms) ? COMPLETED_AT_FORMAT.format(ms) : '';
+}
+
+function clockMinutes(value) {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(value ?? ''));
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+// A local task is due at its clock time, at the end of its date when only a
+// date is set, or never when it has no date at all.
+function taskDueMs(item) {
+  if (!item?.date) return Infinity;
+  const midnight = Date.parse(`${item.date}T00:00:00+08:00`);
+  if (!Number.isFinite(midnight)) return Infinity;
+  const minutes = clockMinutes(item.startTime);
+  if (minutes !== null) return midnight + minutes * 60_000;
+  if (!item.allDay && Number.isFinite(item.start)) return item.start;
+  return midnight + DAY_MS - 1;
+}
+
+function compareArchiveRows(a, b) {
+  if (a.at !== b.at) {
+    if (a.at === null) return 1;
+    if (b.at === null) return -1;
+    return b.at - a.at;
+  }
+  if (a.due !== b.due) {
+    if (a.due === Infinity) return 1;
+    if (b.due === Infinity) return -1;
+    return b.due - a.due;
+  }
+  return String(a.item.title ?? '').localeCompare(String(b.item.title ?? ''), 'zh-CN')
+    || String(a.item.id ?? '').localeCompare(String(b.item.id ?? ''));
+}
+
+function pinnedBlocks(day, pin) {
+  const blocks = [];
+  for (const block of day.timed) {
+    if (block.pin !== pin) continue;
+    if (block.members) {
+      for (const member of block.members) blocks.push({ ...member, pin });
+    } else {
+      blocks.push(block);
+    }
+  }
+  return blocks;
+}
+
+// A one-line marker is only needed while its real block is outside the visible
+// part of the column. Reaching that edge reveals the full item and drops the
+// marker, so the pinned row never duplicates what is already on screen.
+function pinVisible(block, pin, view) {
+  if (view.top === null || view.bottom === null) return false;
+  if (block.point !== undefined) {
+    return pin === 'early' ? block.point < view.top : block.point > view.bottom;
+  }
+  return pin === 'early' ? block.through <= view.top : block.from >= view.bottom;
+}
+
+const SIDE_CARDS = [
+  { label: '待办', icon: TaskCheckIcon, kind: 'task' },
+  { label: '已完成', icon: CheckIcon },
+  { label: '便笺', icon: NoteIcon, kind: 'note' }
+];
+
 export function AgendaView({
   active,
   accountVersion,
@@ -90,8 +167,10 @@ export function AgendaView({
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [narrowPane, setNarrowPane] = useState('calendar');
+  const [sideCard, setSideCard] = useState(0);
   const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
-  const [showCompletedTodos, setShowCompletedTodos] = useState(false);
+  const [calendarSize, setCalendarSize] = useState({ height: 0, head: 0 });
+  const [pinView, setPinView] = useState({ top: null, bottom: null });
   const [demoBusy, setDemoBusy] = useState(false);
 
   // Dialog states
@@ -106,6 +185,10 @@ export function AgendaView({
   const flightRef = useRef(null);
   const swrPollsRef = useRef(0);
   const courseSlotsRef = useRef({ version: accountVersion, slots: new Map(), taken: new Set() });
+  const calendarRef = useRef(null);
+  const weekHeadRef = useRef(null);
+  const calendarPosition = useRef(null);
+  const deckSwitchRef = useRef(null);
   const schoolStateHintRef = useRef(onSchoolStateHint);
   schoolStateHintRef.current = onSchoolStateHint;
 
@@ -273,13 +356,22 @@ export function AgendaView({
 
   const handleToggleTask = async (taskItem) => {
     const nextDone = !taskItem.done;
+    const completedAt = Date.now();
+    const withDone = (list, done, at) => (list ?? []).map((x) => {
+      if (x.id !== taskItem.id) return x;
+      if (!done) {
+        const { completedAt: _removed, ...rest } = x;
+        return { ...rest, done: false };
+      }
+      return { ...x, done: true, ...(Number.isFinite(at) ? { completedAt: at } : {}) };
+    });
     // Optimistic update
     setAgenda((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
-        unscheduled: (prev.unscheduled ?? []).map((x) => (x.id === taskItem.id ? { ...x, done: nextDone } : x)),
-        entries: (prev.entries ?? []).map((x) => (x.id === taskItem.id ? { ...x, done: nextDone } : x))
+        localTasks: withDone(prev.localTasks, nextDone, completedAt),
+        entries: withDone(prev.entries, nextDone, completedAt)
       };
     });
     try {
@@ -291,8 +383,8 @@ export function AgendaView({
         if (!prev) return prev;
         return {
           ...prev,
-          unscheduled: (prev.unscheduled ?? []).map((x) => (x.id === taskItem.id ? { ...x, done: !nextDone } : x)),
-          entries: (prev.entries ?? []).map((x) => (x.id === taskItem.id ? { ...x, done: !nextDone } : x))
+          localTasks: withDone(prev.localTasks, !nextDone, taskItem.completedAt),
+          entries: withDone(prev.entries, !nextDone, taskItem.completedAt)
         };
       });
       onShowSnackbar?.({ message: err.message });
@@ -301,6 +393,10 @@ export function AgendaView({
 
   const handleToggleAssignment = async (assignment, done) => {
     const nextDone = done ?? !assignment.done;
+    if (!nextDone && assignment.doneReason === 'submitted') {
+      onShowSnackbar?.({ message: '该作业已在 Blackboard 提交，不能撤销' });
+      return;
+    }
     setAgenda((prev) => {
       const board = prev?.assignments;
       if (!board) return prev;
@@ -391,13 +487,11 @@ export function AgendaView({
     item?.kind === 'course' ? courseSlots.get(courseIdentity(item)) : undefined
   );
 
-  const openTasks = useMemo(
-    () => [
-      ...(entries ?? []).filter((x) => x.kind === 'task'),
-      ...(agenda?.unscheduled ?? []).filter((x) => x.kind === 'task')
-    ],
-    [entries, agenda?.unscheduled]
-  );
+  const localTasks = agenda?.localTasks;
+  const openTasks = useMemo(() => [
+    ...(localTasks ?? []).filter(item => !item.done),
+    ...(entries ?? []).filter(item => item.kind === 'task' && !item.done && !item.personal)
+  ], [entries, localTasks]);
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
     [agenda?.unscheduled]
@@ -410,6 +504,64 @@ export function AgendaView({
     () => agenda?.assignments?.completed ?? [],
     [agenda?.assignments]
   );
+  const completedTasks = useMemo(() => (localTasks ?? []).filter(item => item.done), [localTasks]);
+  const openTodoRows = useMemo(() => {
+    const rows = [
+      ...openAssignments.map((item) => ({ type: 'assignment', item, due: assignmentDueMs(item) })),
+      ...openTasks.map((item) => ({ type: 'task', item, due: taskDueMs(item) }))
+    ];
+    rows.sort((a, b) => (a.due === b.due ? 0 : a.due === Infinity ? 1 : b.due === Infinity ? -1 : a.due - b.due)
+      || String(a.item.title ?? '').localeCompare(String(b.item.title ?? ''), 'zh-CN'));
+    return rows;
+  }, [openAssignments, openTasks]);
+  const archiveRows = useMemo(() => {
+    const rows = completedTasks.map((item) => ({
+      type: 'task',
+      item,
+      at: Number.isFinite(item.completedAt) ? item.completedAt : null,
+      due: taskDueMs(item)
+    }));
+    for (const item of completedAssignments) {
+      const at = item.doneReason === 'submitted'
+        ? (Number.isFinite(item.submittedAtMs) ? item.submittedAtMs : null)
+        : (Number.isFinite(item.completedAt) ? item.completedAt : null);
+      rows.push({ type: 'assignment', item, at, due: assignmentDueMs(item) });
+    }
+    rows.sort(compareArchiveRows);
+    return rows;
+  }, [completedTasks, completedAssignments]);
+
+  const renderPinChip = (block, pin) => {
+    const item = block.item;
+    if (!item) return null;
+    const deadline = block.point !== undefined;
+    const clock = deadline
+      ? (item.kind === 'assignment' ? item.time : item.start != null ? shClock(item.start) : item.time)
+      : (item.start != null ? shClock(item.start) : item.time);
+    const label = deadline
+      ? [clock && `${clock} 截止`, item.title].filter(Boolean).join(' · ')
+      : item.title;
+    const itemDate = item.date ?? (item.start != null ? shIsoDate(item.start) : undefined);
+    return (
+      <button
+        key={`${pin}-${item.id}`}
+        type="button"
+        className="uc-event-block uc-pin-chip"
+        data-kind={item.kind}
+        data-done={item.done ? 'true' : undefined}
+        data-course-color={courseColor(item)}
+        data-deadline={deadline || undefined}
+        title={[label, deadline ? item.courseTitle : clock, item.location].filter(Boolean).join(' · ')}
+        aria-label={[label, itemDate, item.courseTitle].filter(Boolean).join(' · ')}
+        onClick={(event) => {
+          event.stopPropagation();
+          setDetailTarget({ item, date: itemDate });
+        }}
+      >
+        <span className="uc-event-title">{label}</span>
+      </button>
+    );
+  };
 
   const syncChips = useMemo(() => {
     if (!agenda) return [];
@@ -475,19 +627,68 @@ export function AgendaView({
     return null;
   }, [agenda?.accountState, agenda?.stale, schoolStatus, demoVisible]);
 
+  const { start, end, defaultStart, defaultEnd } = weekLayout;
+  const viewHeight = calendarSize.height - calendarSize.head;
+  const scale = viewHeight > 0 ? viewHeight / (defaultEnd - defaultStart) : 1;
+  const timelineHeight = (end - start) * scale;
+  const readyWeek = agenda?.from === utcDateIso(week) && agenda?.through === utcDateIso(week + 6 * DAY_MS);
   const hourTicks = useMemo(() => {
     const ticks = [];
-    for (let m = weekLayout.start; m < weekLayout.end; m += 60) {
-      ticks.push({
-        minute: m,
-        label: `${String(m / 60).padStart(2, '0')}:00`,
-        top: m - weekLayout.start
-      });
-    }
+    for (let minute = Math.ceil(start / 60) * 60; minute <= end; minute += 60) ticks.push(minute);
     return ticks;
-  }, [weekLayout.start, weekLayout.end]);
+  }, [start, end]);
 
-  const timelineHeight = weekLayout.end - weekLayout.start;
+  useLayoutEffect(() => {
+    const shell = calendarRef.current, header = weekHeadRef.current;
+    const measure = () => {
+      if (!shell.clientHeight) return;
+      const height = shell.clientHeight, head = header.getBoundingClientRect().height;
+      setCalendarSize(previous => previous.height === height && previous.head === head ? previous : { height, head });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(shell);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => { calendarPosition.current = null; }, [week, accountVersion]);
+
+  useLayoutEffect(() => {
+    const shell = calendarRef.current;
+    if (!readyWeek || viewHeight <= 0 || !shell.clientHeight) return;
+    const previous = calendarPosition.current;
+    const keep = previous?.week === week && previous.accountVersion === accountVersion;
+    shell.scrollTop = Math.max(0, ((keep ? previous.top : defaultStart) - start) * scale);
+
+    const update = () => {
+      const raw = start + shell.scrollTop / scale;
+      // Chromium rounds scroll offsets to device pixels. Snap only the subpixel error at the default window.
+      const top = Math.abs(raw - defaultStart) * scale < 0.75 ? defaultStart : raw;
+      const bottom = top + defaultEnd - defaultStart;
+      calendarPosition.current = { week, accountVersion, top };
+      setPinView(previous => previous.top === top && previous.bottom === bottom ? previous : { top, bottom });
+    };
+    update();
+    let frame;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => { frame = undefined; update(); });
+    };
+    shell.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      shell.removeEventListener('scroll', onScroll);
+      cancelAnimationFrame(frame);
+    };
+  }, [readyWeek, week, accountVersion, start, end, defaultStart, defaultEnd, scale, viewHeight, narrowPane]);
+
+  const position = minute => (minute - start) * scale;
+  const clockLabel = minute => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+
+  const currentCard = SIDE_CARDS[sideCard];
+  const SideIcon = currentCard.icon;
+  const sideCount = sideCard === 0 ? openTodoRows.length : sideCard === 1 ? archiveRows.length : openNotes.length;
+  const nextCard = (sideCard + 1) % SIDE_CARDS.length;
 
   return (
     <div className="uc-page-container">
@@ -632,7 +833,7 @@ export function AgendaView({
           onChange={setNarrowPane}
           options={[
             { value: 'calendar', label: '周历时间轴' },
-            { value: 'side', label: `待办 (${openTasks.length + openAssignments.length}) · 便笺 (${openNotes.length})` }
+            { value: 'side', label: '待办 · 已完成 · 便笺' }
           ]}
         />
       </div>
@@ -641,11 +842,13 @@ export function AgendaView({
       <div className="uc-agenda-panes">
         {/* Left Main Pane: Weekly Timeline */}
         <section
+          ref={calendarRef}
           aria-label="每周时间轴"
+          style={{ '--uc-week-head-height': `${calendarSize.head}px` }}
           className={`uc-calendar-shell ${narrowPane !== 'calendar' ? 'uc-pane--hidden-narrow' : ''}`.trim()}
         >
           <div className="uc-week-grid">
-            <div className="uc-week-sticky">
+            <div className="uc-week-sticky" ref={weekHeadRef}>
               <div className="uc-week-row">
                 <div className="uc-week-corner uc-tabular">GMT+8</div>
                 {weekLayout.days.map((day, idx) => (
@@ -686,11 +889,13 @@ export function AgendaView({
               </div>
             </div>
 
-            <div className="uc-week-row">
-              <div className="uc-ruler" style={{ height: timelineHeight }}>
-                {hourTicks.map((t) => (
-                  <span key={t.minute} className="uc-ruler-tick uc-tabular" style={{ top: t.top }}>
-                    {t.label}
+            <div className="uc-week-row" style={{ height: timelineHeight }}>
+              <div className="uc-ruler">
+                {hourTicks.map(minute => (
+                  <span key={minute} className="uc-ruler-tick uc-tabular" data-minute={minute}
+                    data-edge={minute === start ? 'start' : minute === end ? 'end' : undefined}
+                    style={{ top: position(minute) }}>
+                    {clockLabel(minute)}
                   </span>
                 ))}
               </div>
@@ -698,36 +903,52 @@ export function AgendaView({
               {weekLayout.days.map((day) => {
                 const isToday = day.date === todayIso;
                 const showNowLine = isToday && nowMinutes >= weekLayout.start && nowMinutes <= weekLayout.end;
+                const earlyPins = pinnedBlocks(day, 'early').filter((block) => pinVisible(block, 'early', pinView));
+                const latePins = pinnedBlocks(day, 'late').filter((block) => pinVisible(block, 'late', pinView));
                 return (
                   <div
                     key={`track-${day.date}`}
                     className="uc-track"
                     data-today={String(isToday)}
-                    style={{ height: timelineHeight }}
+                    style={{ '--uc-hour-size': `${60 * scale}px`, '--uc-hour-offset': `${(Math.ceil(start / 60) * 60 - start) * scale}px` }}
                     onClick={(event) => {
                       if (event.target !== event.currentTarget) return;
                       const rect = event.currentTarget.getBoundingClientRect();
                       const offsetY = Math.max(0, event.clientY - rect.top);
-                      const minute = Math.min(23 * 60 + 45, Math.floor((weekLayout.start + offsetY) / 15) * 15);
-                      const clock = `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
-                      openEditor(null, day.date, clock, 'event');
+                      const minute = Math.min(23 * 60 + 45, Math.floor((start + offsetY / scale) / 15) * 15);
+                      openEditor(null, day.date, clockLabel(minute), 'event');
                     }}
                   >
                     {showNowLine ? (
-                      <div className="uc-now-line" style={{ top: nowMinutes - weekLayout.start }} />
+                      <div className="uc-now-line" style={{ top: position(nowMinutes) }} />
+                    ) : null}
+                    {earlyPins.length ? (
+                      <div className="uc-pin-layer uc-pin-layer--early">
+                        <div className="uc-pin-stack uc-pin-stack--early">
+                          {earlyPins.map((block) => renderPinChip(block, 'early'))}
+                        </div>
+                      </div>
+                    ) : null}
+                    {latePins.length ? (
+                      <div className="uc-pin-layer uc-pin-layer--late" style={{ top: Math.min(position(pinView.bottom), timelineHeight) }}>
+                        <div className="uc-pin-stack uc-pin-stack--late">
+                          {latePins.map((block) => renderPinChip(block, 'late'))}
+                        </div>
+                      </div>
                     ) : null}
 
                     {day.timed.map((block) => {
+                      if (block.pin && pinVisible(block, block.pin, pinView)) return null;
                       const geometry = {
-                        top: block.from - weekLayout.start,
+                        top: position(block.from),
                         insetInlineStart: `${(block.lane / block.lanes) * 100}%`,
                         width: `calc(${100 / block.lanes}% - 3px)`
                       };
                       if (block.members) {
-                        const shellHeight = block.through - block.from;
+                        const shellHeight = (block.through - block.from) * scale;
                         const stackStyle = { ...geometry, height: shellHeight };
                         const titles = block.members.map((member) => member.item.title);
-                        if (block.compact) {
+                        if (block.compact || shellHeight / block.members.length < 24) {
                           return (
                             <button
                               key={block.stackKey}
@@ -799,8 +1020,8 @@ export function AgendaView({
                           data-deadline={deadline || undefined}
                           aria-label={deadline ? [itemLabel, itemDate, item.courseTitle].filter(Boolean).join(' · ') : undefined}
                           title={[itemLabel, deadline ? item.courseTitle : clock, item.location].filter(Boolean).join(' · ')}
-                          style={{ ...geometry, height: block.visualEnd - block.from,
-                            ...(deadline && { '--uc-deadline-marker': `${block.point - block.from}px` }) }}
+                          style={{ ...geometry, height: (block.visualEnd - block.from) * scale,
+                            ...(deadline && { '--uc-deadline-marker': `${(block.point - block.from) * scale}px` }) }}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDetailTarget({ item, date: itemDate });
@@ -820,30 +1041,38 @@ export function AgendaView({
           </div>
         </section>
 
-        {/* Right Supporting Pane: Unscheduled Tasks + Keep Notes */}
-        <aside className={`uc-side-stack ${narrowPane !== 'side' ? 'uc-pane--hidden-narrow' : ''}`.trim()}>
-          <section className="uc-surface-card" aria-label="待办事项">
+        <aside className={`uc-agenda-deck ${narrowPane !== 'side' ? 'uc-pane--hidden-narrow' : ''}`}>
+          <button type="button" className="uc-agenda-deck-next" onClick={() => {
+            setSideCard(nextCard);
+            deckSwitchRef.current?.focus({ preventScroll: true });
+          }}>
+            {SIDE_CARDS[nextCard].label}
+          </button>
+          <section className="uc-surface-card uc-agenda-deck-front" aria-label="待办、已完成与便笺">
             <div className="uc-pane-header">
               <h2>
-                <TaskCheckIcon size={18} />
-                <span>待办</span>
-                {openTasks.length + openAssignments.length ? (
-                  <MdBadge tone="secondary">{openTasks.length + openAssignments.length}</MdBadge>
-                ) : null}
+                <button ref={deckSwitchRef} type="button" className="uc-agenda-deck-switch"
+                  onClick={() => setSideCard(nextCard)}
+                  aria-label={`${currentCard.label}，切换到${SIDE_CARDS[nextCard].label}`}>
+                  <SideIcon size={18} />
+                  <span>{currentCard.label}</span>
+                  <MdBadge tone="secondary">{sideCount}</MdBadge>
+                  <ChevronRightIcon size={14} />
+                </button>
               </h2>
-              <MdIconButton
-                label="新建待办"
-                onClick={() => openEditor(null, '', '', 'task')}
-              >
-                <PlusIcon size={17} />
-              </MdIconButton>
+              {currentCard.kind && (
+                <MdIconButton label={`新建${currentCard.label}`} onClick={() => openEditor(null, '', '', currentCard.kind)}>
+                  <PlusIcon size={17} />
+                </MdIconButton>
+              )}
             </div>
-            {(openTasks.length || openAssignments.length) ? (
+            <div key={sideCard} className="uc-agenda-deck-body" role="group" aria-label={`${currentCard.label}列表`}>
+            {sideCard === 0 && (openTodoRows.length ? (
               <ul className="uc-task-list">
-                {openAssignments.map((item) => {
+                {openTodoRows.map(({ type, item }) => type === 'assignment' ? (() => {
                   const overdue = isAssignmentOverdue(item, Date.now());
                   return (
-                    <li key={item.id} className="uc-task-row" data-overdue={overdue ? 'true' : undefined}>
+                    <li key={`assignment-${item.id}`} className="uc-task-row" data-overdue={overdue ? 'true' : undefined}>
                       <input
                         type="checkbox"
                         className="uc-task-check"
@@ -866,14 +1095,13 @@ export function AgendaView({
                       <MdBadge tone={overdue ? 'error' : 'secondary'}>{overdue ? '已逾期' : '待提交'}</MdBadge>
                     </li>
                   );
-                })}
-                {openTasks.map((item) => (
-                  <li key={item.id} className="uc-task-row">
+                })() : (
+                  <li key={`task-${item.id}`} className="uc-task-row">
                     {item.demo ? <MdBadge tone="neutral">示例</MdBadge> : (
                       <input
                         type="checkbox"
                         className="uc-task-check"
-                        checked={Boolean(item.done)}
+                        checked={false}
                         aria-label={`完成 ${item.title}`}
                         onChange={() => void handleToggleTask(item)}
                       />
@@ -882,7 +1110,6 @@ export function AgendaView({
                       <button
                         type="button"
                         className="uc-task-title-btn"
-                        data-done={item.done ? 'true' : undefined}
                         onClick={() => setDetailTarget({ item, date: item.date })}
                       >
                         {item.title}
@@ -897,75 +1124,61 @@ export function AgendaView({
                 ))}
               </ul>
             ) : (
-              <p className="uc-muted" style={{ margin: 0, fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                没有未完成的待办或 Blackboard 作业。
-              </p>
-            )}
-            {completedAssignments.length ? (
-              <div style={{ marginTop: 10 }}>
-                <MdButton
-                  variant="text"
-                  size="sm"
-                  aria-expanded={showCompletedTodos}
-                  onClick={() => setShowCompletedTodos((value) => !value)}
-                >
-                  {showCompletedTodos ? '收起已完成' : `已完成 (${completedAssignments.length})`}
-                </MdButton>
-                {showCompletedTodos ? (
-                  <ul className="uc-task-list" style={{ marginTop: 6 }}>
-                    {completedAssignments.map((item) => {
-                      const local = item.doneReason === 'local';
-                      return (
-                        <li key={item.id} className="uc-task-row">
+              <p className="uc-muted uc-agenda-deck-empty">没有未完成的待办或 Blackboard 作业。</p>
+            ))}
+            {sideCard === 1 && (archiveRows.length ? (
+                <ul className="uc-task-list">
+                  {archiveRows.map(({ type, item, at }) => {
+                    const submitted = type === 'assignment' && item.doneReason === 'submitted';
+                    const localAssignment = type === 'assignment' && !submitted;
+                    const completion = submitted
+                      ? (item.submittedAt ? `提交于 ${item.submittedAt}` : '校方确认已提交')
+                      : Number.isFinite(at) ? `完成于 ${formatCompletedAt(at)}` : '完成时间未知';
+                    const meta = type === 'assignment'
+                      ? [item.courseTitle, `${item.date} ${item.time} 截止`, completion]
+                      : [item.date && `${item.date} · ${formatWhen(item)}`, item.notes, completion];
+                    return (
+                      <li key={`${type}-${item.id}`} className="uc-task-row" data-archived="true">
+                        {type === 'task' ? (
                           <input
                             type="checkbox"
                             className="uc-task-check"
                             checked
-                            disabled={!local}
-                            readOnly={!local}
-                            aria-label={local ? `取消完成 ${item.title}` : `${item.title} 已在 Blackboard 提交`}
-                            onChange={local ? () => void handleToggleAssignment(item, false) : undefined}
+                            aria-label={`取消完成 ${item.title}`}
+                            onChange={() => void handleToggleTask(item)}
                           />
-                          <div className="uc-task-body">
-                            <button
-                              type="button"
-                              className="uc-task-title-btn"
-                              data-done="true"
-                              onClick={() => setDetailTarget({ item, date: item.date })}
-                            >
-                              {item.title}
-                            </button>
-                            <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
-                              {[
-                                item.courseTitle,
-                                local ? `${item.date} ${item.time} 截止` : 'Blackboard 已提交'
-                              ].filter(Boolean).join(' · ')}
-                            </div>
+                        ) : (
+                          <input
+                            type="checkbox"
+                            className="uc-task-check"
+                            checked
+                            disabled={submitted}
+                            readOnly={submitted}
+                            aria-label={submitted ? `${item.title} 已在 Blackboard 提交` : `取消完成 ${item.title}`}
+                            onChange={submitted ? undefined : () => void handleToggleAssignment(item, false)}
+                          />
+                        )}
+                        <div className="uc-task-body">
+                          <button
+                            type="button"
+                            className="uc-task-title-btn"
+                            data-done="true"
+                            onClick={() => setDetailTarget({ item, date: item.date })}
+                          >
+                            {item.title}
+                          </button>
+                          <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
+                            {meta.filter(Boolean).join(' · ')}
                           </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : null}
-              </div>
-            ) : null}
-          </section>
-
-          <section className="uc-surface-card" aria-label="便笺">
-            <div className="uc-pane-header">
-              <h2>
-                <NoteIcon size={18} />
-                <span>便笺</span>
-                {openNotes.length ? <MdBadge tone="secondary">{openNotes.length}</MdBadge> : null}
-              </h2>
-              <MdIconButton
-                label="新建便笺"
-                onClick={() => openEditor(null, '', '', 'note')}
-              >
-                <PlusIcon size={17} />
-              </MdIconButton>
-            </div>
-            {openNotes.length ? (
+                        </div>
+                        {submitted ? <MdBadge tone="success">校方已提交</MdBadge>
+                          : localAssignment ? <MdBadge tone="secondary">本地完成</MdBadge> : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+            ) : <p className="uc-muted uc-agenda-deck-empty">还没有已完成的待办。</p>)}
+            {sideCard === 2 && (openNotes.length ? (
               <div className="uc-notes-grid">
                 {openNotes.map((item) => (
                   <button
@@ -980,11 +1193,11 @@ export function AgendaView({
                 ))}
               </div>
             ) : (
-              <p className="uc-muted" style={{ margin: 0, fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                还没有便笺，点右上角 + 随手记一条。
-              </p>
-            )}
+              <p className="uc-muted uc-agenda-deck-empty">还没有便笺，点右上角 + 随手记一条。</p>
+            ))}
+            </div>
           </section>
+          <span className="uc-a11y-only" role="status">{currentCard.label}，{sideCount} 项</span>
         </aside>
       </div>
 
@@ -1081,6 +1294,9 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
   const date = target?.date;
   const removedView = Boolean(target?.removedView);
   const when = formatWhen(item);
+  const submitted = item?.doneReason === 'submitted';
+  const completedLabel = Number.isFinite(item?.completedAt) ? `完成于 ${formatCompletedAt(item.completedAt)}`
+    : item?.done ? '完成时间未知' : '';
 
   return (
     <MdDialog
@@ -1122,11 +1338,18 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
             <div className="uc-chip-row">
               <MdBadge tone="primary">{KIND_LABELS[item.kind] ?? '事项'}</MdBadge>
               {item.source ? <MdBadge tone="neutral">{item.source}</MdBadge> : null}
-              {item.done ? <MdBadge tone="success">已完成</MdBadge> : null}
+              {item.done ? <MdBadge tone="success">{submitted ? '校方已提交' : '已完成'}</MdBadge> : null}
             </div>
             {date || when ? (
               <div className="uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-medium-size)' }}>
                 {[date, when].filter(Boolean).join(' · ')}
+              </div>
+            ) : null}
+            {item.done ? (
+              <div className="uc-muted uc-tabular">
+                {submitted
+                  ? (item.submittedAt ? `提交时间：${item.submittedAt}` : '校方已确认提交，不能在此撤销')
+                  : completedLabel}
               </div>
             ) : null}
             {item.courseTitle ? <div className="uc-muted">课程：{item.courseTitle}</div> : null}

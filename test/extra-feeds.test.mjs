@@ -309,6 +309,76 @@ test('source filters and keyword search include the new official feeds', async (
   assert.deepEqual(unknown.sources, []);
 });
 
+test('availableSources keeps every selectable feed while sources tracks the filter', async () => {
+  const { feed } = await readyFeed();
+
+  const all = feed.query();
+  assert.deepEqual(all.availableSources.map((source) => source.id), Object.keys(FEED_SOURCES));
+
+  const teaching = feed.query({ source: 'teach' });
+  assert.deepEqual(teaching.sources.map((source) => source.id), ['teach']);
+  assert.deepEqual(teaching.availableSources.map((source) => source.id), Object.keys(FEED_SOURCES));
+  assert.ok(teaching.availableSources.every((source) => source.fetchedAt === NOW));
+
+  const unknown = feed.query({ source: 'not-a-source' });
+  assert.deepEqual(unknown.sources, []);
+  assert.deepEqual(unknown.availableSources.map((source) => source.id), Object.keys(FEED_SOURCES));
+
+  const academicIds = Object.values(FEED_SOURCES)
+    .filter((source) => source.category === 'academic')
+    .map((source) => source.id);
+  const academic = feed.query({ category: 'academic' });
+  assert.deepEqual(academic.sources.map((source) => source.id), academicIds);
+  assert.deepEqual(academic.availableSources.map((source) => source.id), Object.keys(FEED_SOURCES));
+
+  const extraSources = [
+    { id: 'custom:demo', label: '合成订阅', category: 'activity', fetchedAt: NOW, error: null },
+    { id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', fetchedAt: NOW, error: null }
+  ];
+  const withExtras = feed.query({ source: 'news', extraSources });
+  assert.deepEqual(withExtras.sources.map((source) => source.id), ['news']);
+  assert.deepEqual(
+    withExtras.availableSources
+      .filter((source) => source.id === 'custom:demo' || source.id === 'youth-enrolling')
+      .map((source) => source.id),
+    ['custom:demo', 'youth-enrolling']
+  );
+});
+
+test('youth-enrolling items keep their real activity id for in-plugin detail', () => {
+  const store = createStore();
+  const feed = createFeed({
+    read: store.read,
+    write: store.write,
+    fetch: async () => {
+      throw new Error('offline');
+    },
+    now: () => NOW
+  });
+  const extraSources = [
+    { id: 'youth-enrolling', label: '青春科大 · 报名中二课', category: 'activity', fetchedAt: NOW, error: null }
+  ];
+  const result = feed.query({
+    extraSources,
+    extraItems: [{
+      id: 'youth-enrolling:abc123',
+      youthItemId: 'abc123',
+      source: 'youth-enrolling',
+      title: '合成二课活动',
+      url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/',
+      date: '2026-12-06',
+      secondClassroom: true
+    }]
+  });
+
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].id, 'youth-enrolling:abc123');
+  assert.equal(result.items[0].youthItemId, 'abc123');
+  assert.equal(result.items[0].secondClassroom, true);
+  assert.ok(result.availableSources.some((source) => source.id === 'youth-enrolling'));
+  feed.close();
+});
+
 test('time and recommended sorts retain the whole candidate set', async () => {
   const { feed } = await readyFeed();
   const time = feed.query({ sort: 'time' });

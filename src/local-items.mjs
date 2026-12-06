@@ -114,6 +114,7 @@ function entryOf(item) {
     source: '本地日程'
   };
   if (item.done !== undefined) entry.done = item.done;
+  if (Number.isFinite(item.completedAt)) entry.completedAt = item.completedAt;
   if (!item.date) return entry;
   const midnight = localMidnight(item.date);
   if (!item.startTime) {
@@ -194,6 +195,14 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     return { entries, unscheduled };
   }
 
+  function taskBoard() {
+    const tasks = [];
+    for (const item of Object.values(store.items)) {
+      if (item?.kind === 'task' && typeof item.title === 'string') tasks.push(entryOf(item));
+    }
+    return tasks;
+  }
+
   function hiddenIds() {
     return new Set(Object.keys(store.hidden));
   }
@@ -234,7 +243,8 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
       const duplicate = Object.values(store.items).find(item => isObject(item) && signature(item) === signature(draft));
       if (duplicate) return { status: 'exists', item: copy(duplicate) };
       const timestamp = now();
-      const item = { id: `per_${randomUUID()}`, ...draft, createdAt: timestamp, updatedAt: timestamp };
+      const item = { id: `per_${randomUUID()}`, ...draft, ...(draft.done ? { completedAt: timestamp } : {}),
+        createdAt: timestamp, updatedAt: timestamp };
       persist({ ...store, items: { ...store.items, [item.id]: item } });
       return { status: 'created', item: copy(item) };
     }
@@ -263,7 +273,16 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
         ...(data.done !== undefined ? { done: data.done } : {})
       };
       const normalized = normalizeDraft(merged);
-      const item = { ...current, ...normalized, updatedAt: now() };
+      const timestamp = now();
+      const wasDone = current.kind === 'task' && current.done === true;
+      const item = { ...current, ...normalized, updatedAt: timestamp };
+      if (normalized.done) {
+        const completedAt = wasDone ? current.completedAt : timestamp;
+        if (Number.isFinite(completedAt)) item.completedAt = completedAt;
+        else delete item.completedAt;
+      } else {
+        delete item.completedAt;
+      }
       persist({ ...store, items: { ...store.items, [id]: item } });
       return { status: 'updated', item: copy(item) };
     }
@@ -343,5 +362,5 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     };
   }
 
-  return { mutate, findItems, entriesIn, hiddenIds, warnings: warning };
+  return { mutate, findItems, entriesIn, taskBoard, hiddenIds, warnings: warning };
 }

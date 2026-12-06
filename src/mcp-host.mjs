@@ -46,6 +46,10 @@ const READ_TIMEOUT_MS = 25_000;
 const BATCH_TIMEOUT_MS = 45_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 const EDIT_ACTIONS = new Set(['create', 'update', 'remove', 'restore']);
+const FEED_FEEDBACK_ACTIONS = new Set([
+  'like', 'dislike', 'open', 'impression',
+  'mute_source', 'unmute_source', 'mute_topic', 'unmute_topic', 'profile'
+]);
 const EDIT_KEYS = [
   'action',
   'id',
@@ -660,8 +664,10 @@ export function createHostHandlers(ctx) {
   if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.queryFeed === 'function') {
     handlers['feed-query'] = async (args = {}) => {
+      const recordSearch = args.recordSearch === true && typeof args.keyword === 'string' && args.keyword.trim() !== '';
       const queryArgs = { source: args.source, category: args.category, intent: args.intent,
-        keyword: args.keyword, sort: args.sort, interests: args.interests };
+        keyword: args.keyword, sort: args.sort, interests: args.interests,
+        recordSearch, searchChannel: args.searchChannel === 'chat' ? 'chat' : 'feed' };
       let feed = ctx.ustcCampus.queryFeed(queryArgs);
       if (feed.sources.length > 0 && feed.sources.every((entry) => entry.fetchedAt == null)) {
         await ctx.ustcCampus.refresh();
@@ -676,15 +682,46 @@ export function createHostHandlers(ctx) {
         offset,
         nextOffset: offset + items.length < feed.items.length ? offset + items.length : null,
         truncated: offset + items.length < feed.items.length,
-        sources: feed.sources
+        sources: feed.sources,
+        availableSources: feed.availableSources ?? feed.sources
       };
     };
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.recordFeedFeedback === 'function') {
-    handlers['feed-feedback'] = (args = {}) => ctx.ustcCampus.recordFeedFeedback(args);
+    handlers['feed-feedback'] = (args = {}) => {
+      if (!FEED_FEEDBACK_ACTIONS.has(args.action)) {
+        throw publicError('该推荐设置只能在校园页手动修改。');
+      }
+      return ctx.ustcCampus.recordFeedFeedback(args);
+    };
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.feedProfile === 'function') {
     handlers['feed-profile'] = () => ctx.ustcCampus.feedProfile();
+  }
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.tuneFeedTopic === 'function') {
+    handlers['feed-tune'] = (args = {}) => {
+      if (args.action === 'undo') {
+        if (typeof args.adjustmentId !== 'string' || !args.adjustmentId.trim()) {
+          throw publicError('请提供要撤销的调整编号。');
+        }
+        return ctx.ustcCampus.undoFeedTopicAdjustment({ adjustmentId: args.adjustmentId });
+      }
+      if (args.action !== undefined && args.action !== 'adjust') {
+        throw publicError('未知的推荐微调操作。');
+      }
+      // A stale MCP child process cannot claim an owner instruction or a
+      // desktop origin: only light/medium inferential tuning reaches state.
+      if (args.strength === 'heavy') {
+        return {
+          status: 'forbidden',
+          message: '重档需要宿主核实本人明确指令；AI 代理不能自行使用。'
+        };
+      }
+      return ctx.ustcCampus.tuneFeedTopic(
+        { topic: args.topic, direction: args.direction, strength: args.strength },
+        { verifiedInstruction: false }
+      );
+    };
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.listCustomFeeds === 'function') {
     handlers['feed-custom-list'] = () => ctx.ustcCampus.listCustomFeeds();
@@ -954,6 +991,7 @@ export async function apply(ctx) {
     if(handlers['school-exams']) registration.env.CAMPUS_MCP_EXAMS='1';
     if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
     if(handlers['feed-feedback']) registration.env.CAMPUS_MCP_FEED_FEEDBACK='1';
+    if(handlers['feed-tune']) registration.env.CAMPUS_MCP_FEED_TUNE='1';
     ctx.mcpManager.register('ustc_campus', registration);
   } catch (error) {
     await pipe.close();

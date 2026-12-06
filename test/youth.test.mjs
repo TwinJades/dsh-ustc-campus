@@ -192,6 +192,26 @@ test('a connected account with no enrolled activities is empty, not a failure', 
   assert.deepEqual(output, { state: 'empty', entries: [], complete: true });
 });
 
+test('official personal activity rows yield child registration evidence, never drafts or cancelled rows', async () => {
+  const parent = 'series_1';
+  const records = [
+    { id: parent, itemName: '音乐系列', itemCategory: 1 },
+    { id: A_ID, pid: parent, itemName: '音乐会 · 下午场', booleanRegistration: 0, st: '2026-12-06 15:00:00' },
+    { id: B_ID, pid: parent, itemName: '音乐会 · 晚场', applyStatus_dictText: '报名成功' },
+    { id: 'draft', pid: parent, itemName: '开源技术分享', applyStatus_dictText: '待审核' },
+    { id: 'cancelled', pid: parent, itemName: '音乐会 · 次日场', applyStatus_dictText: '已取消' }
+  ];
+  const { context } = contextWith(connectedHandler({ records }));
+  const result = await readEnrolled({ context, now: () => NOW, includeRegistrations: true });
+  assert.deepEqual(result.registrations.map(row => [row.itemId, row.seriesKey, row.start]), [
+    [A_ID, parent, Date.parse('2026-12-06T15:00:00+08:00')], [B_ID, parent, undefined]
+  ]);
+  assert.equal(result.registrationComplete, false, 'uncertain records must not clear prior evidence');
+  const { context: empty } = contextWith(connectedHandler());
+  const cleared = await readEnrolled({ context: empty, now: () => NOW, includeRegistrations: true });
+  assert.deepEqual([cleared.registrations, cleared.registrationComplete], [[], true]);
+});
+
 test('an unauthenticated school context is reported as not connected without touching the portal API', async () => {
   const { context, calls } = contextWith(call => {
     const url = new URL(call.url);

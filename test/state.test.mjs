@@ -104,3 +104,55 @@ test('feed filters and deduplicates before paging, then invalidates ranks after 
   assert.ok(!reranked.items.some(item => item.id === removed));
   assert.equal(net, 0);
 });
+
+test('queryFeed records explicit search topics without persisting query text and passes available sources', t => {
+  const dir = directory(t);
+  const now = () => Date.UTC(2026, 11, 4);
+  const campus = openCampus(dir, { now, fetch: offline });
+  t.after(() => campus.close());
+  const extraItems = [{
+    id: 'fixture:music', source: 'fixture', title: '古琴专场音乐会', intent: 'activity', date: '2026-12-10'
+  }];
+  const result = campus.queryFeed({
+    source: 'fixture', extraItems, keyword: '音乐会', sort: 'recommended',
+    recordSearch: true, searchChannel: 'feed'
+  });
+  assert.ok(Array.isArray(result.availableSources));
+  assert.equal(readFileSync(join(dir, 'recommender.json'), 'utf8').includes('音乐会'), false);
+  const topic = campus.feedProfile().topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(topic.sourceLabels.includes('资讯反馈'));
+
+  campus.setFeedAccount('local-account');
+  campus.syncYouthRegistrationSnapshot({
+    accountKey: 'local-account',
+    items: [{ itemId: 'music-1', title: '古琴专场音乐会', start: now() + 2 * 24 * 60 * 60_000 }],
+    complete: true,
+    readAt: now()
+  });
+  assert.equal(campus.feedProfile().registeredActivities, 1);
+  assert.equal(campus.cancelYouthRegistration({ accountKey: 'local-account', itemId: 'music-1' }).status, 'canceled');
+  assert.equal(campus.feedProfile().registeredActivities, 0);
+});
+
+test('topic tune and undo invalidate the current-minute recommended snapshot immediately', t => {
+  const campus = openCampus(directory(t), { now: () => Date.UTC(2026, 11, 4), fetch: offline });
+  t.after(() => campus.close());
+  const options = {
+    source: 'fixture',
+    sort: 'recommended',
+    extraItems: [{ id: 'fixture:music', source: 'fixture', title: '古琴专场音乐会', intent: 'activity', date: '2026-12-10' }]
+  };
+  const before = campus.queryFeed(options);
+  assert.doesNotMatch(before.items[0].reason, /希望多推/);
+
+  const tuned = campus.tuneFeedTopic({ topic: 'activity_club', direction: 'more', strength: 'light' });
+  assert.equal(tuned.status, 'adjusted');
+  assert.equal(campus.feedProfile().topicAdjustments.length, 1);
+  const after = campus.queryFeed(options);
+  assert.match(after.items[0].reason, /希望多推/);
+
+  campus.undoFeedTopicAdjustment({ adjustmentId: tuned.undoId });
+  const undone = campus.queryFeed(options);
+  assert.doesNotMatch(undone.items[0].reason, /希望多推/);
+  assert.equal(campus.feedProfile().topicAdjustments.length, 0);
+});

@@ -5,6 +5,7 @@ const VERSION = 1;
 const ID_RE = /^bb_[A-Za-z0-9_]+:[A-Za-z0-9_]+$/;
 const DUE_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):00\+08:00$/;
 const URL_RE = /^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\//;
+const TERM_RE = /^\d{4}(?:SP|SU|FA|WI)$/;
 const MAX_TEXT = 300;
 
 export class BbTodoError extends Error {
@@ -26,6 +27,7 @@ function recordOf(item, completedAt) {
   const due = DUE_RE.exec(dueAt);
   if (!due) throw new BbTodoError('Blackboard 作业没有可用的北京时间截止时间');
   const url = typeof item.url === 'string' && URL_RE.test(item.url) ? item.url : null;
+  const submittedAt = typeof item.submittedAt === 'string' ? text(item.submittedAt, 200) : '';
   return {
     id,
     title: text(item.title) || '未命名 Blackboard 作业',
@@ -35,7 +37,12 @@ function recordOf(item, completedAt) {
     date: due[1],
     time: due[2],
     ...(url ? { url } : {}),
+    ...(TERM_RE.test(item.term ?? '') ? { term: item.term } : {}),
     ...(item.verified === true && { verified: true }),
+    ...(submittedAt ? {
+      submittedAt,
+      ...(Number.isFinite(item.submittedAtMs) ? { submittedAtMs: item.submittedAtMs } : {})
+    } : {}),
     completedAt
   };
 }
@@ -45,6 +52,7 @@ function recordFromStored(value) {
   if (typeof value.dueAt !== 'string' || !DUE_RE.test(value.dueAt)) return null;
   if (!Number.isFinite(value.completedAt)) return null;
   const url = typeof value.url === 'string' && URL_RE.test(value.url) ? value.url : null;
+  const submittedAt = typeof value.submittedAt === 'string' ? text(value.submittedAt, 200) : '';
   return {
     id: value.id,
     title: text(value.title) || '未命名 Blackboard 作业',
@@ -54,7 +62,12 @@ function recordFromStored(value) {
     date: value.dueAt.slice(0, 10),
     time: value.dueAt.slice(11, 16),
     ...(url ? { url } : {}),
+    ...(TERM_RE.test(value.term ?? '') ? { term: value.term } : {}),
     ...(value.verified === true && { verified: true }),
+    ...(submittedAt ? {
+      submittedAt,
+      ...(Number.isFinite(value.submittedAtMs) ? { submittedAtMs: value.submittedAtMs } : {})
+    } : {}),
     completedAt: value.completedAt
   };
 }
@@ -114,8 +127,16 @@ export function createBbTodos(file, { now = Date.now } = {}) {
 
   function complete(item, { verified = false } = {}) {
     const previous = store.items[item?.id];
-    if (previous?.verified) return { status: 'completed', item: { ...previous } };
-    const record = recordOf({ ...item, verified }, previous?.completedAt ?? now());
+    if (previous?.verified && (!verified || (previous.term === item.term &&
+      (!item.submittedAt || (previous.submittedAt === item.submittedAt && previous.submittedAtMs === item.submittedAtMs))))) {
+      return { status: 'completed', item: { ...previous } };
+    }
+    const merged = { ...item, term: item.term ?? previous?.term, verified };
+    if (!merged.submittedAt && previous?.submittedAt) merged.submittedAt = previous.submittedAt;
+    if (!Number.isFinite(merged.submittedAtMs) && Number.isFinite(previous?.submittedAtMs)) {
+      merged.submittedAtMs = previous.submittedAtMs;
+    }
+    const record = recordOf(merged, previous?.completedAt ?? now());
     persist({ ...store, items: { ...store.items, [record.id]: record } });
     return { status: 'completed', item: { ...record } };
   }

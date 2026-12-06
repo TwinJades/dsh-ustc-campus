@@ -141,6 +141,56 @@ test('dist/client.js bundles cleanly with react external only and registers all 
   assert.deepEqual(toolViews, expectedTools);
 });
 
+test('navigation does not activate from a drag or its canceled release; independent Enter and Space still activate', async () => {
+  const { outputFiles: [out] } = await build({ entryPoints: [join(ROOT, 'src/client/WorkbenchNav.jsx')],
+    write: false, bundle: true, format: 'cjs', external: ['react'] });
+  const mod = { exports: {} };
+  const buttons = Array.from({ length: 3 }, (_, i) => ({
+    getBoundingClientRect: () => ({ y: i * 50, height: 40 }), setPointerCapture() {}
+  }));
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useRef: init => ({ current: init }), useId: () => 'hint', useLayoutEffect() {},
+    useState: init => [init, () => {}]
+  };
+  vm.runInNewContext(`(function(module, require) {${out.text}})`, { document: {},
+    getComputedStyle: () => ({ flexDirection: 'column' }) })(mod, () => react);
+  const order = ['agenda', 'feed', 'services'];
+  const selections = [], moves = [];
+  const vnode = mod.exports.WorkbenchNav({ order, active: 'agenda',
+    items: Object.fromEntries(order.map(id => [id, { label: id, icon() {} }])),
+    onSelect: id => selections.push(id), onReorder: order => moves.push([...order]) });
+  const list = vnode.children[2];
+  list.props.ref.current = { children: buttons };
+  const handlers = list.children[0][1].props;
+  const event = { pointerId: 1, isPrimary: true, button: 0, clientY: 70, currentTarget: buttons[1] };
+  const click = (detail, pointerId) => handlers.onClick({ detail, nativeEvent: { pointerId } });
+  const start = () => {
+    handlers.onPointerDown(event);
+    handlers.onPointerMove({ ...event, clientY: 132 });
+  };
+
+  start();
+  click(0, -1); // Enter while the pointer is still dragging.
+  handlers.onPointerUp(event);
+  click(1, 1);
+  assert.deepEqual(moves, [['agenda', 'services', 'feed']]);
+  assert.deepEqual(selections, []);
+  click(0, -1); // A fresh Enter after release is deliberate activation.
+
+  start();
+  handlers.onKeyDown({ key: 'Escape', preventDefault() {} });
+  handlers.onPointerUp(event);
+  click(1, 1);
+  assert.deepEqual(moves, [['agenda', 'services', 'feed']]);
+  assert.deepEqual(selections, ['feed']);
+  click(0, -1); // Space after cancellation still activates.
+  handlers.onPointerDown(event);
+  handlers.onPointerUp(event);
+  click(1, 1);
+  assert.deepEqual(selections, ['feed', 'feed', 'feed']);
+});
+
 test('parseToolCallProps defensively handles preparing, start, MCP content arrays, and malformed JSON', async () => {
   const { outputFiles: [out] } = await build({
     entryPoints: [join(ROOT, 'src', 'client', 'ToolCards.jsx')],

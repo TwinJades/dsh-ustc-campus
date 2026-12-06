@@ -68,7 +68,7 @@ export function AccountIcon({ size = 20 }) {
   );
 }
 
-// GitHub Octicons mark-github-16; see third_party/octicons-mark-github-LICENSE.
+// GitHub Octicons mark-github-16; see docs/third_party/octicons-mark-github-LICENSE.
 export function GitHubIcon({ size = 18 }) {
   return (
     <Svg size={size} viewBox="0 0 16 16" fill="currentColor" stroke="none">
@@ -77,28 +77,11 @@ export function GitHubIcon({ size = 18 }) {
   );
 }
 
-export function SunIcon({ size = 18 }) {
+export function SettingsIcon({ size = 18 }) {
   return (
     <Svg size={size}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-    </Svg>
-  );
-}
-
-export function MoonIcon({ size = 18 }) {
-  return (
-    <Svg size={size}>
-      <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z" />
-    </Svg>
-  );
-}
-
-export function MonitorIcon({ size = 18 }) {
-  return (
-    <Svg size={size}>
-      <rect x="3" y="4" width="18" height="12" rx="2" />
-      <path d="M8 20h8M12 16v4" />
+      <path d="m9.9 3-.7 2.5-1.7 1-2.5-.6-2.1 3.6L4.7 11v2L2.9 14.5 5 18.1l2.5-.6 1.7 1 .7 2.5h4.2l.7-2.5 1.7-1 2.5.6 2.1-3.6-1.8-1.5v-2l1.8-1.5L19 5.9l-2.5.6-1.7-1-.7-2.5z" />
+      <circle cx="12" cy="12" r="3" />
     </Svg>
   );
 }

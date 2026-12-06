@@ -1,3 +1,6 @@
+import { agendaStyles } from './client/agenda-style.mjs';
+import { feedStyles } from './client/feed-style.mjs';
+
 const STYLE_ID = 'ustc-campus-md3-styles';
 
 // The course palette is independent of semantic exam, activity, and note colors.
@@ -11,6 +14,19 @@ const coursePalette = [
   ['#8B3F68', '#FFD8EA', '#3A0A24', '#FFB0D3', '#6E2A50', '#FFD8EA'],
   ['#4A5A72', '#DDE4F5', '#121C2B', '#B9C6DF', '#33415A', '#DDE4F5']
 ];
+
+// Page, panel and raised surfaces, then a contrasting action color in each mode.
+// Calendar and status colors keep their own semantic roles.
+const themePalettes = {
+  cobalt: ['#F3F6FD', '#E7EFFD', '#DCE7F9', '#141B28', '#1B2638', '#26354D', '#005AC1', '#ADC6FF'],
+  paper: ['#F7F5F0', '#EFEBE3', '#E5E0D4', '#1B1A16', '#25231D', '#322F27', '#675940', '#D6C6A6'],
+  celadon: ['#F2F6F4', '#E3EDE7', '#D4E4DC', '#151D1A', '#1E2A25', '#293931', '#3C6654', '#9FCDB7'],
+  forest: ['#F3F8EF', '#E7F2E1', '#DBECD2', '#171D15', '#202C1C', '#2B3B25', '#35642D', '#A9D39A'],
+  matcha: ['#F5F6EC', '#EAEDDA', '#DFE3C8', '#1A1C13', '#25291A', '#323823', '#58622C', '#C1CE87'],
+  clay: ['#FAF4F0', '#F2E5DD', '#E9D6CA', '#201813', '#2E211A', '#3E2D23', '#824F3A', '#EDB69B'],
+  ink: ['#F4F5F4', '#E8EAE8', '#DBDFDC', '#171A18', '#212523', '#2D3330', '#455B51', '#B0C9BD'],
+  slate: ['#F4F6F8', '#E9EEF3', '#DEE5ED', '#191C22', '#242A32', '#303944', '#4C5D73', '#B3C7E1']
+};
 
 export const material = `
 /* ==========================================================================
@@ -357,6 +373,31 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   color-scheme: light;
 }
 
+.uc-workbench,
+.uc-card-root {
+  --uc-theme-page: var(--md-sys-color-surface);
+  --uc-theme-panel: var(--md-sys-color-surface-container-low);
+  --uc-theme-raised: var(--md-sys-color-surface-container-high);
+  --uc-theme-action: var(--md-sys-color-primary);
+  --uc-theme-on-action: var(--md-sys-color-on-primary);
+  --uc-theme-action-tonal: var(--md-sys-color-secondary-container);
+  --uc-theme-on-action-tonal: var(--md-sys-color-on-secondary-container);
+}
+
+${Object.entries(themePalettes).map(([id, [page, panel, raised, darkPage, darkPanel, darkRaised, action, darkAction]]) => `
+:is(.uc-workbench, .uc-card-root)[data-uc-palette="${id}"] {
+  --uc-theme-page: light-dark(${page}, ${darkPage});
+  --uc-theme-panel: light-dark(${panel}, ${darkPanel});
+  --uc-theme-raised: light-dark(${raised}, ${darkRaised});
+  --uc-theme-action: light-dark(${action}, ${darkAction});
+  --uc-theme-on-action: light-dark(var(--uc-l-on-primary), var(--uc-d-surface));
+  --uc-theme-action-tonal: var(--uc-theme-raised);
+  --uc-theme-on-action-tonal: var(--md-sys-color-on-surface);
+}
+.uc-appearance-swatch[data-swatch="${id}"] {
+  --uc-swatch-fill: light-dark(${raised}, ${darkRaised});
+}`).join('\n')}
+
 /* ==========================================================================
    Reset & Utilities
    ========================================================================== */
@@ -377,15 +418,24 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   display: flex;
   flex-direction: row;
   overflow: hidden;
-  background: var(--md-sys-color-surface);
+  background: var(--uc-theme-page);
   color: var(--md-sys-color-on-surface);
   scrollbar-color: var(--md-sys-color-outline-variant) transparent;
 }
 
 .uc-workbench :focus-visible,
 .uc-card-root :focus-visible {
-  outline: 2px solid var(--md-sys-color-primary);
+  outline: 2px solid var(--uc-theme-action);
   outline-offset: 2px;
+}
+
+.uc-a11y-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .uc-tabular {
@@ -418,7 +468,7 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 .uc-nav-rail {
   width: 80px;
   flex: none;
-  background: var(--md-sys-color-surface-container-low);
+  background: var(--uc-theme-panel);
   border-inline-end: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   flex-direction: column;
@@ -465,6 +515,35 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   line-height: var(--md-sys-typescale-label-medium-lh);
   font-weight: 500;
   transition: color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+  position: relative;
+  border-radius: var(--md-sys-shape-corner-medium);
+  touch-action: pan-x;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.uc-nav-item[data-dragging] .uc-nav-indicator {
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  opacity: 0.65;
+  cursor: grabbing;
+}
+
+.uc-nav-item[data-drop]::after {
+  content: '';
+  position: absolute;
+  inset-inline: 6px;
+  block-size: 2px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
+  pointer-events: none;
+}
+
+.uc-nav-item[data-drop="before"]::after { inset-block-start: -6px; }
+.uc-nav-item[data-drop="after"]::after { inset-block-end: -6px; }
+
+@media (forced-colors: active) {
+  .uc-nav-item[data-drop]::after { background: Highlight; forced-color-adjust: none; }
 }
 
 .uc-nav-indicator {
@@ -490,8 +569,8 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 }
 
 .uc-nav-item[aria-current="page"] .uc-nav-indicator {
-  background: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
+  background: var(--uc-theme-action-tonal);
+  color: var(--uc-theme-action);
 }
 
 .uc-main-column {
@@ -511,7 +590,7 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  background: var(--md-sys-color-surface);
+  background: var(--uc-theme-page);
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
   z-index: 3;
 }
@@ -548,6 +627,66 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   flex: none;
 }
 
+.uc-appearance {
+  position: fixed;
+  margin: 0;
+  --uc-appearance-width: 304px;
+  inset: var(--uc-appearance-y, 64px) auto auto clamp(4px, calc(var(--uc-appearance-x, 330px) - var(--uc-appearance-width)), calc(100vw - var(--uc-appearance-width) - 4px));
+  width: min(var(--uc-appearance-width), calc(100vw - 8px));
+  padding: 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--uc-theme-raised);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--uc-shadow-md);
+}
+
+.uc-appearance .uc-segmented {
+  display: flex;
+  width: 100%;
+}
+
+.uc-appearance .uc-segmented-btn {
+  flex: 1 1 auto;
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+
+.uc-appearance .uc-segmented-btn:focus-visible {
+  outline-offset: -3px;
+}
+
+.uc-appearance-swatches {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: clamp(3px, 1.6vw, 7px);
+}
+
+.uc-appearance-swatch {
+  display: grid;
+  place-items: center;
+  inline-size: 100%;
+  block-size: 32px;
+  padding: 0;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--uc-swatch-fill);
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+}
+
+@media (forced-colors: active) {
+  .uc-appearance-swatch {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+  }
+
+  .uc-appearance-swatch:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 .uc-scroll-area {
   flex: 1;
   min-height: 0;
@@ -582,7 +721,7 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
     padding: 6px 12px;
     border-inline-end: 0;
     border-top: 1px solid var(--md-sys-color-outline-variant);
-    background: var(--md-sys-color-surface-container);
+    background: var(--uc-theme-panel);
   }
 
   .uc-brand-mark {
@@ -598,7 +737,18 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   .uc-nav-item {
     width: auto;
     min-width: 72px;
+    touch-action: pan-y;
   }
+
+  .uc-nav-item[data-drop]::after {
+    inset-block: 3px;
+    inset-inline: auto;
+    block-size: auto;
+    inline-size: 2px;
+  }
+
+  .uc-nav-item[data-drop="before"]::after { inset-inline-start: -4px; }
+  .uc-nav-item[data-drop="after"]::after { inset-inline-end: -4px; }
 
   .uc-top-bar {
     padding: 8px 14px;
@@ -658,8 +808,8 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 }
 
 .uc-btn--filled {
-  background: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
+  background: var(--uc-theme-action);
+  color: var(--uc-theme-on-action);
 }
 
 .uc-btn--filled:hover:not(:disabled) {
@@ -668,33 +818,33 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 }
 
 .uc-btn--tonal {
-  background: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
+  background: var(--uc-theme-action-tonal);
+  color: var(--uc-theme-on-action-tonal);
 }
 
 .uc-btn--tonal:hover:not(:disabled) {
-  background: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
+  background: var(--uc-theme-panel);
+  color: var(--uc-theme-action);
 }
 
 .uc-btn--outlined {
   background: transparent;
   border-color: var(--md-sys-color-outline);
-  color: var(--md-sys-color-primary);
+  color: var(--uc-theme-action);
 }
 
 .uc-btn--outlined:hover:not(:disabled) {
-  background: var(--md-sys-color-surface-container-high);
+  background: var(--uc-theme-panel);
 }
 
 .uc-btn--text {
   background: transparent;
-  color: var(--md-sys-color-primary);
+  color: var(--uc-theme-action);
   padding: 0 12px;
 }
 
 .uc-btn--text:hover:not(:disabled) {
-  background: var(--md-sys-color-surface-container-high);
+  background: var(--uc-theme-panel);
 }
 
 .uc-btn--danger {
@@ -717,7 +867,7 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
   place-items: center;
   cursor: pointer;
   background: transparent;
-  color: var(--md-sys-color-on-surface-variant);
+  color: var(--uc-theme-action);
   flex: none;
   transition:
     background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
@@ -725,18 +875,18 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 }
 
 .uc-icon-btn:hover:not(:disabled) {
-  background: var(--md-sys-color-surface-container-highest);
-  color: var(--md-sys-color-on-surface);
+  background: var(--uc-theme-action-tonal);
+  color: var(--uc-theme-action);
 }
 
 .uc-icon-btn--tonal {
-  background: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-on-surface);
+  background: var(--uc-theme-action-tonal);
+  color: var(--uc-theme-on-action-tonal);
 }
 
 .uc-icon-btn--filled {
-  background: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
+  background: var(--uc-theme-action);
+  color: var(--uc-theme-on-action);
 }
 
 .uc-icon-btn:disabled {
@@ -781,12 +931,12 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 }
 
 .uc-segmented-btn:hover:not([aria-pressed="true"]) {
-  background: var(--md-sys-color-surface-container);
+  background: var(--uc-theme-panel);
 }
 
 .uc-segmented-btn[aria-pressed="true"] {
-  background: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
+  background: var(--uc-theme-action-tonal);
+  color: var(--uc-theme-on-action-tonal);
   font-weight: 600;
 }
 
@@ -827,9 +977,9 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 
 .uc-chip[aria-pressed="true"],
 .uc-chip--selected {
-  background: var(--md-sys-color-secondary-container);
+  background: var(--uc-theme-action-tonal);
   border-color: transparent;
-  color: var(--md-sys-color-on-secondary-container);
+  color: var(--uc-theme-on-action-tonal);
   font-weight: 600;
 }
 
@@ -882,7 +1032,7 @@ ${coursePalette.map(([accent, fill, text, darkAccent, darkFill, darkText], slot)
 
 /* Cards */
 .uc-surface-card {
-  background: var(--md-sys-color-surface-container-low);
+  background: var(--uc-theme-panel);
   border-radius: var(--md-sys-shape-corner-large);
   padding: 16px 20px;
 }
@@ -1097,7 +1247,7 @@ dialog.uc-dialog {
   padding: 0;
   border: 0;
   border-radius: var(--md-sys-shape-corner-extra-large);
-  background: var(--md-sys-color-surface-container-high);
+  background: var(--uc-theme-raised);
   color: var(--md-sys-color-on-surface);
   box-shadow: var(--uc-shadow-lg);
   width: min(520px, calc(100vw - 32px));
@@ -1371,6 +1521,7 @@ dialog.uc-dialog[open]::backdrop {
 
 .uc-agenda-panes {
   display: grid;
+  --uc-agenda-height: min(680px, 72vh);
   grid-template-columns: minmax(0, 1fr) 328px;
   gap: 16px;
   align-items: start;
@@ -1403,7 +1554,9 @@ dialog.uc-dialog[open]::backdrop {
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
   overflow: auto;
-  max-height: min(680px, 72vh);
+  block-size: var(--uc-agenda-height);
+  overflow-anchor: none;
+  scroll-padding-block-start: var(--uc-week-head-height, 0px);
   scrollbar-color: var(--md-sys-color-outline-variant) transparent;
 }
 
@@ -1415,7 +1568,7 @@ dialog.uc-dialog[open]::backdrop {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: var(--md-sys-color-surface-container-low);
+  background: var(--uc-theme-panel);
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 
@@ -1425,7 +1578,7 @@ dialog.uc-dialog[open]::backdrop {
 }
 
 .uc-week-corner {
-  padding: 8px 4px;
+  padding: 4px;
   font-size: var(--md-sys-typescale-label-small-size);
   color: var(--md-sys-color-on-surface-variant);
   text-align: center;
@@ -1435,13 +1588,13 @@ dialog.uc-dialog[open]::backdrop {
 }
 
 .uc-week-day-head {
-  padding: 8px 4px;
+  padding: 4px;
   text-align: center;
   border-inline-start: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
-  flex-direction: column;
+  justify-content: center;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 
 .uc-week-day-name {
@@ -1451,8 +1604,8 @@ dialog.uc-dialog[open]::backdrop {
 }
 
 .uc-week-day-num {
-  width: 28px;
-  height: 28px;
+  width: 23px;
+  height: 23px;
   border-radius: var(--md-sys-shape-corner-full);
   display: grid;
   place-items: center;
@@ -1478,7 +1631,10 @@ dialog.uc-dialog[open]::backdrop {
 .uc-allday-cell {
   padding: 4px;
   border-inline-start: 1px solid var(--md-sys-color-outline-variant);
-  min-height: 28px;
+  min-height: 22px;
+  max-block-size: min(112px, 20vh);
+  overflow: auto;
+  overscroll-behavior-y: contain;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1498,19 +1654,28 @@ dialog.uc-dialog[open]::backdrop {
   user-select: none;
 }
 
+.uc-ruler-tick[data-edge="start"] {
+  transform: none;
+}
+
+.uc-ruler-tick[data-edge="end"] {
+  transform: translateY(-100%);
+}
+
 .uc-track {
   position: relative;
   border-inline-start: 1px solid var(--md-sys-color-outline-variant);
-  background: repeating-linear-gradient(
+  background-image: repeating-linear-gradient(
     to bottom,
-    transparent 0 59px,
-    var(--md-sys-color-outline-variant) 59px 60px
+    var(--md-sys-color-outline-variant) 0 1px,
+    transparent 1px var(--uc-hour-size)
   );
+  background-position: 0 var(--uc-hour-offset);
   cursor: crosshair;
 }
 
 .uc-track[data-today="true"] {
-  background-color: var(--md-sys-color-surface-container-low);
+  background-color: var(--uc-theme-page);
 }
 
 .uc-now-line {
@@ -1695,12 +1860,6 @@ ${coursePalette.map((_, slot) => `
 }
 
 /* Supporting Pane: Tasks & Keep Notes */
-.uc-side-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .uc-pane-header {
   display: flex;
   align-items: center;
@@ -2463,7 +2622,7 @@ button.uc-quick-link-card {
 }
 
 .uc-tool-card {
-  background: var(--md-sys-color-surface-container-low);
+  background: var(--uc-theme-panel);
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
   padding: 14px 16px;
@@ -2610,6 +2769,9 @@ button.uc-quick-link-card {
   border: 0;
   margin: 0;
 }
+
+${agendaStyles}
+${feedStyles}
 `;
 
 export function ensureCampusStyles() {

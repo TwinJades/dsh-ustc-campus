@@ -1,16 +1,39 @@
+import { randomUUID } from 'node:crypto';
+
 import { sanitizeText } from './public-fetch.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STORE_KEY = 'recommender';
-const STORE_VERSION = 1;
-
-const LONG_HALF_LIFE_MS = 45 * DAY_MS;
-const SHORT_HALF_LIFE_MS = 5 * DAY_MS;
-
+const STORE_VERSION = 2;
 const MAX_LONG_TERMS = 300;
 const MAX_SHORT_TERMS = 150;
 const MAX_ITEM_RECORDS = 400;
 const MAX_MUTED = 50;
+const LONG_HALF_LIFE_MS = 45 * DAY_MS;
+const SHORT_HALF_LIFE_MS = 5 * DAY_MS;
+const MAX_SEARCH_TOPICS = 60;
+const SEARCH_HALF_LIFE_MS = 7 * DAY_MS;
+const SEARCH_TOPIC_WEIGHT = 0.09;
+const SEARCH_DEDUP_MS = 30 * 60_000;
+const MAX_REGISTRATIONS = 100;
+const REGISTRATION_BASE_WEIGHT = 0.5;
+const REGISTRATION_RECENCY_HALF_LIFE_MS = 30 * DAY_MS;
+const REGISTRATION_CONFIRM_HALF_LIFE_MS = 120 * DAY_MS;
+const TUNE_HALF_LIFE_MS = 30 * DAY_MS;
+const DESKTOP_TUNE_HALF_LIFE_MS = 180 * DAY_MS;
+const TUNE_DEDUP_MS = 30 * DAY_MS;
+const MAX_TUNES = 60;
+const MAX_TUNES_PER_TOPIC = 6;
+const TUNE_TOPIC_CAP = 0.3;
+const TUNE_WEIGHTS = Object.freeze({ light: 0.06, medium: 0.12, heavy: 0.22 });
+const TUNE_STRENGTH_LABELS = Object.freeze({ light: '轻', medium: '中', heavy: '重' });
+const TUNE_DIRECTION_LABELS = Object.freeze({ more: '多推', less: '少推' });
+const SIGNAL_SOURCE_LABELS = Object.freeze({
+  feed_feedback: '资讯反馈',
+  registered: '已报名二课',
+  chat: '对话反馈',
+  desktop: '桌面手动'
+});
 const MAX_PINNED_INTERESTS = 24;
 
 const DEFAULT_WEIGHTS = Object.freeze({
@@ -53,7 +76,7 @@ export const TOPIC_TAXONOMY = Object.freeze({
     label: '人工智能与计算机',
     keywords: [
       '人工智能', '大模型', 'llm', 'agent', '机器学习', '深度学习', '计算机', '算法',
-      '系统', '网络安全', '网络空间安全', '密码', '开源', 'linux', 'lug', '软件自由日',
+      '系统', '网络安全', '网络空间安全', '密码', '开源', '开源技术', 'linux', 'lug', '软件自由日',
       '编程', 'ctf', 'hackergame', '数据科学', '数据结构', '操作系统', '编译', '代码',
       'ai', 'cs', '软件', '信息安全', '芯片', '算力', '计算系统'
     ]
@@ -103,7 +126,8 @@ export const TOPIC_TAXONOMY = Object.freeze({
     label: '社团文化与二课活动',
     keywords: [
       '二课', '第二课堂', '社团', '志愿', '宣介会', '文艺', '演出', '体育', '武术',
-      '运动会', '团委', '学生会', '文化节', '团校', '骨干培训', '文化驿站', '小聚', '打卡', '放映会'
+      '运动会', '团委', '学生会', '文化节', '团校', '骨干培训', '文化驿站', '小聚', '打卡', '放映会',
+      '音乐', '音乐会', '晚会', '合唱', '交响', '乐队', '古琴', '戏曲', '话剧'
     ]
   }),
   college_sgy: Object.freeze({
@@ -213,6 +237,41 @@ function sigmoid(x) {
 function decayFactor(ageMs, halfLifeMs) {
   if (!Number.isFinite(ageMs) || ageMs <= 0) return 1;
   return Math.pow(0.5, ageMs / halfLifeMs);
+}
+
+/** Human-readable label for a topic id; never a tokenizer fragment. */
+export function topicLabel(topic) {
+  return TOPIC_TAXONOMY[topic]?.label ?? '相关话题';
+}
+
+/** Map one explicit query to at most two readable topics without storing the query. */
+export function matchQueryTopics(rawQuery) {
+  const query = sanitizeText(String(rawQuery ?? ''), 120).toLowerCase().trim();
+  if (!query) return [];
+  const scored = [];
+  for (const topic of Object.values(TOPIC_TAXONOMY)) {
+    let hits = 0;
+    for (const keyword of topic.keywords) {
+      const kw = keyword.toLowerCase();
+      if (query.includes(kw)) hits += kw.length;
+    }
+    if (hits > 0) scored.push([topic.id, hits]);
+  }
+  return scored
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 2)
+    .map(([id]) => id);
+}
+
+function registrationStrength(record, nowMs) {
+  const confirmed = Number.isFinite(record.registeredAt) ? record.registeredAt : nowMs;
+  const confirmedFactor = 0.4 + 0.6 * decayFactor(nowMs - confirmed, REGISTRATION_CONFIRM_HALF_LIFE_MS);
+  if (!Number.isFinite(record.start)) return REGISTRATION_BASE_WEIGHT * 0.6 * confirmedFactor;
+  const daysUntil = (record.start - nowMs) / DAY_MS;
+  const near = daysUntil >= -1
+    ? (daysUntil <= 21 ? 1 : Math.max(0.35, decayFactor((daysUntil - 21) * DAY_MS, 45 * DAY_MS)))
+    : decayFactor(-daysUntil * DAY_MS, REGISTRATION_RECENCY_HALF_LIFE_MS);
+  return REGISTRATION_BASE_WEIGHT * near * confirmedFactor;
 }
 
 function parseDateMs(dateText) {
@@ -457,6 +516,11 @@ function emptyState() {
     shortTermTerms: {},
     sources: {},
     topics: {},
+    searchTopics: {},
+    registrations: {},
+    registrationCancellations: {},
+    registrationAccountKey: null,
+    topicAdjustments: [],
     items: {},
     mutedSources: [],
     mutedTopics: [],
@@ -531,6 +595,71 @@ function normalizeLoadedState(raw) {
   state.shortTermTerms = copyTermMap(raw.shortTermTerms, MAX_SHORT_TERMS);
   state.sources = copyStatMap(raw.sources, 100);
   state.topics = copyStatMap(raw.topics, 50);
+
+  if (raw.searchTopics && typeof raw.searchTopics === 'object') {
+    for (const [id, rec] of Object.entries(raw.searchTopics).slice(0, MAX_SEARCH_TOPICS)) {
+      if (!Object.hasOwn(TOPIC_TAXONOMY, id) || !rec || typeof rec !== 'object') continue;
+      if (!Number.isFinite(rec.weight)) continue;
+      state.searchTopics[id] = {
+        weight: clamp(rec.weight, 0, SEARCH_TOPIC_WEIGHT * 2),
+        updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+        lastAt: Number.isFinite(rec.lastAt) ? rec.lastAt : 0,
+        source: rec.source === 'chat' ? 'chat' : 'feed'
+      };
+    }
+  }
+
+  if (typeof raw.registrationAccountKey === 'string') {
+    const key = sanitizeText(raw.registrationAccountKey, 120);
+    state.registrationAccountKey = key || null;
+  }
+  if (raw.registrations && typeof raw.registrations === 'object' && state.registrationAccountKey) {
+    for (const [id, rec] of Object.entries(raw.registrations).slice(0, MAX_REGISTRATIONS)) {
+      if (!rec || typeof rec !== 'object') continue;
+      const itemId = sanitizeText(rec.itemId ?? id.replace(/^youth:/, ''), 128);
+      if (!itemId) continue;
+      const topics = Array.isArray(rec.topics)
+        ? [...new Set(rec.topics.filter((t) => typeof t === 'string' && Object.hasOwn(TOPIC_TAXONOMY, t)))].slice(0, 3)
+        : [];
+      if (!topics.length) continue;
+      state.registrations[`youth:${itemId}`] = {
+        itemId,
+        seriesKey: sanitizeText(rec.seriesKey, 128) || itemId,
+        topics,
+        start: Number.isFinite(rec.start) ? rec.start : null,
+        end: Number.isFinite(rec.end) ? rec.end : null,
+        registeredAt: Number.isFinite(rec.registeredAt) ? rec.registeredAt : 0,
+        updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
+      };
+    }
+  }
+
+  if (raw.registrationCancellations && typeof raw.registrationCancellations === 'object' && state.registrationAccountKey) {
+    for (const [id, rec] of Object.entries(raw.registrationCancellations).slice(0, MAX_REGISTRATIONS)) {
+      const itemId = sanitizeText(id, 128).replace(/^youth:/, '');
+      if (!itemId || !rec || !Number.isFinite(rec.canceledAt)) continue;
+      state.registrationCancellations[itemId] = { canceledAt: rec.canceledAt };
+    }
+  }
+
+  if (Array.isArray(raw.topicAdjustments)) {
+    const seen = new Set();
+    for (const rec of raw.topicAdjustments.slice(0, MAX_TUNES)) {
+      if (!rec || typeof rec !== 'object' || !Object.hasOwn(TOPIC_TAXONOMY, rec.topic)) continue;
+      if (!Object.hasOwn(TUNE_WEIGHTS, rec.strength) || (rec.direction !== 'more' && rec.direction !== 'less')) continue;
+      const id = sanitizeText(rec.id, 64);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      state.topicAdjustments.push({
+        id,
+        topic: rec.topic,
+        direction: rec.direction,
+        strength: rec.strength,
+        source: rec.source === 'desktop' ? 'desktop' : 'chat',
+        createdAt: Number.isFinite(rec.createdAt) ? rec.createdAt : 0
+      });
+    }
+  }
 
   if (raw.items && typeof raw.items === 'object') {
     for (const [id, rec] of Object.entries(raw.items).slice(0, MAX_ITEM_RECORDS)) {
@@ -658,6 +787,338 @@ export function createRecommender(options = {}) {
       };
     }
     return state.items[itemId];
+  }
+
+  function pruneSearchTopics(nowMs) {
+    state.searchTopics = pruneMapByScore(state.searchTopics, MAX_SEARCH_TOPICS, nowMs, SEARCH_HALF_LIFE_MS);
+  }
+
+  function currentSearchWeights(nowMs) {
+    const weights = new Map();
+    for (const [topic, rec] of Object.entries(state.searchTopics)) {
+      const weight = rec.weight * decayFactor(nowMs - (rec.updatedAt ?? nowMs), SEARCH_HALF_LIFE_MS);
+      if (weight > 0.005) weights.set(topic, weight);
+    }
+    return weights;
+  }
+
+  function currentRegistrationWeights(nowMs) {
+    const strongest = new Map();
+    for (const rec of Object.values(state.registrations)) {
+      const seriesKey = rec.seriesKey || rec.itemId;
+      const strength = registrationStrength(rec, nowMs);
+      const previous = strongest.get(seriesKey);
+      if (!previous || strength > previous.strength) strongest.set(seriesKey, { rec, strength });
+    }
+    const weights = new Map();
+    for (const { rec, strength } of strongest.values()) {
+      for (const topic of rec.topics) weights.set(topic, (weights.get(topic) ?? 0) + strength);
+    }
+    return weights;
+  }
+
+  function adjustmentWeight(rec, nowMs) {
+    const halfLife = rec.source === 'desktop' ? DESKTOP_TUNE_HALF_LIFE_MS : TUNE_HALF_LIFE_MS;
+    const weight = TUNE_WEIGHTS[rec.strength] * decayFactor(nowMs - (rec.createdAt ?? nowMs), halfLife);
+    return rec.direction === 'more' ? weight : -weight;
+  }
+
+  function currentTuneWeights(nowMs) {
+    const raw = new Map();
+    for (const rec of state.topicAdjustments) {
+      raw.set(rec.topic, (raw.get(rec.topic) ?? 0) + adjustmentWeight(rec, nowMs));
+    }
+    const weights = new Map();
+    for (const [topic, value] of raw) {
+      const clamped = clamp(value, -TUNE_TOPIC_CAP, TUNE_TOPIC_CAP);
+      if (Math.abs(clamped) >= 0.005) weights.set(topic, clamped);
+    }
+    return weights;
+  }
+
+  function describeAdjustment(rec, nowMs) {
+    return {
+      id: rec.id,
+      topic: rec.topic,
+      label: topicLabel(rec.topic),
+      direction: rec.direction,
+      directionLabel: TUNE_DIRECTION_LABELS[rec.direction],
+      strength: rec.strength,
+      strengthLabel: TUNE_STRENGTH_LABELS[rec.strength],
+      source: rec.source,
+      sourceLabel: SIGNAL_SOURCE_LABELS[rec.source],
+      weight: Number(adjustmentWeight(rec, nowMs).toFixed(3)),
+      createdAt: rec.createdAt
+    };
+  }
+
+  /**
+   * Weak positive evidence from one explicit search. The query itself is never
+   * stored: only the readable topic, and one topic can gain points at most once
+   * per cooldown no matter how often or through which tool it is searched.
+   */
+  function recordSearchSignal(event = {}) {
+    const nowMs = now();
+    const channel = event.channel === 'chat' ? 'chat' : 'feed';
+    const matched = matchQueryTopics(event.keyword);
+    if (!matched.length) return { status: 'no-topic', topics: [] };
+
+    const topics = [];
+    let changed = false;
+    for (const topic of matched) {
+      const existing = state.searchTopics[topic];
+      if (existing && nowMs - (existing.lastAt ?? 0) < SEARCH_DEDUP_MS) {
+        topics.push({ topic, label: topicLabel(topic), deduped: true });
+        continue;
+      }
+      const decayed = existing
+        ? existing.weight * decayFactor(nowMs - (existing.updatedAt ?? nowMs), SEARCH_HALF_LIFE_MS)
+        : 0;
+      state.searchTopics[topic] = {
+        weight: clamp(decayed + SEARCH_TOPIC_WEIGHT * 0.5, 0, SEARCH_TOPIC_WEIGHT * 2),
+        updatedAt: nowMs,
+        lastAt: nowMs,
+        source: channel
+      };
+      topics.push({ topic, label: topicLabel(topic), deduped: false });
+      changed = true;
+    }
+    if (changed) {
+      pruneSearchTopics(nowMs);
+      persist();
+    }
+    return { status: changed ? 'recorded' : 'deduped', topics };
+  }
+
+  /**
+   * Bind all registration-derived signals to one account. A different key
+   * drops the previous account's registrations before anything new is applied.
+   */
+  function setAccountKey(accountKey) {
+    const next = typeof accountKey === 'string' ? (sanitizeText(accountKey, 120) || null) : null;
+    if (next === state.registrationAccountKey) return { status: 'unchanged', accountScoped: true };
+    const cleared = Object.keys(state.registrations).length;
+    state.registrationAccountKey = next;
+    state.registrations = {};
+    state.registrationCancellations = {};
+    persist();
+    return { status: cleared > 0 ? 'switched' : 'bound', cleared, accountScoped: true };
+  }
+
+  /**
+   * Apply one authoritative, already-confirmed enrolled-activity snapshot.
+   * Drafts, failed actions and unverified requests never reach this method.
+   */
+  function syncRegistrationSnapshot(event = {}) {
+    const accountKey = typeof event.accountKey === 'string' ? (sanitizeText(event.accountKey, 120) || null) : null;
+    if (!accountKey) return { status: 'invalid', message: '缺少已登录账号的本地标识。' };
+    // The host binds the new account before applying its data. A stale key
+    // must never bind itself or overwrite the current owner's signals.
+    if (accountKey !== state.registrationAccountKey) {
+      return { status: 'stale', message: '账号已切换，未应用旧账号的报名快照。' };
+    }
+
+    const readAt = Number.isFinite(event.readAt) ? event.readAt : now();
+    const items = Array.isArray(event.items) ? event.items.slice(0, MAX_REGISTRATIONS) : [];
+    const seen = new Set();
+    let changed = false;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const rawId = sanitizeText(item.itemId ?? item.id, 128).replace(/^youth_/, '');
+      if (!rawId) continue;
+      const key = `youth:${rawId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const existing = state.registrations[key];
+      const canceledAt = state.registrationCancellations[rawId]?.canceledAt;
+      // A fetch that started before a verified cancellation can still contain
+      // the canceled row. Never let it re-add the signal.
+      if (Number.isFinite(canceledAt) && canceledAt >= readAt) continue;
+      // A fetch that started before a newer enrollment cannot clear or
+      // downgrade that enrollment.
+      if (existing && existing.registeredAt > readAt) continue;
+      const topics = Array.isArray(item.topics)
+        ? [...new Set(item.topics.filter((t) => typeof t === 'string' && Object.hasOwn(TOPIC_TAXONOMY, t)))].slice(0, 3)
+        : extractItemFeatures(
+            { title: item.title, source: 'youth-enrolling', start: Number.isFinite(item.start) ? item.start : null },
+            { category: 'activity', kind: 'event' },
+            readAt
+          ).topics;
+      if (!topics.length) continue;
+      const next = {
+        itemId: rawId,
+        seriesKey: sanitizeText(item.seriesKey, 128) || rawId,
+        topics,
+        start: Number.isFinite(item.start) ? item.start : (existing?.start ?? null),
+        end: Number.isFinite(item.end) ? item.end : (existing?.end ?? null),
+        registeredAt: existing?.registeredAt ?? readAt,
+        updatedAt: readAt
+      };
+      if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) {
+        state.registrations[key] = next;
+        changed = true;
+      }
+    }
+
+    if (event.complete === true) {
+      for (const key of Object.keys(state.registrations)) {
+        if (seen.has(key)) continue;
+        const existing = state.registrations[key];
+        // Only a read that started after the enrollment was confirmed may
+        // treat absence as a cancellation.
+        if (existing && existing.registeredAt > readAt) continue;
+        delete state.registrations[key];
+        changed = true;
+      }
+    }
+
+    const keys = Object.keys(state.registrations);
+    if (keys.length > MAX_REGISTRATIONS) {
+      keys
+        .sort((a, b) => (state.registrations[a].registeredAt ?? 0) - (state.registrations[b].registeredAt ?? 0))
+        .slice(0, keys.length - MAX_REGISTRATIONS)
+        .forEach((key) => { delete state.registrations[key]; });
+      changed = true;
+    }
+
+    if (changed) persist();
+    return { status: 'synced', count: Object.keys(state.registrations).length, complete: event.complete === true, accountScoped: true };
+  }
+
+  /** Remove exactly one official, verified cancellation; never other registrations. */
+  function cancelRegistration(event = {}) {
+    const accountKey = typeof event.accountKey === 'string' ? (sanitizeText(event.accountKey, 120) || null) : null;
+    const rawId = sanitizeText(event.itemId ?? event.id, 128).replace(/^youth_/, '');
+    if (!accountKey || !rawId) return { status: 'invalid', message: '缺少账号标识或活动 ID。' };
+    if (accountKey !== state.registrationAccountKey) return { status: 'stale', message: '账号已切换，未改动报名信号。' };
+    const verifiedAt = Number.isFinite(event.verifiedAt)
+      ? event.verifiedAt
+      : Number.isFinite(event.canceledAt) ? event.canceledAt : now();
+    const key = `youth:${rawId}`;
+    const existing = state.registrations[key];
+    // A repeated status read for an old cancellation must not remove a newer
+    // enrollment of the same activity.
+    if (existing && existing.registeredAt > verifiedAt) {
+      return { status: 'newer-enrollment', itemId: rawId, message: '该活动已在取消之后重新报名，未改动。' };
+    }
+    const previous = state.registrationCancellations[rawId]?.canceledAt;
+    if (!Number.isFinite(previous) || verifiedAt > previous) {
+      state.registrationCancellations[rawId] = { canceledAt: verifiedAt };
+    }
+    if (existing) delete state.registrations[key];
+    const keys = Object.keys(state.registrationCancellations);
+    if (keys.length > MAX_REGISTRATIONS) {
+      keys.sort((a, b) => state.registrationCancellations[a].canceledAt - state.registrationCancellations[b].canceledAt)
+        .slice(0, keys.length - MAX_REGISTRATIONS)
+        .forEach((itemId) => { delete state.registrationCancellations[itemId]; });
+    }
+    persist();
+    return existing
+      ? { status: 'canceled', itemId: rawId, verifiedAt }
+      : { status: 'already-canceled', itemId: rawId, verifiedAt };
+  }
+
+  /**
+   * One readable topic at a time. Arbitrary weights and whole-table replacement
+   * are impossible. `verifiedInstruction` is supplied only by the host after it
+   * verifies the owner's explicit request; it is never derived from tool args.
+   */
+  function tuneTopic(event = {}, { verifiedInstruction = false } = {}) {
+    const nowMs = now();
+    const topic = typeof event.topic === 'string' ? event.topic : '';
+    const direction = event.direction;
+    const strength = event.strength;
+    const source = event.source === 'desktop' ? 'desktop' : 'chat';
+    const verified = source === 'desktop' || verifiedInstruction === true;
+    if (!Object.hasOwn(TOPIC_TAXONOMY, topic)) {
+      return { status: 'invalid', message: '请选择可读的话题分类。', validTopics: TOPIC_IDS };
+    }
+    if (direction !== 'more' && direction !== 'less') {
+      return { status: 'invalid', message: '方向只能是多推或不多推。' };
+    }
+    if (!Object.hasOwn(TUNE_WEIGHTS, strength)) {
+      return { status: 'invalid', message: '强度只能是轻、中或重。' };
+    }
+    if (strength === 'heavy' && !verified) {
+      return {
+        status: 'forbidden',
+        topic,
+        label: topicLabel(topic),
+        message: '重档需要宿主核实你本人明确说过「以后多推／少推」；本次没有改动。'
+      };
+    }
+
+    const duplicate = state.topicAdjustments.find((rec) => (
+      rec.topic === topic && rec.direction === direction && rec.source === source
+      && nowMs - (rec.createdAt ?? 0) < TUNE_DEDUP_MS
+    ));
+    if (duplicate) {
+      if (TUNE_WEIGHTS[strength] > TUNE_WEIGHTS[duplicate.strength]) {
+        duplicate.strength = strength;
+        duplicate.createdAt = nowMs;
+        persist();
+        const upgraded = describeAdjustment(duplicate, nowMs);
+        return {
+          status: 'adjusted',
+          upgraded: true,
+          adjustment: upgraded,
+          undoId: duplicate.id,
+          message: `已调整：${upgraded.directionLabel}「${upgraded.label}」（${upgraded.strengthLabel}，${upgraded.sourceLabel}）；可撤销。`
+        };
+      }
+      return {
+        status: 'deduped',
+        deduped: true,
+        adjustment: describeAdjustment(duplicate, nowMs),
+        undoId: duplicate.id,
+        message: `「${topicLabel(topic)}」已有同类微调，未重复累计。`
+      };
+    }
+
+    const adjustment = {
+      id: randomUUID(),
+      topic,
+      direction,
+      strength,
+      source,
+      createdAt: nowMs
+    };
+    state.topicAdjustments.push(adjustment);
+    const sameTopic = state.topicAdjustments.filter((rec) => rec.topic === topic);
+    if (sameTopic.length > MAX_TUNES_PER_TOPIC) {
+      const drop = new Set(sameTopic
+        .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+        .slice(0, sameTopic.length - MAX_TUNES_PER_TOPIC)
+        .map((rec) => rec.id));
+      state.topicAdjustments = state.topicAdjustments.filter((rec) => !drop.has(rec.id));
+    }
+    if (state.topicAdjustments.length > MAX_TUNES) {
+      state.topicAdjustments = state.topicAdjustments
+        .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+        .slice(-MAX_TUNES);
+    }
+    persist();
+    const view = describeAdjustment(adjustment, nowMs);
+    return {
+      status: 'adjusted',
+      adjustment: view,
+      undoId: adjustment.id,
+      message: `已调整：${view.directionLabel}「${view.label}」（${view.strengthLabel}，${view.sourceLabel}）；可撤销。`
+    };
+  }
+
+  function undoTopicAdjustment(event = {}) {
+    const id = sanitizeText(event.adjustmentId ?? event.undoId, 64);
+    if (!id) return { status: 'invalid', message: '请提供要撤销的调整编号。' };
+    const index = state.topicAdjustments.findIndex((rec) => rec.id === id);
+    if (index < 0) return { status: 'not-found', message: '找不到该调整，可能已被撤销。' };
+    const [removed] = state.topicAdjustments.splice(index, 1);
+    persist();
+    return {
+      status: 'undone',
+      adjustment: describeAdjustment(removed, now()),
+      message: `已撤销：${TUNE_DIRECTION_LABELS[removed.direction]}「${topicLabel(removed.topic)}」。`
+    };
   }
 
   function bayesianCtr(stat) {
@@ -1000,7 +1461,10 @@ export function createRecommender(options = {}) {
 
     const mutedSources = new Set(state.mutedSources);
     const mutedTopics = new Set(state.mutedTopics);
-
+    const searchWeights = currentSearchWeights(nowMs);
+    const registrationWeights = currentRegistrationWeights(nowMs);
+    const tuneWeights = currentTuneWeights(nowMs);
+    const topicTotal = (map, topics) => topics.reduce((sum, topic) => sum + (map.get(topic) ?? 0), 0);
     // Stage 1: Hard filter & feature extraction
     const candidates = [];
     for (const item of items) {
@@ -1026,6 +1490,11 @@ export function createRecommender(options = {}) {
       for (const k of WEIGHT_KEYS) {
         rawScore += (state.weights[k] ?? DEFAULT_WEIGHTS[k]) * (features[k] ?? 0);
       }
+
+      const searchBoost = Math.min(0.12, topicTotal(searchWeights, feat.topics));
+      const registrationBoost = Math.min(0.28, topicTotal(registrationWeights, feat.topics));
+      const tuneBoost = clamp(topicTotal(tuneWeights, feat.topics), -TUNE_TOPIC_CAP, TUNE_TOPIC_CAP);
+      rawScore += searchBoost + registrationBoost + tuneBoost;
 
       if (meta.explicitHits.length > 0) {
         rawScore += 0.35 + Math.min(0.25, (meta.explicitHits.length - 1) * 0.12);
@@ -1061,6 +1530,10 @@ export function createRecommender(options = {}) {
 
       const channels = [];
       if (meta.explicitHits.length > 0 || meta.shortHits > 0 || meta.longHits > 0) channels.push('interest');
+      if (registrationBoost >= 0.05) channels.push('registered_event');
+      if (searchBoost >= 0.02) channels.push('search_interest');
+      if (tuneBoost >= 0.02) channels.push('topic_boost');
+      else if (tuneBoost <= -0.02) channels.push('topic_reduce');
       if (userCtx.hasCourseContext && features.courseContext >= 0.32) channels.push('course_context');
       if (feat.urgency >= 0.65 && feat.freshness >= 0.35) channels.push('urgent');
       if (feat.kind === 'event' && !item.past && !meta.conflicts && item.start != null) channels.push('upcoming_event');
@@ -1076,7 +1549,8 @@ export function createRecommender(options = {}) {
         features,
         meta,
         rawScore,
-        channels: channels.slice(0, 3),
+        signalBoosts: { search: searchBoost, registration: registrationBoost, tune: tuneBoost },
+        channels: channels.slice(0, 4),
         alsoIn: []
       });
     }
@@ -1237,19 +1711,29 @@ export function createRecommender(options = {}) {
   }
 
   function buildExplainableReason(entry, agendaInfo, nowMs) {
-    const { item, feat, meta, sourceMeta, channels } = entry;
+    const { item, feat, meta, sourceMeta, channels, signalBoosts } = entry;
     const reasons = [];
+    const topicNames = [...new Set(feat.topics.map(topicLabel))].slice(0, 2);
 
     if (meta.explicitHits.length > 0) {
       reasons.push(`兴趣匹配：${meta.explicitHits.join('、')}`);
-    } else if (meta.matchedUserTerms.length > 0 && (meta.shortHits > 0 || meta.longHits > 0)) {
-      reasons.push(`常看相关：${meta.matchedUserTerms.slice(0, 2).join('、')}`);
+    } else if (meta.shortHits > 0 || meta.longHits > 0) {
+      if (topicNames.length) reasons.push(`常看相关：${topicNames.join('、')}`);
     } else if (channels.includes('course_context')) {
       reasons.push('与你的课表方向相关');
     } else if (channels.includes('favorite_source') && sourceMeta?.label) {
       reasons.push(`你常看「${sourceMeta.label}」`);
     } else if (channels.includes('exploration') && sourceMeta?.label && state.stats.totalImpressions >= 4) {
       reasons.push(`为你探索「${sourceMeta.label}」`);
+    }
+
+    if (signalBoosts?.registration >= 0.05 && topicNames.length) {
+      reasons.push(`已报名相关二课：${topicNames.join('、')}`);
+    } else if (signalBoosts?.search >= 0.02 && topicNames.length) {
+      reasons.push(`你最近搜索过：${topicNames.join('、')}`);
+    }
+    if (signalBoosts?.tune >= 0.02 && topicNames.length) {
+      reasons.push(`你希望多推：${topicNames.join('、')}`);
     }
 
     if (feat.urgency >= 0.7 && feat.kind !== 'event') {
@@ -1323,13 +1807,79 @@ export function createRecommender(options = {}) {
       .slice(0, 8);
 
     const dislikedCount = Object.values(state.items).filter((r) => r.disliked).length;
+    const searchWeights = currentSearchWeights(nowMs);
+    const registrationWeights = currentRegistrationWeights(nowMs);
+    const tuneWeights = currentTuneWeights(nowMs);
+    const topicEvidence = new Map();
+    const touchTopic = (topic, source, extra = {}) => {
+      if (!Object.hasOwn(TOPIC_TAXONOMY, topic)) return;
+      let entry = topicEvidence.get(topic);
+      if (!entry) {
+        entry = {
+          id: topic,
+          label: topicLabel(topic),
+          sources: new Set(),
+          positive: 0,
+          negative: 0,
+          impressions: 0,
+          searchWeight: 0,
+          registered: false,
+          tuneWeight: 0
+        };
+        topicEvidence.set(topic, entry);
+      }
+      entry.sources.add(source);
+      Object.assign(entry, extra);
+    };
+
+    for (const [topic, stat] of Object.entries(state.topics)) {
+      if (!stat.positive && !stat.negative) continue;
+      touchTopic(topic, 'feed_feedback', {
+        positive: stat.positive,
+        negative: stat.negative,
+        impressions: stat.impressions
+      });
+    }
+    for (const [topic, weight] of searchWeights) {
+      touchTopic(topic, state.searchTopics[topic]?.source === 'chat' ? 'chat' : 'feed_feedback', { searchWeight: weight });
+    }
+    for (const [topic] of registrationWeights) {
+      touchTopic(topic, 'registered', { registered: true });
+    }
+    for (const [topic, weight] of tuneWeights) {
+      const sources = new Set(state.topicAdjustments
+        .filter((rec) => rec.topic === topic)
+        .map((rec) => (rec.source === 'desktop' ? 'desktop' : 'chat')));
+      for (const source of sources) touchTopic(topic, source, { tuneWeight: weight });
+    }
+
+    const topics = [...topicEvidence.values()]
+      .map((entry) => ({
+        ...entry,
+        sources: [...entry.sources],
+        sourceLabels: [...entry.sources].map((source) => SIGNAL_SOURCE_LABELS[source] ?? source),
+        affinity: Number(bayesianCtr(state.topics[entry.id]).toFixed(3)),
+        searchWeight: Number(entry.searchWeight.toFixed(3)),
+        tuneWeight: Number(entry.tuneWeight.toFixed(3))
+      }))
+      .map((entry) => ({
+        ...entry,
+        score: entry.affinity + entry.searchWeight * 2 + (entry.registered ? 0.5 : 0) + Math.abs(entry.tuneWeight) * 1.5
+      }))
+      .sort((a, b) => b.score - a.score || a.label.localeCompare(b.label, 'zh-CN'))
+      .slice(0, 18);
 
     return {
       shortTermInterests: topTerms(state.shortTermTerms, SHORT_HALF_LIFE_MS, 12),
       longTermInterests: topTerms(state.longTermTerms, LONG_HALF_LIFE_MS, 15),
       pinnedInterests: [...state.pinnedInterests],
+      topics,
       topSources,
       topTopics,
+      topicAdjustments: state.topicAdjustments
+        .map((rec) => describeAdjustment(rec, nowMs))
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)),
+      registeredActivities: Object.keys(state.registrations).length,
       mutedSources: [...state.mutedSources],
       mutedTopics: [...state.mutedTopics],
       dislikedCount,
@@ -1341,6 +1891,12 @@ export function createRecommender(options = {}) {
   return {
     rank,
     recordFeedback,
-    getProfile
+    getProfile,
+    recordSearch: recordSearchSignal,
+    setAccountKey,
+    syncRegistrationSnapshot,
+    cancelRegistration,
+    tuneTopic,
+    undoTopicAdjustment
   };
 }

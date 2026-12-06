@@ -684,6 +684,8 @@ test('BB agenda reports exact todo deadlines and only confirmed submissions as s
     ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'historical_attempt_present'],
     ['多时间歧义', '2026-12-07', '05:00', '课程 A 2026FA', false, 'not_submitted']
   ]);
+  assert.equal(result.items[0].submittedAt, '26-12-3 上午10:00');
+  assert.equal(result.items[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
   assert.equal(result.items.filter((row) => row.submitted).length, 1);
   assert.deepEqual(reviewPaths.sort(), ['_20_1', '_20_2', '_20_3', '_20_4']);
   assert.equal(new URL(result.items[0].url).searchParams.get('content_id'), '_20_1');

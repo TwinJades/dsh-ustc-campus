@@ -577,6 +577,25 @@ function deadline(text) {
   return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00+08:00`;
 }
 
+// Blackboard prints attempt stamps as a two-digit year in the page's local
+// clock, e.g. "26-12-2 上午10:00". Only an exact, valid Beijing timestamp is
+// treated as verifiable; other labels stay text and never order the archive.
+const ATTEMPT_STAMP_PATTERN = /^((?:19|20)?\d{2})-(\d{1,2})-(\d{1,2})\s*(上午|下午)?\s*(\d{1,2})[:：](\d{2})(?::(\d{2}))?$/;
+export function submittedEpoch(text) {
+  const match = ATTEMPT_STAMP_PATTERN.exec(String(text ?? '').trim());
+  if (!match) return null;
+  const shortYear = Number(match[1]);
+  const year = match[1].length === 2 ? 2000 + shortYear : shortYear;
+  let hour = Number(match[5]);
+  if (match[4]) {
+    if (hour < 1 || hour > 12) return null;
+    hour = (hour % 12) + (match[4] === '下午' ? 12 : 0);
+  }
+  const epoch = shanghaiEpoch(year, Number(match[2]), Number(match[3]), hour,
+    Number(match[6]), Number(match[7] ?? 0));
+  return epoch === null ? null : epoch;
+}
+
 function parseReview(html, { includeAttachmentNames = false, assignment = null } = {}) {
   const $ = load(html);
   const heading = $('#pageTitleHeader');
@@ -751,7 +770,8 @@ async function readAssignmentAgenda(context, scope = null) {
         dueAt: entry.dueAt ?? review.dueAt,
         status: review.submissionState,
         submitted: confirmedSubmission(review),
-        submittedAt: review.attemptTimeText ?? null
+        submittedAt: review.attemptTimeText ?? null,
+        submittedAtMs: submittedEpoch(review.attemptTimeText)
       };
     } catch (error) {
       if (error instanceof BbError && error.code === 'authentication_required') throw error;
@@ -772,6 +792,8 @@ async function readAssignmentAgenda(context, scope = null) {
     const title = cleanText(entry.assignment.title);
     if (!title) continue;
     const id = `bb_${entry.course.courseId}:${entry.assignment.contentId}`;
+    const submittedAt = entry.submittedAt ? cleanText(entry.submittedAt, 200) : null;
+    const submittedAtMs = submittedEpoch(entry.submittedAt);
     items.push({
       id,
       title,
@@ -783,7 +805,7 @@ async function readAssignmentAgenda(context, scope = null) {
       url: entry.url ?? new URL(entry.course.path, BB_ORIGIN).href,
       submitted: entry.submitted === true,
       status: entry.status,
-      ...(entry.submittedAt ? { submittedAt: cleanText(entry.submittedAt, 200) } : {})
+      ...(submittedAt ? { submittedAt, ...(submittedAtMs === null ? {} : { submittedAtMs }) } : {})
     });
   }
   items.sort((a, b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));

@@ -205,6 +205,7 @@ function normalizeStored(raw) {
   const scheduleAvailable = typeof raw.scheduleAvailable === 'boolean' ? raw.scheduleAvailable : null;
   const credentialPause = raw.credentialPause === true;
   const autoFor = Number.isFinite(raw.autoFor) ? raw.autoFor : null;
+  const accountKey = typeof raw.accountKey === 'string' && /^[a-f0-9]{64}$/.test(raw.accountKey) ? raw.accountKey : null;
   if (state === 'connected' && count === null) {
     return {
       state: 'unavailable', count: null, scheduleAvailable: null, checkedAt, connectedAt,
@@ -219,6 +220,7 @@ function normalizeStored(raw) {
     connectedAt,
     reason,
     credentialPause,
+    accountKey,
     autoFor
   };
 }
@@ -631,7 +633,7 @@ export function createSchool({
     });
   }
 
-  function save({ state, count = null, scheduleAvailable = null, reason = null }) {
+  function save({ state, count = null, scheduleAvailable = null, reason = null, accountKey = record?.accountKey ?? null }) {
     if (closed) return view('unavailable', { reason: 'closed' });
     const timestamp = now();
     record = {
@@ -640,6 +642,7 @@ export function createSchool({
       scheduleAvailable: state === 'connected' ? scheduleAvailable : null,
       checkedAt: timestamp,
       connectedAt: state === 'connected' ? timestamp : record?.connectedAt ?? null,
+      accountKey: state === 'signed_out' ? null : accountKey,
       reason,
       credentialPause: record?.credentialPause === true,
       autoFor: state === 'connected' ? null : record?.autoFor ?? null
@@ -651,10 +654,12 @@ export function createSchool({
   function saveConnected(result) {
     if (!Number.isInteger(result.count) || result.count < 0) return save({ state: 'unavailable', reason: 'incompatible' });
     resumeCheckedAt = -Infinity;
+    if (record?.accountKey && record.accountKey !== result.accountKey) invalidateAccountData();
     return save({
       state: 'connected',
       count: result.count,
-      scheduleAvailable: result.scheduleAvailable === true
+      scheduleAvailable: result.scheduleAvailable === true,
+      accountKey: result.accountKey
     });
   }
 
@@ -1167,7 +1172,11 @@ export function createSchool({
       }
     }
 
-    return { kind: 'connected', count, scheduleAvailable };
+    return { kind: 'connected', count, scheduleAvailable, accountKey: feedOwnerKey(studentId) };
+  }
+
+  function feedOwnerKey(studentId) {
+    return createHmac('sha256', courseColorSeed()).update(`feed-owner\0${studentId}`).digest('hex');
   }
 
   // Dates come solely from the upstream week/weekday mapping. Keep the whole
@@ -1319,6 +1328,7 @@ export function createSchool({
       kind: 'ok',
       complete: missing === 0 && unmappedWeeks === 0 && custom === 0 && invalid === 0,
       count: countLessons(data.lessons),
+      accountKey: feedOwnerKey(studentId),
       semesterName,
       selectedCourses: { codes: [...codes], complete: courseCodesComplete },
       entries: events,
@@ -1943,10 +1953,11 @@ export function createSchool({
             verifyContext = null;
             temporary = false;
           }
-          if (record?.state !== 'connected' && result.count !== null) {
-            saveConnected({ count: result.count, scheduleAvailable: true });
+          const { accountKey, ...schedule } = result;
+          if (record?.state !== 'connected' || record.accountKey !== accountKey) {
+            if (schedule.count !== null) saveConnected({ count: schedule.count, scheduleAvailable: true, accountKey });
           }
-          return { ...result, state: 'ok' };
+          return { ...schedule, state: 'ok' };
         }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           if (live?.context === context) await dropLive();
@@ -2143,6 +2154,7 @@ export function createSchool({
     semesterAgenda,
     sliceAgenda,
     ownsCachedData,
+    feedAccountKey: () => ownsCachedData() ? record?.accountKey ?? null : null,
     isLive: () => Boolean(live && contextUsable(live.context)),
     withSchoolContext,
     saveCredentials,

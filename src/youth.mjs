@@ -551,6 +551,19 @@ function activeParticipation(record) {
     && ![record.itemStatus_dictText, record.applyStatus_dictText].some(label => /已取消|取消报名|已终止/.test(label ?? ''));
 }
 
+function confirmedRegistration(record, itemId) {
+  const title = cleanText(record.itemName ?? record.title, 200);
+  const status = `${record.applyStatus_dictText ?? ''} ${record.itemStatus_dictText ?? ''}`;
+  if (!title || /待审核|待审批|待确认|待填写|未完成报名|草稿|暂存|未报名|未通过|报名失败|驳回|拒绝/.test(status)) return null;
+  const parent = cleanId(record.pid);
+  return {
+    itemId, title,
+    start: localTime(record.st ?? record.startTime)?.epoch,
+    end: localTime(record.et ?? record.endTime)?.epoch,
+    ...(parent && parent !== '0' && parent !== itemId ? { seriesKey: parent } : {})
+  };
+}
+
 function enrolledRow(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
 
@@ -616,7 +629,8 @@ export async function readEnrolled({
   maxPages = DEFAULT_MAX_PAGES,
   maxTotal = DEFAULT_MAX_TOTAL,
   from,
-  through
+  through,
+  includeRegistrations = false
 } = {}) {
   const options = {
     now: typeof now === 'function' ? now : Date.now,
@@ -643,6 +657,8 @@ export async function readEnrolled({
 
   const detailOptions = { ...options, timeout: Math.min(options.timeout, DETAIL_TIMEOUT_MS) };
   const entries = [];
+  const registrations = includeRegistrations ? [] : null;
+  let registrationComplete = true;
   const seen = new Set();
   let total = null;
   let lastPage = 1;
@@ -682,6 +698,11 @@ export async function readEnrolled({
       if (!id || seen.has(id)) { complete = false; continue; }
       seen.add(id);
       if (String(record.itemCategory) === '1' || !activeParticipation(record)) continue;
+      if (registrations) {
+        const evidence = confirmedRegistration(record, id);
+        if (evidence) registrations.push(evidence);
+        else registrationComplete = false;
+      }
       const start = localTime(record.st ?? record.startTime);
       if (start && ((from && start.date < from) || (through && start.date > through))) continue;
       const row = enrolledRow(record);
@@ -706,8 +727,9 @@ export async function readEnrolled({
   });
   for (const detail of details) if (detail.status === 'fulfilled') collect(detail.value);
   complete &&= seen.size === total;
-  if (total === 0) return complete ? result('empty') : result('failure');
-  return result('ok', sortRows(entries), complete);
+  if (total === 0 && !complete) return result('failure');
+  const snapshot = total === 0 ? result('empty') : result('ok', sortRows(entries), complete);
+  return registrations ? { ...snapshot, registrations, registrationComplete: complete && registrationComplete && !from && !through } : snapshot;
 }
 
 function notConnectedError(error) {
@@ -1304,9 +1326,9 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
   }
 
   return Object.freeze({
-    read({ from, through } = {}) {
+    read({ from, through, includeRegistrations = false } = {}) {
       return runScoped(
-        (context) => readEnrolled({ context, ...options, from, through }),
+        (context) => readEnrolled({ context, ...options, from, through, includeRegistrations }),
         (state) => result(state)
       );
     },

@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  assignCourseSlot,
-  COURSE_COLOR_SLOTS,
-  courseIdentity,
+ assignCourseSlot,
+ COURSE_COLOR_SLOTS,
+ courseIdentity,
+  DEFAULT_END,
+  DEFAULT_START,
   hashCourseIdentity,
   layoutWeek
 } from '../src/week-layout.mjs';
@@ -170,4 +172,62 @@ test('course identity normalizes titles but prefers an explicit code', () => {
   const full = new Set(Array.from({ length: COURSE_COLOR_SLOTS }, (_, slot) => slot));
   assert.equal(assignCourseSlot(identity, full), preferred);
   assert.equal(assignCourseSlot(identity, new Set()), assignCourseSlot(identity, new Set()));
+});
+
+test('the week uses 07:50–18:20 and classifies items at the exact Beijing boundaries', () => {
+  const crossingEarly = event('跨早上课', '2026-11-30', '07:30', '08:30');
+  const crossingLate = event('跨晚活动', '2026-11-30', '17:30', '18:30');
+  const early = event('清晨', '2026-11-30', '06:00', '06:45');
+  const earlyBoundary = event('早界结束', '2026-11-30', '07:00', '07:50');
+  const lateBoundary = event('晚界开始', '2026-11-30', '18:20', '19:00');
+  const morningBoundary = event('早界开始', '2026-11-30', '07:50', '09:00');
+  const eveningBoundary = event('晚界结束', '2026-11-30', '17:00', '18:20');
+  const late = event('深夜', '2026-11-30', '22:30', '23:10');
+  const result = layoutWeek(week, [late, early, crossingLate, earlyBoundary, morningBoundary,
+    eveningBoundary, crossingEarly, lateBoundary]);
+  assert.deepEqual([result.defaultStart, result.defaultEnd, DEFAULT_START, DEFAULT_END], [470, 1100, 470, 1100]);
+  const daytime = layoutWeek(week, [morningBoundary, eveningBoundary]);
+  assert.deepEqual([daytime.start, daytime.end], [470, 1100], 'in-window items never expand the scroll window');
+  assert.deepEqual([result.start, result.end], [360, 1440]);
+  const rows = new Map(result.days[0].timed.map((block) => [block.item.title, block]));
+  assert.deepEqual(rows.get('清晨').pin, 'early');
+  assert.equal(rows.get('早界结束').pin, 'early');
+  assert.equal(rows.get('跨早上课').pin, undefined, 'the in-window portion stays at its real position');
+  assert.deepEqual([rows.get('跨早上课').from, rows.get('跨早上课').through], [450, 510]);
+  assert.equal(rows.get('早界开始').pin, undefined);
+  assert.equal(rows.get('跨晚活动').pin, undefined);
+  assert.deepEqual([rows.get('跨晚活动').from, rows.get('跨晚活动').through], [1050, 1110]);
+  assert.equal(rows.get('晚界结束').pin, undefined);
+  assert.equal(rows.get('晚界开始').pin, 'late');
+  assert.deepEqual(rows.get('深夜').pin, 'late');
+});
+
+test('deadline points outside the default window are pinned, while boundary deadlines stay points', () => {
+  const day = '2026-11-30';
+  const due = (id, value) => ({ id, kind: 'assignment', dueAt: `${day}T${value}:00+08:00` });
+  const assignments = [due('before', '07:49'), due('start', '07:50'), due('end', '18:20'), due('after', '18:21')];
+  const { days } = layoutWeek(week, [], assignments);
+  const rows = new Map(days[0].timed.map((block) => [block.item.id, block]));
+  assert.equal(rows.get('before').pin, 'early');
+  assert.equal(rows.get('start').pin, undefined);
+  assert.equal(rows.get('end').pin, undefined);
+  assert.equal(rows.get('after').pin, 'late');
+  assert.deepEqual([rows.get('start').point, rows.get('end').point], [470, 1100]);
+  const terminal = layoutWeek(week, [], [assignments[2]]);
+  assert.equal(terminal.end, 1100, 'deadline at the bottom edge reserves its label inside the window');
+  assert.equal(terminal.days[0].timed[0].visualEnd, 1100);
+  const beforeEnd = layoutWeek(week, [], [due('near-end', '18:19')]);
+  assert.equal(beforeEnd.end, 1100);
+  assert.equal(beforeEnd.days[0].timed[0].point, 1099);
+});
+
+test('exactly overlapping courses keep stacking even when they are pinned outside the window', () => {
+  const first = course('早课一', '2026-11-30', '06:00', '07:00', { id: 'a' });
+  const second = course('早课二', '2026-11-30', '06:00', '07:00', { id: 'b' });
+  const { days, defaultStart } = layoutWeek(week, [second, first]);
+  const stack = days[0].timed.find((block) => block.members);
+  assert.equal(stack.pin, 'early');
+  assert.equal(stack.compact, false);
+  assert.deepEqual(stack.members.map((member) => member.item.id), ['a', 'b']);
+  assert.equal(defaultStart, 470);
 });

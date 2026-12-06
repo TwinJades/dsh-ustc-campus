@@ -115,8 +115,11 @@ test('Blackboard todos complete locally across restart and deadline changes, and
     })
   };
   const base = [
+    { id: 'bb_1:4', title: 'Submitted without time', courseTitle: 'Course A', dueAt: `${first}T08:00:00+08:00`,
+      date: first, time: '08:00', submitted: true },
     { id: 'bb_1:1', title: 'Submitted', courseTitle: 'Course A', dueAt: `${first}T09:00:00+08:00`,
-      date: first, time: '09:00', submitted: true, status: 'historical_attempt_present', url: 'https://www.bb.ustc.edu.cn/' },
+      date: first, time: '09:00', submitted: true, status: 'historical_attempt_present', url: 'https://www.bb.ustc.edu.cn/',
+      submittedAt: '26-12-3 上午10:00', submittedAtMs: Date.parse('2026-12-03T10:00:00+08:00') },
     { id: 'bb_1:2', title: 'Draft', courseTitle: 'Course A', dueAt: `${first}T10:00:00+08:00`,
       date: first, time: '10:00', submitted: false, status: 'draft_present', url: 'https://www.bb.ustc.edu.cn/' },
     { id: 'bb_1:3', title: 'Unknown', courseTitle: 'Course A', dueAt: `${next}T10:00:00+08:00`,
@@ -132,16 +135,18 @@ test('Blackboard todos complete locally across restart and deadline changes, and
   let view = await personal.agenda({ ...week(first), refresh: true });
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2', 'bb_1:3']);
   assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [
-    ['bb_1:1', 'submitted']
+    ['bb_1:1', 'submitted'], ['bb_1:4', 'submitted']
   ]);
+  assert.equal(view.assignments.completed[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
+  assert.throws(() => personal.mutateAssignment({ action: 'uncomplete', id: 'bb_1:1' }), /不能撤销/);
   assert.equal(personal.mutateAssignment({ action: 'complete', id: 'bb_1:2' }).status, 'completed');
   view = await personal.agenda(week(first));
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3']);
   assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [
-    ['bb_1:2', 'local'], ['bb_1:1', 'submitted']
+    ['bb_1:2', 'local'], ['bb_1:1', 'submitted'], ['bb_1:4', 'submitted']
   ]);
 
-  items = [base[0], { ...base[1], dueAt: `${next}T11:00:00+08:00`, date: next, time: '11:00' }, base[2]];
+  items = base.map(item => item.id === 'bb_1:2' ? { ...item, dueAt: `${next}T11:00:00+08:00`, date: next, time: '11:00' } : item);
   view = await personal.agenda({ ...week(first), refresh: true });
   const moved = view.assignments.completed.find(row => row.id === 'bb_1:2');
   assert.equal(moved.dueAt, `${next}T11:00:00+08:00`);
@@ -409,12 +414,12 @@ test('stale Blackboard and library snapshots restore an expired session with fre
   assert.deepEqual(restored.assignments.open.map(({ title }) => title), ['BB deadline']);
 });
 
-test('BB local completions are hidden once their assignment leaves the current-term snapshot', async t => {
+test('BB local completions survive missing snapshot rows, but never appear in another term', async t => {
   const { dir } = setup(t);
   const school = {
     status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
     credentialStatus: async () => ({ enabled: false }),
-    semesterAgenda: () => schedule,
+    semesterAgenda: () => ({ ...schedule, semesterName }),
     sliceAgenda: (snapshot, { from, through }) => ({
       ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
     })
@@ -426,9 +431,10 @@ test('BB local completions are hidden once their assignment leaves the current-t
       date: first, time: '10:00', submitted: false, status: 'not_submitted', url: 'https://www.bb.ustc.edu.cn/' }
   ];
   let items = base;
+  let semesterName = schedule.semesterName;
   let scope;
   const personal = createAccountData({ dir, school, youth: { read: async () => empty },
-    bb: { agenda: async value => { scope = value; return { state: 'ok', complete: true, term: '2026FA', items }; } },
+    bb: { agenda: async value => { scope = value; return { state: 'ok', complete: true, term: scope.term, items }; } },
     createExams: cache => ({ snapshot: snapshotOptions => cache.refresh('exams', async () => empty, snapshotOptions) }) });
   t.after(() => personal.close());
 
@@ -441,8 +447,13 @@ test('BB local completions are hidden once their assignment leaves the current-t
 
   items = [base[0]];
   view = await personal.agenda({ ...week(first), refresh: true });
-  assert.deepEqual(view.assignments.completed.map(row => row.id), ['bb_1:1']);
+  assert.deepEqual(view.assignments.completed.map(row => row.id), ['bb_1:2', 'bb_1:1']);
   assert.equal(view.assignments.open.length, 0);
+
+  semesterName = '2027年春季学期';
+  items = [];
+  view = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(view.assignments.completed, []);
 });
 
 test('a verified BB submission crosses out the exact item and leaves unknown or draft pages open', async t => {
@@ -472,10 +483,11 @@ test('a verified BB submission crosses out the exact item and leaves unknown or 
 
   let view = await personal.agenda({ ...week(first), refresh: true });
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:2', 'bb_1:3', 'bb_1:4']);
-  assert.equal(personal.markAssignmentSubmitted('1', '2').status, 'completed');
+  assert.equal(personal.markAssignmentSubmitted('1', '2', '26-12-3 上午10:00').status, 'completed');
   view = await personal.agenda(week(first));
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
   assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
+  assert.equal(view.assignments.completed[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
   assert.equal(existsSync(todoFile), true);
 
   // A stale forced reload still reports not_submitted: the verified receipt remains authoritative.

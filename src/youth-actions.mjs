@@ -94,10 +94,12 @@ async function readItemState(context, token, itemId, opts, { target, title, chec
 
 function summarizePlanContent(action, itemId, detail) {
   const quota = readEnrollment(detail);
+  const parent = cleanId(detail.pid);
   return {
     version: 1,
     action,
     itemId,
+    ...(parent && parent !== '0' && parent !== itemId ? { seriesKey: parent } : {}),
     title: cleanText(detail.itemName ?? detail.title, 200),
     organizer: cleanText(detail.businessDeptName ?? detail.bussinessDeptName ?? detail.businessDeptId_dictText, 120) || null,
     module: cleanText(detail.moduleName ?? detail.module_dictText, 80) || null,
@@ -166,6 +168,7 @@ export function createYouthActions({
       action: plan.content.action,
       requestSent: plan.requestSent,
       accepted: plan.accepted,
+      ...(plan.verifiedAt != null ? { verifiedAt: plan.verifiedAt } : {}),
       plan: {
         ...plan.content,
         preparedAt: plan.preparedAt,
@@ -492,6 +495,7 @@ export function createYouthActions({
       if (execRes.kind === 'verified') {
         plan.state = 'verified';
         plan.accepted = true;
+        plan.verifiedAt = now();
         plan.message = plan.content.action === 'enroll'
           ? '已向二课平台提交报名，并在官方记录中核实已报名。'
           : '已向二课平台提交取消报名，并在官方记录中核实已取消。';
@@ -532,6 +536,7 @@ export function createYouthActions({
     if (res.kind === 'verified') {
       plan.state = 'verified';
       plan.accepted = true;
+      plan.verifiedAt = now();
       plan.message = plan.content.action === 'enroll'
         ? '已在二课记录中确认报名成功。'
         : '已在二课记录中确认取消成功。';

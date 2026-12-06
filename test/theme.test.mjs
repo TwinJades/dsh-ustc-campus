@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   THEME_STORAGE_KEY,
-  cycleThemePref,
+  getNavOrder,
   getResolvedTheme,
+  getThemePalette,
   getThemePreference,
-  nextThemePreference,
-  subscribeTheme,
-  themeToggleLabel
+  saveNavOrder,
+  setThemePalette,
+  setThemePreference,
+  subscribeTheme
 } from '../src/client/api.mjs';
 
 function memoryStorage(initial = {}) {
@@ -76,43 +78,56 @@ test('defaults to explicit system mode and resolves the OS preference over a for
   try {
     assert.equal(getThemePreference(), 'system');
     assert.equal(getResolvedTheme(), 'light');
-    const label = themeToggleLabel();
-    assert.match(label, /^主题：跟随系统（当前浅色），点击切换为浅色$/);
 
     env.system.set('dark');
     assert.equal(getThemePreference(), 'system');
     assert.equal(getResolvedTheme(), 'dark');
-    assert.match(themeToggleLabel(), /当前深色.*切换为浅色/);
   } finally {
     env.cleanup();
   }
 });
 
-test('one control cycles system, light, dark in a fixed order and persists an explicit choice equal to the OS scheme', () => {
+test('explicit appearance selections persist independently and update both surfaces', () => {
   const env = installThemeEnv({ os: 'light' });
+  const workbench = [];
+  const cards = [];
+  const workbenchSubscription = subscribeTheme(() => workbench.push([getResolvedTheme(), getThemePalette()]));
+  const cardSubscription = subscribeTheme(() => cards.push([getResolvedTheme(), getThemePalette()]));
   try {
-    assert.equal(nextThemePreference('system'), 'light');
-    assert.equal(nextThemePreference('light'), 'dark');
-    assert.equal(nextThemePreference('dark'), 'system');
-
-    assert.equal(cycleThemePref(), 'light');
+    setThemePalette('paper');
+    setThemePreference('light');
     assert.equal(env.storage.values.get(THEME_STORAGE_KEY), 'light');
-    assert.equal(getThemePreference(), 'light', 'explicit light is kept even though the OS is also light');
+    env.system.set('dark');
     assert.equal(getResolvedTheme(), 'light');
-    assert.equal(themeToggleLabel(), '主题：浅色，点击切换为深色');
-
-    assert.equal(cycleThemePref(), 'dark');
-    assert.equal(env.storage.values.get(THEME_STORAGE_KEY), 'dark');
-    assert.equal(getThemePreference(), 'dark');
-    assert.equal(themeToggleLabel(), '主题：深色，点击切换为跟随系统');
-
-    assert.equal(cycleThemePref(), 'system');
+    setThemePreference('system');
     assert.equal(env.storage.values.has(THEME_STORAGE_KEY), false);
-    assert.equal(getThemePreference(), 'system');
-    assert.equal(getResolvedTheme(), 'light');
+    assert.deepEqual(workbench, [['light', 'paper'], ['light', 'paper'], ['light', 'paper'], ['dark', 'paper']]);
+    assert.deepEqual(cards, workbench);
+    assert.equal(env.system.listenerCount(), 1);
+    const stored = Object.fromEntries(env.storage.values);
+    env.cleanup();
+    const reopened = installThemeEnv({ os: 'dark', stored });
+    try {
+      assert.equal(getThemePreference(), 'system');
+      assert.equal(getResolvedTheme(), 'dark');
+      assert.equal(getThemePalette(), 'paper');
+    } finally { reopened.cleanup(); }
   } finally {
+    workbenchSubscription();
+    cardSubscription();
     env.cleanup();
   }
+});
+
+test('reopening navigation restores the default page order, without losing valid tabs from stale preferences', () => {
+  const env = installThemeEnv({ stored: { 'ustc-campus.navigation': '["services","old","services"]' } });
+  try {
+    assert.deepEqual(getNavOrder(), ['services', 'agenda', 'feed']);
+    saveNavOrder(['feed', 'services', 'agenda']);
+    const reopened = installThemeEnv({ stored: Object.fromEntries(env.storage.values) });
+    try { assert.deepEqual(getNavOrder(), ['feed', 'services', 'agenda']); }
+    finally { reopened.cleanup(); }
+  } finally { env.cleanup(); }
 });
 
 test('old explicit light and dark overrides survive reloads and always beat the OS preference', () => {
@@ -169,5 +184,15 @@ test('unknown and missing stored values fall back to system mode', () => {
     assert.equal(getResolvedTheme(), 'dark');
   } finally {
     env.cleanup();
+  }
+});
+
+test('a retired saved palette falls back to the retained default before a new selection', () => {
+  for (const palette of ['azure', 'teal', 'violet', 'rose', 'amber']) {
+    const env = installThemeEnv({ stored: { 'ustc-campus.palette': palette, [THEME_STORAGE_KEY]: 'dark' } });
+    try {
+      assert.equal(getThemePalette(), 'cobalt');
+      assert.equal(getResolvedTheme(), 'dark');
+    } finally { env.cleanup(); }
   }
 });

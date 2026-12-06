@@ -34,6 +34,14 @@ import {
 } from './ui.jsx';
 
 const PAGE_SIZE = 20;
+const CLOSED_YOUTH_DETAIL = Object.freeze({
+  open: false,
+  itemId: null,
+  url: '',
+  loading: false,
+  data: null,
+  error: ''
+});
 
 function YouthQuotaBadges({ item }) {
   const enrollment = item?.enrollment;
@@ -141,11 +149,14 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
+  const [youthDetail, setYouthDetail] = useState(CLOSED_YOUTH_DETAIL);
+  const detailSeqRef = useRef(0);
 
   const containerRef = useRef(null);
   const seqRef = useRef(0);
   const prevAccountRef = useRef(accountVersion);
   const pendingDislikesRef = useRef(new Map());
+  const pendingSearchRecordRef = useRef(false);
 
   const buildQueryArgs = useCallback(() => ({
     source: source || undefined,
@@ -163,7 +174,9 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
   const loadFeed = useCallback(async () => {
     const seq = ++seqRef.current;
-    const args = buildQueryArgs();
+    const recordSearch = pendingSearchRecordRef.current;
+    pendingSearchRecordRef.current = false;
+    const args = recordSearch ? { ...buildQueryArgs(), recordSearch: true } : buildQueryArgs();
     setLoading(true);
     setErrorMsg('');
     try {
@@ -199,12 +212,14 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     }
   }, [buildQueryArgs, loadFeed]);
 
-  // Reset to the first page and forget the previous account's youth cache time.
+  // Reset the view and drop the previous account's cached youth state.
   useEffect(() => {
     if (prevAccountRef.current !== accountVersion) {
       prevAccountRef.current = accountVersion;
+      detailSeqRef.current += 1;
       setPage(1);
       setYouthFetchedAt(null);
+      setYouthDetail(CLOSED_YOUTH_DETAIL);
     }
   }, [accountVersion]);
 
@@ -235,18 +250,28 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     pendingDislikesRef.current.clear();
   }, []);
 
+  const availableSources = useMemo(
+    () => feedData?.availableSources ?? feedData?.sources ?? [],
+    [feedData?.availableSources, feedData?.sources]
+  );
+
   const sourceLabelMap = useMemo(() => {
     const map = new Map();
-    for (const s of feedData?.sources ?? []) {
+    for (const s of [...availableSources, ...(feedData?.sources ?? [])]) {
       map.set(s.id, s.label);
     }
     return map;
-  }, [feedData?.sources]);
+  }, [availableSources, feedData?.sources]);
+
+  const sourceOptions = useMemo(() => {
+    if (!source || availableSources.some((s) => s.id === source)) return availableSources;
+    return [...availableSources, { id: source, label: sourceLabelMap.get(source) ?? source }];
+  }, [availableSources, source, sourceLabelMap]);
 
   useEffect(() => {
-    const fetchedAt = (feedData?.sources ?? []).find((s) => s.id === 'youth-enrolling')?.fetchedAt;
+    const fetchedAt = availableSources.find((s) => s.id === 'youth-enrolling')?.fetchedAt;
     if (Number.isFinite(fetchedAt)) setYouthFetchedAt(fetchedAt);
-  }, [feedData?.sources]);
+  }, [availableSources]);
 
   const visibleItems = useMemo(
     () => (feedData?.items ?? []).filter((item) => !hiddenIds.has(item.id)),
@@ -320,6 +345,33 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const handleOpenItem = (item) => {
     void campusApi('feed-feedback', { action: 'open', itemId: item.id, item }).catch(() => {});
   };
+
+  const closeYouthDetail = useCallback(() => {
+    detailSeqRef.current += 1;
+    setYouthDetail(CLOSED_YOUTH_DETAIL);
+  }, []);
+
+  const loadYouthDetail = useCallback(async (itemId, url = '') => {
+    if (!itemId) return;
+    const seq = ++detailSeqRef.current;
+    setYouthDetail({ open: true, itemId, url, loading: true, data: null, error: '' });
+    try {
+      const data = await campusApi('youth-detail', { itemId });
+      if (seq !== detailSeqRef.current) return;
+      if (data && data.state === 'ok') {
+        setYouthDetail((prev) => ({ ...prev, loading: false, data }));
+      } else {
+        setYouthDetail((prev) => ({
+          ...prev,
+          loading: false,
+          error: data?.message || '暂时无法读取活动详情，请稍后重试。'
+        }));
+      }
+    } catch (err) {
+      if (seq !== detailSeqRef.current) return;
+      setYouthDetail((prev) => ({ ...prev, loading: false, error: err.message }));
+    }
+  }, []);
 
   const handleInterestsChanged = (nextList) => {
     setInterests(nextList);
@@ -396,14 +448,19 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
           className="uc-feed-filter-row"
           onSubmit={(e) => {
             e.preventDefault();
-            setKeyword(keywordInput);
-            setPage(1);
+            const submitted = keywordInput.trim();
+            if (submitted !== keyword || page !== 1) {
+              pendingSearchRecordRef.current = Boolean(submitted);
+              setKeyword(submitted);
+              setPage(1);
+            }
           }}
         >
           <div className="uc-search-bar">
             <SearchIcon size={17} />
             <input
               type="search"
+              aria-label="搜索资讯"
               placeholder="搜索资讯标题、地点或组织方…"
               maxLength={160}
               value={keywordInput}
@@ -466,8 +523,8 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
               setPage(1);
             }}
           >
-            <option value="">全部来源 ({feedData?.sources?.length ?? 25})</option>
-            {(feedData?.sources ?? []).map((s) => (
+            <option value="">全部来源</option>
+            {sourceOptions.map((s) => (
               <option key={s.id} value={s.id}>{s.label}</option>
             ))}
           </select>
@@ -546,6 +603,8 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
         <div className="uc-feed-list">
           {visibleItems.map((item) => {
             const isYouth = item.source === 'youth-enrolling' || item.secondClassroom;
+            const youthPortal = item.source === 'youth-enrolling';
+            const youthItemId = youthPortal ? youthItemIdOf(item) : null;
             const canSave = Number.isFinite(item.start) && Boolean(item.date) && item.intent === 'activity';
             const liked = likedIds.has(item.id);
             const sourceLabel = sourceLabelMap.get(item.source) ?? item.source;
@@ -566,9 +625,22 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                     </div>
 
                     <h3 className="uc-feed-card-title">
-                      <SafeLink href={item.url} showIcon={false} onClick={() => handleOpenItem(item)}>
-                        {item.title}
-                      </SafeLink>
+                      {youthItemId ? (
+                        <button
+                          type="button"
+                          className="uc-feed-title-btn"
+                          onClick={() => {
+                            handleOpenItem(item);
+                            void loadYouthDetail(youthItemId, item.url ?? '');
+                          }}
+                        >
+                          {item.title}
+                        </button>
+                      ) : (
+                        <SafeLink href={item.url} showIcon={false} onClick={() => handleOpenItem(item)}>
+                          {item.title}
+                        </SafeLink>
+                      )}
                     </h3>
                   </div>
                 </div>
@@ -602,9 +674,18 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                         {item.saved ? '已收藏到日程' : '收藏到日程'}
                       </MdButton>
                     ) : null}
+                    {youthItemId ? (
+                      <MdButton
+                        variant="text"
+                        size="sm"
+                        onClick={() => void loadYouthDetail(youthItemId, item.url ?? '')}
+                      >
+                        活动详情
+                      </MdButton>
+                    ) : null}
                     {item.url ? (
                       <SafeLink href={item.url} onClick={() => handleOpenItem(item)}>
-                        查看原文
+                        {youthPortal ? '打开青春科大' : '查看原文'}
                       </SafeLink>
                     ) : null}
                   </div>
@@ -678,6 +759,12 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
           </div>
         </nav>
       ) : null}
+
+      <YouthDetailDialog
+        detail={youthDetail}
+        onClose={closeYouthDetail}
+        onOpenChild={(child) => void loadYouthDetail(child.id, youthDetail.url)}
+      />
 
       {/* Recommender Profile Dialog */}
       <FeedProfileDialog
@@ -771,6 +858,21 @@ function FeedProfileDialog({
     }
   };
 
+  const handleUndoTune = async (adjustmentId) => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      await campusApi('feed-tune', { action: 'undo', adjustmentId });
+      await loadProfile();
+      onProfileChanged?.();
+      onShowSnackbar?.({ message: '已撤销该话题微调' });
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleReset = async () => {
     setBusy(true);
     try {
@@ -854,26 +956,31 @@ function FeedProfileDialog({
             </span>
           </div>
 
-          {profile.topTopics?.length ? (
+          {profile.topics?.length ? (
             <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>高频关注话题</div>
+              <div className="uc-field-label" style={{ marginBottom: 6 }}>学到的话题与来源</div>
               <div className="uc-chip-row">
-                {profile.topTopics.slice(0, 6).map((t) => (
-                  <MdBadge key={t.topic} tone="secondary">{t.label}</MdBadge>
+                {profile.topics.slice(0, 10).map((t) => (
+                  <MdBadge key={t.id} tone="secondary">
+                    {t.label}{t.sourceLabels?.length ? ` · ${t.sourceLabels.join('、')}` : ''}
+                  </MdBadge>
                 ))}
               </div>
             </div>
           ) : null}
 
-          {(profile.shortTermInterests?.length || profile.longTermInterests?.length) ? (
+          {profile.topicAdjustments?.length ? (
             <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>近期与长期兴趣词</div>
+              <div className="uc-field-label" style={{ marginBottom: 6 }}>对话微调（点击撤销）</div>
               <div className="uc-chip-row">
-                {profile.shortTermInterests?.slice(0, 6).map((t) => (
-                  <MdBadge key={`s-${t.term}`} tone="tertiary">{t.term}</MdBadge>
-                ))}
-                {profile.longTermInterests?.slice(0, 6).map((t) => (
-                  <MdBadge key={`l-${t.term}`} tone="neutral">{t.term}</MdBadge>
+                {profile.topicAdjustments.slice(0, 8).map((a) => (
+                  <MdChip
+                    key={a.id}
+                    onClick={busy ? undefined : () => void handleUndoTune(a.id)}
+                    title="撤销这项话题微调"
+                  >
+                    {`${a.directionLabel}「${a.label}」·${a.strengthLabel} · ${a.sourceLabel}`}
+                  </MdChip>
                 ))}
               </div>
             </div>
@@ -1058,6 +1165,128 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
           ))
         )}
       </div>
+    </MdDialog>
+  );
+}
+
+function youthItemIdOf(item) {
+  if (typeof item?.youthItemId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(item.youthItemId)) {
+    return item.youthItemId;
+  }
+  const match = /^youth-enrolling:([A-Za-z0-9_-]{1,128})$/.exec(String(item?.id ?? ''));
+  return match ? match[1] : null;
+}
+
+function youthTimeText(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) return '';
+  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(text);
+  return match ? `${match[1]} ${match[2]}` : text;
+}
+
+function youthWindowText(start, end) {
+  const from = youthTimeText(start);
+  const to = youthTimeText(end);
+  if (!from) return '';
+  if (!to) return from;
+  return from.slice(0, 10) === to.slice(0, 10) ? `${from} – ${to.slice(11)}` : `${from} – ${to}`;
+}
+
+function youthQuotaText(data) {
+  if (!data || typeof data !== 'object') return '';
+  if (data.isSeries === true) return '系列活动：名额见各子场次';
+  const unit = data.unit === 'team' ? '队' : '人';
+  const parts = [];
+  if (typeof data.enrollmentRatio === 'string' && data.enrollmentRatio) parts.push(`报名 ${data.enrollmentRatio}`);
+  if (Number.isSafeInteger(data.remainingSlots) && data.remainingSlots >= 0) parts.push(`余 ${data.remainingSlots}${unit}`);
+  if (!parts.length && data.unlimited === true) parts.push('名额不限');
+  return parts.join(' · ');
+}
+
+function YouthDetailDialog({ detail, onClose, onOpenChild }) {
+  const data = detail.data;
+  const quota = youthQuotaText(data);
+  return (
+    <MdDialog
+      open={detail.open}
+      onClose={onClose}
+      title="二课活动详情"
+      footer={
+        <>
+          {detail.url ? <SafeLink href={detail.url}>打开青春科大</SafeLink> : null}
+          <MdButton variant="text" size="sm" onClick={onClose}>关闭</MdButton>
+        </>
+      }
+    >
+      {detail.loading ? (
+        <div className="uc-surface-card" style={{ padding: 12 }}>
+          <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div>
+          <p className="uc-muted" style={{ marginTop: 10, marginBottom: 0 }}>正在读取官方活动详情…</p>
+        </div>
+      ) : null}
+
+      {detail.error ? <MdStatusBanner tone="error">{detail.error}</MdStatusBanner> : null}
+
+      {data ? (
+        <>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="uc-chip-row">
+              {data.module ? <MdBadge tone="secondary">{data.module}</MdBadge> : null}
+              {data.statusText ? <MdBadge tone="neutral">{data.statusText}</MdBadge> : null}
+              {data.isSeries ? <MdBadge tone="tertiary">系列活动</MdBadge> : null}
+              {data.registered === true ? <MdBadge tone="success">已报名</MdBadge> : null}
+              {data.hours != null ? (
+                <MdBadge tone="secondary" className="uc-tabular">{data.hours} 学时</MdBadge>
+              ) : null}
+            </div>
+            <h3 className="uc-feed-card-title" style={{ margin: 0 }}>{data.title}</h3>
+          </div>
+
+          <div className="uc-feed-meta uc-tabular">
+            <span>举办：{youthWindowText(data.holdStart, data.holdEnd) || '时间待公布'}</span>
+            {data.applyStart || data.applyEnd ? (
+              <span>报名：{youthWindowText(data.applyStart, data.applyEnd) || '时间待公布'}</span>
+            ) : null}
+            {data.location ? <span>地点：{data.location}</span> : null}
+            {data.organizer ? <span>主办：{data.organizer}</span> : null}
+            {quota ? <span>{quota}</span> : null}
+          </div>
+
+          {data.holdTimeNote ? <p className="uc-youth-detail-text uc-muted">{data.holdTimeNote}</p> : null}
+          {data.summary ? <p className="uc-youth-detail-text">{data.summary}</p> : null}
+          {data.cancelRuleNote ? <p className="uc-youth-detail-text uc-muted">取消规则：{data.cancelRuleNote}</p> : null}
+          {data.checkInNote ? <p className="uc-youth-detail-text uc-muted">参与与考勤：{data.checkInNote}</p> : null}
+
+          {Array.isArray(data.children) && data.children.length ? (
+            <div>
+              <div className="uc-field-label">子场次（按实际场次分别查看）</div>
+              <div className="uc-youth-series-list">
+                {data.children.map((child) => (
+                  <button
+                    key={child.id}
+                    type="button"
+                    className="uc-youth-series-row"
+                    onClick={() => onOpenChild(child)}
+                  >
+                    <span className="uc-youth-series-title">{child.title}</span>
+                    <span className="uc-youth-series-meta uc-muted uc-tabular">
+                      {[
+                        youthWindowText(child.holdStart, child.holdEnd) || child.holdTimeNote || '',
+                        child.location ?? '',
+                        youthQuotaText(child)
+                      ].filter(Boolean).join(' · ')}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <p className="uc-youth-detail-note uc-muted">
+            这里只查看官方详情，不会代为报名或取消；报名与取消请到青春科大官网办理。
+          </p>
+        </>
+      ) : null}
     </MdDialog>
   );
 }

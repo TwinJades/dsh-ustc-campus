@@ -914,7 +914,8 @@ function registerTools(server) {
           materials: null
         };
         if (effectiveScope !== 'materials') {
-          const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit });
+          const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit,
+            recordSearch: Boolean(keyword), searchChannel: 'chat' });
           if (hostReply.ok && hostReply.value && Array.isArray(hostReply.value.items)) {
             result.feed = {
               items: hostReply.value.items.map(feedItem),
@@ -922,14 +923,17 @@ function registerTools(server) {
               offset: hostReply.value.offset,
               nextOffset: hostReply.value.nextOffset,
               truncated: hostReply.value.truncated,
-              sources: hostReply.value.sources
+              sources: hostReply.value.sources,
+              availableSources: hostReply.value.availableSources ?? hostReply.value.sources
             };
           } else {
             const store = getCampus();
-            let feed = store.queryFeed({ source, category, intent, keyword, sort, interests });
+            let feed = store.queryFeed({ source, category, intent, keyword, sort, interests,
+              recordSearch: Boolean(keyword), searchChannel: 'chat' });
             if (feed.sources.every(entry => entry.fetchedAt == null)) {
               await store.refresh();
-              feed = store.queryFeed({ source, category, intent, keyword, sort, interests });
+              feed = store.queryFeed({ source, category, intent, keyword, sort, interests,
+                recordSearch: Boolean(keyword), searchChannel: 'chat' });
             }
             const from = Math.min(feed.items.length, Math.max(0, Math.trunc(offset)));
             const items = feed.items.slice(from, from + limit).map(feedItem);
@@ -939,7 +943,8 @@ function registerTools(server) {
               offset: from,
               nextOffset: from + items.length < feed.items.length ? from + items.length : null,
               truncated: from + items.length < feed.items.length,
-              sources: feed.sources
+              sources: feed.sources,
+              availableSources: feed.availableSources ?? feed.sources
             };
           }
         }
@@ -1005,20 +1010,18 @@ function registerTools(server) {
       {
         title: '校园资讯推荐偏好与反馈',
         description:
-          '记录对校园资讯的反馈（like/dislike/open/屏蔽或恢复来源或话题/设置兴趣词/重置）或查看当前学到的推荐偏好画像（action: profile）。',
+          '记录对校园资讯的反馈（like/dislike/open/屏蔽或恢复来源或话题）或查看当前学到的推荐偏好画像（action: profile）。',
         inputSchema: {
           action: z.enum([
             'like', 'dislike', 'open', 'impression',
             'mute_source', 'unmute_source',
-            'mute_topic', 'unmute_topic',
-            'set_interests', 'reset', 'profile'
+            'mute_topic', 'unmute_topic', 'profile'
           ]).describe('操作类型'),
           itemId: z.string().max(200).optional().describe('资讯 ID（用于 like/dislike/open）'),
           itemIds: z.array(z.string().max(200)).max(30).optional().describe('批量曝光 ID（用于 impression）'),
           dwellMs: z.number().int().min(0).max(3_600_000).optional().describe('阅读停留毫秒数（可选）'),
           source: z.string().max(80).optional().describe('来源 ID（用于 mute_source/unmute_source）'),
-          topic: z.enum(TOPIC_IDS).optional().describe('话题 ID（用于 mute_topic/unmute_topic）'),
-          interests: z.array(z.string().max(64)).max(24).optional().describe('固定兴趣关键词列表（用于 set_interests）')
+          topic: z.enum(TOPIC_IDS).optional().describe('话题 ID（用于 mute_topic/unmute_topic）')
         },
         annotations: {
           readOnlyHint: false,
@@ -1038,6 +1041,42 @@ function registerTools(server) {
         return textResult(getCampus().recordFeedFeedback(args));
       }
     );
+
+    if (process.env.CAMPUS_MCP_FEED_TUNE === '1') {
+    server.registerTool(
+      'campus_tune_feed_topic',
+      {
+        title: '单话题推荐微调',
+        description:
+          '按用户明确表达调整一个可读话题的推荐方向：话题 × 多推／少推 × 轻／中／重。轻档用于主动查找或表达可辨认兴趣，中档用于针对某条推荐明确表示有用或不感兴趣，重档只用于用户明确说「以后多推／少推」某类；宿主不能核实本人明确指令时，重档会被拒绝，不要依靠模型自报。返回改了哪项、依据来源与撤销编号；可用 action: undo 加 adjustmentId 撤销。不接受任意权重或整表替换。',
+        inputSchema: {
+          action: z.enum(['adjust', 'undo']).optional().describe('调整（默认）或撤销'),
+          topic: z.enum(TOPIC_IDS).optional().describe('可读话题 ID（调整时必填）'),
+          direction: z.enum(['more', 'less']).optional().describe('多推或少推（调整时必填）'),
+          strength: z.enum(['light', 'medium', 'heavy']).optional().describe('轻、中或重（调整时必填；重档需要宿主核实本人明确指令）'),
+          adjustmentId: z.string().uuid().optional().describe('要撤销的调整编号（action: undo 时必填）')
+        },
+        annotations: {
+          readOnlyHint: false,
+          openWorldHint: false,
+          idempotentHint: false
+        }
+      },
+      async (args = {}) => {
+        if (args.action === 'undo') {
+          const reply = await requestHost('feed-tune', { action: 'undo', adjustmentId: args.adjustmentId });
+          if (reply.ok && reply.value) return textResult(reply.value);
+          if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+          return textResult(getCampus().undoFeedTopicAdjustment({ adjustmentId: args.adjustmentId }));
+        }
+        const payload = { action: 'adjust', topic: args.topic, direction: args.direction, strength: args.strength };
+        const reply = await requestHost('feed-tune', payload);
+        if (reply.ok && reply.value) return textResult(reply.value);
+        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+        return textResult(getCampus().tuneFeedTopic(payload, { verifiedInstruction: false }));
+      }
+    );
+    }
 
     server.registerTool(
       'campus_custom_feeds',

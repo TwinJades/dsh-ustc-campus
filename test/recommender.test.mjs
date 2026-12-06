@@ -315,3 +315,166 @@ test('tokenizer and context builder handle empty/mixed strings safely', () => {
   assert.equal(ctx.hasCourseContext, true);
   assert.ok(ctx.topicWeights.get('ai_cs') > 0);
 });
+
+test('10. profile and reasons use readable topics instead of raw tokenizer fragments', () => {
+  const store = makeMemoryStore();
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => NOW });
+  const music = makeItem('music1', 'lug', '古琴专场音乐会', { date: '2026-12-05', start: NOW + 2 * DAY });
+  const chem = makeItem('chem1', 'news-research', '有机催化反应机理取得新进展');
+
+  rec.recordFeedback({ action: 'like', itemId: music.id, item: music }, { getSourceMeta });
+  const profile = rec.getProfile();
+  const topic = profile.topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(topic, 'activity topic should be shown');
+  assert.equal(topic.label, '社团文化与二课活动');
+  assert.ok(topic.sourceLabels.includes('资讯反馈'));
+  assert.ok(profile.topics.every((entry) => typeof entry.label === 'string' && entry.label.length >= 4));
+
+  const ranked = rec.rank([chem, music], { nowMs: NOW, getSourceMeta });
+  const musicRanked = ranked.find((entry) => entry.id === music.id);
+  assert.match(musicRanked.reason, /社团文化与二课活动/);
+  assert.doesNotMatch(musicRanked.reason, /古琴|乐会|动中/);
+});
+
+test('11. explicit search is weak, deduplicated and stores no query text', () => {
+  const store = makeMemoryStore();
+  let nowMs = NOW;
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => nowMs });
+
+  const first = rec.recordSearch({ keyword: '音乐会', channel: 'chat' });
+  const second = rec.recordSearch({ keyword: '音乐会', channel: 'feed' });
+  assert.equal(first.status, 'recorded');
+  assert.equal(second.status, 'deduped');
+  assert.equal(second.topics[0].topic, 'activity_club');
+  assert.equal(JSON.stringify(store.map.get('recommender')).includes('音乐会'), false);
+
+  const profile = rec.getProfile();
+  const topic = profile.topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(topic.searchWeight > 0);
+  assert.ok(topic.sourceLabels.includes('对话反馈'));
+
+  const music = makeItem('music1', 'lug', '古琴专场音乐会', { date: '2026-12-05', start: NOW + 2 * DAY });
+  const other = makeItem('music2', 'lug', '开源技术分享会', { date: '2026-12-06', start: NOW + 3 * DAY });
+  const ranked = rec.rank([other, music], { nowMs, getSourceMeta });
+  assert.match(ranked.find((entry) => entry.id === music.id).reason, /最近搜索过/);
+
+  nowMs += 30 * DAY;
+  const later = rec.getProfile().topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(!later || later.searchWeight < 0.01, 'search evidence must fade quickly');
+});
+
+test('12. confirmed registration snapshots are account-scoped, series-deduped and cancellable', () => {
+  const store = makeMemoryStore();
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => NOW });
+  const items = [
+    { itemId: '101', title: '古琴专场音乐会（第一场）', start: NOW + 2 * DAY, seriesKey: 'series-music' },
+    { itemId: '102', title: '古琴专场音乐会（第二场）', start: NOW + 3 * DAY, seriesKey: 'series-music' }
+  ];
+  rec.setAccountKey('account-a');
+  rec.syncRegistrationSnapshot({ accountKey: 'account-a', items, complete: true, readAt: NOW });
+  let profile = rec.getProfile();
+  assert.equal(profile.registeredActivities, 2);
+  const registered = profile.topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(registered.sourceLabels.includes('已报名二课'));
+
+  // An incomplete read adds but never removes.
+  rec.syncRegistrationSnapshot({ accountKey: 'account-a', items: [], complete: false, readAt: NOW });
+  assert.equal(rec.getProfile().registeredActivities, 2);
+
+  // An authoritative complete read removes only the missing registration.
+  rec.syncRegistrationSnapshot({ accountKey: 'account-a', items: [items[1]], complete: true, readAt: NOW });
+  assert.equal(rec.getProfile().registeredActivities, 1);
+
+  const music = makeItem('music1', 'lug', '古琴专场音乐会', { date: '2026-12-05', start: NOW + 2 * DAY });
+  const other = makeItem('other1', 'lug', '开源技术分享会', { date: '2026-12-06', start: NOW + 3 * DAY });
+  const ranked = rec.rank([other, music], { nowMs: NOW, getSourceMeta });
+  assert.match(ranked.find((entry) => entry.id === music.id).reason, /已报名相关二课/);
+
+  const cancelAt = NOW + 10 * 60_000;
+  const canceled = rec.cancelRegistration({ accountKey: 'account-a', itemId: '102', verifiedAt: cancelAt });
+  assert.equal(canceled.status, 'canceled');
+  assert.equal(rec.getProfile().registeredActivities, 0);
+
+  // An in-flight read that started before the cancellation must not re-add it.
+  rec.syncRegistrationSnapshot({
+    accountKey: 'account-a', items: [items[1]], complete: true, readAt: NOW + 60_000
+  });
+  assert.equal(rec.getProfile().registeredActivities, 0);
+
+  // A newer authoritative read means the owner re-enrolled.
+  rec.syncRegistrationSnapshot({
+    accountKey: 'account-a', items: [items[1]], complete: true, readAt: cancelAt + 60_000
+  });
+  assert.equal(rec.getProfile().registeredActivities, 1);
+
+  // A repeated status read for the old cancellation must not clear the newer enrollment.
+  const repeated = rec.cancelRegistration({ accountKey: 'account-a', itemId: '102', verifiedAt: cancelAt });
+  assert.equal(repeated.status, 'newer-enrollment');
+  assert.equal(rec.getProfile().registeredActivities, 1);
+
+  rec.setAccountKey('account-b');
+  assert.equal(rec.getProfile().registeredActivities, 0);
+  const stale = rec.cancelRegistration({ accountKey: 'account-a', itemId: '102' });
+  assert.equal(stale.status, 'stale');
+  const staleSnapshot = rec.syncRegistrationSnapshot({
+    accountKey: 'account-a', items, complete: true, readAt: NOW
+  });
+  assert.equal(staleSnapshot.status, 'stale');
+  assert.equal(rec.getProfile().registeredActivities, 0);
+});
+
+test('13. topic tuning enforces strength boundaries, dedup, undo and manual priority', () => {
+  const store = makeMemoryStore();
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => NOW });
+
+  const forbidden = rec.tuneTopic({ topic: 'activity_club', direction: 'more', strength: 'heavy' });
+  assert.equal(forbidden.status, 'forbidden');
+  assert.equal(rec.getProfile().topicAdjustments.length, 0);
+
+  const light = rec.tuneTopic({ topic: 'activity_club', direction: 'more', strength: 'light' });
+  assert.equal(light.status, 'adjusted');
+  const upgraded = rec.tuneTopic({ topic: 'activity_club', direction: 'more', strength: 'medium' });
+  assert.equal(upgraded.status, 'adjusted');
+  assert.equal(upgraded.upgraded, true);
+  const duplicate = rec.tuneTopic({ topic: 'activity_club', direction: 'more', strength: 'medium' });
+  assert.equal(duplicate.status, 'deduped', 'same topic+direction+source must not accumulate');
+
+  const hostVerified = rec.tuneTopic(
+    { topic: 'activity_club', direction: 'more', strength: 'heavy' },
+    { verifiedInstruction: true }
+  );
+  assert.equal(hostVerified.status, 'adjusted');
+  assert.equal(hostVerified.upgraded, true);
+
+  const desktop = rec.tuneTopic({ topic: 'activity_club', direction: 'more', strength: 'heavy', source: 'desktop' });
+  assert.equal(desktop.status, 'adjusted');
+  let profile = rec.getProfile();
+  const tuned = profile.topics.find((entry) => entry.id === 'activity_club');
+  assert.ok(tuned.sourceLabels.includes('对话反馈'));
+  assert.ok(tuned.sourceLabels.includes('桌面手动'));
+  assert.ok(Math.abs(tuned.tuneWeight) <= 0.3);
+
+  rec.recordFeedback({ action: 'set_interests', interests: ['古琴'] });
+  rec.recordFeedback({ action: 'mute_topic', topic: 'activity_club' });
+  profile = rec.getProfile();
+  assert.deepEqual(profile.pinnedInterests, ['古琴']);
+  assert.ok(profile.mutedTopics.includes('activity_club'));
+  const mutedRank = rec.rank([makeItem('music1', 'lug', '古琴专场音乐会', { start: NOW + 2 * DAY })], {
+    nowMs: NOW,
+    getSourceMeta
+  });
+  assert.equal(mutedRank.length, 0, 'automatic tuning must not unmute a muted topic');
+
+  rec.recordFeedback({ action: 'unmute_topic', topic: 'activity_club' });
+  const ranked = rec.rank([makeItem('music1', 'lug', '古琴专场音乐会', { start: NOW + 2 * DAY })], {
+    nowMs: NOW,
+    getSourceMeta
+  });
+  assert.match(ranked[0].reason, /希望多推/);
+
+  const undone = rec.undoTopicAdjustment({ adjustmentId: light.undoId });
+  assert.equal(undone.status, 'undone');
+  assert.equal(rec.getProfile().topicAdjustments.some((entry) => entry.id === light.undoId), false);
+  const missing = rec.undoTopicAdjustment({ adjustmentId: light.undoId });
+  assert.equal(missing.status, 'not-found');
+});

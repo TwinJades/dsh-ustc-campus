@@ -4,6 +4,7 @@ import { parseLocalResultLink } from '../result-links.mjs';
 import {
   campusApi,
   dispatchCampusResult,
+  getThemePalette,
   getResolvedTheme,
   KIND_LABELS,
   shClock,
@@ -125,10 +126,14 @@ class ToolCardBoundary extends Component {
 function CardShell({ icon, title, subtitle, badge, action, loading = false, rawPayload, children }) {
   const [expanded, setExpanded] = useState(false);
   const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
+  const [palette, setPalette] = useState(getThemePalette);
 
   useEffect(() => {
     ensureCampusStyles();
-    return subscribeTheme(() => setResolvedTheme(getResolvedTheme()));
+    return subscribeTheme(() => {
+      setResolvedTheme(getResolvedTheme());
+      setPalette(getThemePalette());
+    });
   }, []);
 
   const rawDisplay = useMemo(() => {
@@ -140,7 +145,7 @@ function CardShell({ icon, title, subtitle, badge, action, loading = false, rawP
   }, [expanded, rawPayload]);
 
   return (
-    <div className="uc-card-root" data-uc-theme={resolvedTheme}>
+    <div className="uc-card-root" data-uc-theme={resolvedTheme} data-uc-palette={palette}>
       <div className="uc-tool-card">
         <div className="uc-tool-card-header">
           <div className="uc-tool-card-title-row">

@@ -1,5 +1,8 @@
 import { load } from 'cheerio';
 import { sanitizeText } from './public-fetch.mjs';
+import {
+  FOUR_HISTORY_CODES, catalogKind, fourHistoryCandidates, frozenFourHistoryCandidates, readCourseCatalog
+} from './course-catalog.mjs';
 
 export const PERSONAL_PLAN_URL = 'https://jw.ustc.edu.cn/for-std/program';
 const ORIGIN = 'https://jw.ustc.edu.cn';
@@ -389,7 +392,298 @@ function attachProgress(modules, grades) {
   for (const module of modules) summarize(module, null);
 }
 
-export function createTrainingPlan({ withSchoolContext, readGrades, readSelectedCourses, currentEpoch }) {
+const freeElectiveFloor = year => {
+  const value = Number(year);
+  if (!Number.isInteger(value)) return null;
+  // 2024 本科学习指南 p.006: 16; 2025/2026 guides: 13.
+  if (value === 2024) return 16;
+  if (value === 2025 || value === 2026) return 13;
+  return null;
+};
+
+function hasAnyCourses(module) {
+  return module.courses.length > 0 || module.children.some(hasAnyCourses);
+}
+
+function hasFourHistoryModule(modules) {
+  return modules.some(module => /四史/.test(module.name) || /四史/.test(module.note)
+    || hasFourHistoryModule(module.children));
+}
+
+// 教字〔2024〕19号 (effective 2024级) requires at least one of the four
+// histories.  The official 2024/2025 execution plans state that requirement but
+// list no candidates; a plan that already names its choices is left untouched.
+function fourHistoryNeedsCandidates(module) {
+  if (module.external || hasAnyCourses(module)) return false;
+  if (!/四史/.test(module.name) && !/四史/.test(module.note)) return false;
+  return Boolean(positive(module.requiredCredits) || positive(module.requiredCourseCount)
+    || positive(module.requiredSubmoduleCount));
+}
+
+function collectFourHistoryModules(modules, rows = []) {
+  for (const module of modules) {
+    if (fourHistoryNeedsCandidates(module)) rows.push(module);
+    collectFourHistoryModules(module.children, rows);
+  }
+  return rows;
+}
+
+function supplementFourHistory(modules, year, catalog) {
+  const cohort = Number(year);
+  if (!(cohort >= 2024)) return false;
+  const targets = collectFourHistoryModules(modules);
+  if (!targets.length) return false;
+  // Live catalog first.  The frozen exact-code list is only a transient
+  // fallback for the official 2024/2025 plans, which state the requirement
+  // without listing candidates.
+  const live = catalog ? fourHistoryCandidates(catalog) : [];
+  const frozen = cohort === 2024 || cohort === 2025 ? frozenFourHistoryCandidates() : [];
+  const candidates = live.length ? live : catalog ? [] : frozen;
+  if (!candidates.length) return false;
+  for (const module of targets) {
+    const present = new Set(module.courses.map(course => codeKey(course.code)));
+    for (const candidate of candidates) {
+      const key = codeKey(candidate.code);
+      if (!key || present.has(key)) continue;
+      present.add(key);
+      module.courses.push({ code: candidate.code, name: candidate.name,
+        credits: numeric(candidate.credits), required: false, terms: [], official: true });
+    }
+    module.officialCandidates = live.length ? 'catalog' : 'frozen';
+  }
+  return true;
+}
+
+function collectRequirementCodes(modules, inherited = false, codes = new Set()) {
+  for (const module of modules) {
+    const required = inherited || Boolean(positive(module.requiredCredits)
+      || positive(module.requiredCourseCount) || positive(module.requiredSubmoduleCount));
+    if (required) {
+      for (const course of module.courses) {
+        const key = codeKey(course.code);
+        if (key) codes.add(key);
+      }
+    }
+    collectRequirementCodes(module.children, required, codes);
+  }
+  return codes;
+}
+
+function collectMatchedCodes(module, codes = []) {
+  for (const course of module.courses) {
+    const key = codeKey(course.code);
+    if (key && course.match === 'matched' && !codes.includes(key)) codes.push(key);
+  }
+  for (const child of module.children) collectMatchedCodes(child, codes);
+  return codes;
+}
+
+function hasRequirement(module) {
+  return Boolean(positive(module.requiredCredits) || positive(module.requiredCourseCount)
+    || positive(module.requiredSubmoduleCount));
+}
+
+function collectRequirementRoots(modules, rows = []) {
+  for (const module of modules) {
+    if (hasRequirement(module)) rows.push(module);
+    else collectRequirementRoots(module.children, rows);
+  }
+  return rows;
+}
+
+function hasRequirementDescendant(module) {
+  return module.children.some(child => hasRequirement(child) || hasRequirementDescendant(child));
+}
+
+function collectRequirementLeaves(module, rows = []) {
+  if (hasRequirement(module) && !hasRequirementDescendant(module)) {
+    rows.push(module);
+    return rows;
+  }
+  for (const child of module.children) collectRequirementLeaves(child, rows);
+  return rows;
+}
+
+function requirementTreeMet(module) {
+  if (hasRequirement(module) && module.progress?.state !== 'met') return false;
+  return module.children.every(requirementTreeMet);
+}
+
+// A course attributed to a requirement-bearing module is never offered as a
+// free elective, even while that requirement is still open.  A top-level
+// requirement tree contributes surplus only when every requirement inside it
+// is met; leaf surplus is then the part not consumed by the leaf's own rule.
+// Shared codes are allocated once, and a met tree still contributes its known
+// surplus while another tree stays uncertain.
+function moduleExcess(modules, creditsByCode) {
+  const allocated = new Set();
+  let excess = 0;
+  let settled = true;
+  for (const root of collectRequirementRoots(modules)) {
+    const rootCodes = collectMatchedCodes(root);
+    if (!requirementTreeMet(root)) {
+      for (const key of rootCodes) allocated.add(key);
+      settled = false;
+      continue;
+    }
+    for (const leaf of collectRequirementLeaves(root)) {
+      let raw = 0;
+      let rawKnown = true;
+      for (const key of collectMatchedCodes(leaf)) {
+        if (allocated.has(key)) continue;
+        allocated.add(key);
+        const credits = creditsByCode.get(key);
+        if (credits == null) rawKnown = false;
+        else raw += credits;
+      }
+      const used = leaf.progress?.credits;
+      if (rawKnown && used != null) excess += Math.max(0, raw - used);
+      else settled = false;
+    }
+    // Root-level or optional-child credits are intentionally not claimed:
+    // without a leaf rule they cannot be proven unconsumed.
+    for (const key of rootCodes) allocated.add(key);
+  }
+  return { credits: Math.round(excess * 100) / 100, settled };
+}
+
+function planFreeElectiveRequirement(modules) {
+  for (const module of modules) {
+    if (/自由选修/.test(module.name) && positive(module.requiredCredits)) return positive(module.requiredCredits);
+    const child = planFreeElectiveRequirement(module.children);
+    if (child != null) return child;
+  }
+  return null;
+}
+
+function unavailableFreeElectives() {
+  return { state: 'unavailable', verifiedCredits: null, unlistedCredits: null,
+    excessCredits: null, requiredCredits: null, pendingCount: 0, courses: [], message: null };
+}
+
+// Allocate every explicit requirement first, then count what is left.  Plan
+// courses are official undergraduate courses; a course outside the plan needs a
+// positive catalog classification before any credit is claimed.
+function attachFreeElectives({ modules, grades, catalog, year }) {
+  const complete = grades?.complete === true;
+  const listed = collectRequirementCodes(modules);
+  const fourHistory = hasFourHistoryModule(modules);
+  const planCredits = collectPlanCredits(modules);
+  const gradeCredits = collectPassedCredits(grades);
+  const creditsByCode = new Map();
+  for (const key of new Set([...planCredits.keys(), ...gradeCredits.keys()])) {
+    const credits = passedCourseCredits(key, planCredits, gradeCredits);
+    if (credits != null) creditsByCode.set(key, credits);
+  }
+  const allocation = moduleExcess(modules, creditsByCode);
+  const excess = allocation.credits;
+  const settled = allocation.settled;
+  const rows = new Map();
+
+  for (const row of Array.isArray(grades?.grades) ? grades.grades : []) {
+    const code = text(row?.courseCode, 64);
+    const key = codeKey(code);
+    if (!key) continue;
+    let item = rows.get(key);
+    if (!item) {
+      item = { code, name: text(row?.courseName, 160), credits: null, creditUnknown: false,
+        creditConflict: false, visible: false, passed: false, hidden: false };
+      rows.set(key, item);
+    }
+    if (!item.name) item.name = text(row?.courseName, 160);
+    if (row?.visible !== true) { item.hidden = true; continue; }
+    item.visible = true;
+    if (row?.passed !== true) continue;
+    item.passed = true;
+    const credits = numeric(row.credits);
+    if (credits == null) { if (item.credits == null) item.creditUnknown = true; continue; }
+    if (item.credits == null) { item.credits = credits; item.creditUnknown = false; }
+    else if (item.credits !== credits) item.creditConflict = true;
+  }
+
+  const courses = [];
+  let unlisted = 0;
+  let pending = 0;
+  let catalogMissing = false;
+  for (const [key, row] of rows) {
+    if (!row.passed) {
+      if (row.hidden) { pending += 1; courses.push({ code: row.code, name: row.name, credits: null,
+        status: 'pending', reason: '成绩未公开' }); }
+      continue;
+    }
+    if (!row.visible) {
+      pending += 1;
+      courses.push({ code: row.code, name: row.name, credits: null, status: 'pending', reason: '成绩未公开' });
+      continue;
+    }
+    if (row.creditUnknown || row.creditConflict) {
+      pending += 1;
+      courses.push({ code: row.code, name: row.name, credits: null, status: 'pending',
+        reason: row.creditConflict ? '成绩单学分不一致' : '学分未知' });
+      continue;
+    }
+    if (listed.has(key)) continue;
+    const entry = catalog?.get(key);
+    if (!catalog) {
+      catalogMissing = true;
+      pending += 1;
+      courses.push({ code: row.code, name: row.name, credits: row.credits, status: 'pending',
+        reason: '课程目录暂不可用' });
+      continue;
+    }
+    if (!entry) {
+      pending += 1;
+      courses.push({ code: row.code, name: row.name, credits: row.credits, status: 'pending',
+        reason: '课程目录未查到' });
+      continue;
+    }
+    const kind = catalogKind(entry);
+    if (kind === 'graduate') {
+      courses.push({ code: row.code, name: row.name || entry.name, credits: row.credits,
+        status: 'excluded', reason: '研究生课程，不计入本科毕业学分' });
+      continue;
+    }
+    if (kind === 'unknown') {
+      pending += 1;
+      courses.push({ code: row.code, name: row.name || entry.name, credits: row.credits,
+        status: 'pending', reason: '课程属性待核对' });
+      continue;
+    }
+    if (fourHistory && entry.classify === '四史') {
+      pending += 1;
+      courses.push({ code: row.code, name: row.name || entry.name, credits: row.credits,
+        status: 'pending', reason: '四史课程，需按本人方案核对' });
+      continue;
+    }
+    unlisted = Math.round((unlisted + row.credits) * 100) / 100;
+    courses.push({ code: row.code, name: row.name || entry.name, credits: row.credits,
+      status: 'eligible', reason: null });
+  }
+
+  let verified = null;
+  if (excess != null) verified = Math.round((unlisted + excess) * 100) / 100;
+  else if (unlisted > 0) verified = unlisted;
+
+  let state;
+  if (verified == null) state = 'unknown';
+  else if (!complete || pending > 0 || excess == null || !settled) state = 'partial';
+  else state = 'ok';
+
+  const message = catalogMissing
+    ? '课程目录暂不可用，成绩单中未列入方案的课程暂不认定。'
+    : !complete ? '成绩单未完整返回，以下已核实学分可能不是最终结果。'
+      : pending > 0 ? '部分课程缺少官方属性或学分，未计入已核实学分。'
+        : !settled ? '仍有培养模块未完成，模块超出部分尚未认定。' : null;
+
+  const requiredCredits = planFreeElectiveRequirement(modules) ?? freeElectiveFloor(year);
+  courses.sort((a, b) => (a.status === b.status ? (a.code < b.code ? -1 : a.code > b.code ? 1 : 0)
+    : a.status.localeCompare(b.status)));
+  return { state, verifiedCredits: verified, unlistedCredits: unlisted, excessCredits: excess,
+    requiredCredits, pendingCount: pending, courses, message };
+}
+
+export function createTrainingPlan({ withSchoolContext, readGrades, readSelectedCourses, currentEpoch,
+  readCourseCatalog: readCatalog = readCourseCatalog }) {
   return {
     async read() {
       const epoch = currentEpoch();
@@ -409,13 +703,31 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
       ]);
       if (changed()) return disconnected;
       const comparable = grades?.trainTypeId === 1 && Array.isArray(grades.grades) && grades.detailsOmitted !== true;
+      let catalog = null;
+      let freeElectives = unavailableFreeElectives();
       if (comparable) {
+        const planCodes = collectRequirementCodes(plan.modules);
+        const codes = new Set();
+        if (Number(plan.year) >= 2024 && collectFourHistoryModules(plan.modules).length) {
+          for (const code of FOUR_HISTORY_CODES) codes.add(code);
+        }
+        for (const row of grades.grades) {
+          if (row?.visible !== true || row?.passed !== true) continue;
+          const key = codeKey(row.courseCode);
+          if (key && !planCodes.has(key)) codes.add(row.courseCode);
+        }
+        if (codes.size) {
+          try { catalog = await readCatalog([...codes]); } catch { catalog = null; }
+        }
+        if (changed()) return disconnected;
+        supplementFourHistory(plan.modules, plan.year, catalog);
         matchCourses(plan.modules, grades, selection);
         attachProgress(plan.modules, grades);
+        freeElectives = attachFreeElectives({ modules: plan.modules, grades, catalog, year: plan.year });
       } else {
         markProgressUnavailable(plan.modules);
       }
-      return { state: 'ok', ...plan, progress: {
+      return { state: 'ok', ...plan, freeElectives, progress: {
         state: comparable ? 'ok' : 'unavailable', passedCredits: comparable ? numeric(grades.overview?.passedCredits) : null
       } };
     }
