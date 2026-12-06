@@ -1,0 +1,64 @@
+# 实现导航
+
+[用户可见行为和限制](campus-capabilities.md)不在这里重复。本页用于从任务定位代码和测试。测试列中的文件都位于 `test/`，命令见[开发说明](development.md#本地开发与验证)。
+
+[插件清单](../package.json)和 [Cordis patch](../cordis.patch.yml) 装配 Host、原生工具、MCP 桥以及桌面 bundle。桌面通过 [客户端 API](../src/client/api.mjs) 请求 [Host](../src/host.mjs) 的 `/api/ustc-campus`；对话工具的路径见[下文](#对话工具与确认)。
+
+## 桌面与日程
+
+| 改什么 | 从哪里读 | 定向测试 |
+| --- | --- | --- |
+| 宿主槽位、侧栏、工作台导航、主题、共用组件 | [client.mjs](../src/client.mjs) 注册主区、侧栏和工具卡；[CampusApp.jsx](../src/client/CampusApp.jsx) 组装页面；[api.mjs](../src/client/api.mjs) 管主题偏好，[material.mjs](../src/material.mjs) 管样式，[ui.jsx](../src/client/ui.jsx) 管共用组件 | `client-v2.test.mjs`（先构建）、`theme.test.mjs` |
+| 周历叠课、重叠时段、截止点 | [AgendaView.jsx](../src/client/AgendaView.jsx) 渲染，[week-layout.mjs](../src/week-layout.mjs) 计算布局；自动同步的数据由 [account-data.mjs](../src/account-data.mjs) 汇集 | `week-layout.test.mjs`、`owner-cache.test.mjs` |
+| ICS 导入、本地待办／便笺、隐藏与恢复 | [AgendaView.jsx](../src/client/AgendaView.jsx) → [state.mjs](../src/state.mjs) → [calendar.mjs](../src/calendar.mjs) / [local-items.mjs](../src/local-items.mjs) | `calendar.test.mjs`、`state.test.mjs`、`local-items.test.mjs`；影响对话时加 `mcp.test.mjs` |
+| 未登录演示 | [demo-agenda.mjs](../src/demo-agenda.mjs) 按所看的北京时间周生成合成条目，[host.mjs](../src/host.mjs) 决定能否导入或显示。仅存导入开关，不写入本地事项或个人快照 | `demo-agenda.test.mjs`、`week-layout.test.mjs` |
+| 资讯页、校务页、对话卡片、打开复查链接 | [FeedView.jsx](../src/client/FeedView.jsx)、[ServicesView.jsx](../src/client/ServicesView.jsx)、[ToolCards.jsx](../src/client/ToolCards.jsx)、[DeepLinkDialogs.jsx](../src/client/DeepLinkDialogs.jsx)、[result-links.mjs](../src/result-links.mjs) | `client-v2.test.mjs`（先构建）；按下面的业务入口补测 |
+
+## 账号与数据
+
+- **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 Windows 凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
+- **个人快照与后台同步**：[account-data.mjs](../src/account-data.mjs) 和 [snapshot-cache.mjs](../src/snapshot-cache.mjs) 管个人缓存。退出或换号时，Host 撤销旧账号的在途任务和确认，再清理个人缓存；测试须覆盖旧请求晚到时不能把数据写回来。对应 `owner-cache.test.mjs`。
+- **本地日程和公开缓存**：[state.mjs](../src/state.mjs) 管导入日历、用户事项、收藏和资讯偏好；班车使用 [campus-transit.mjs](../src/campus-transit.mjs) 的独立公开缓存。不要把本地用户事项或公开班车缓存划入退出学校账号时清理的个人快照。对应 `state.test.mjs`、`local-items.test.mjs`、`owner-cache.test.mjs` 和 `campus-transit.test.mjs`。
+
+### 桌面 API 约定
+
+| 操作 | 改动时要保留的契约 |
+| --- | --- |
+| `agenda` | 已有个人快照时先切片返回，按需后台刷新；显式 `refresh: true` 或无快照需要回源时可以等待上游。`stale`、`syncing` 用于界面同步状态，`cachedAt` 是该账号**课表**快照时间，不代表考试、二课、作业和预约全部刷新。 |
+| `demo-agenda` | 仅在无已验证账号所有权、明确未登录时接受 `enabled`。`agenda` 以真实账号状态决定 `demoAvailable` 和 `demoActive`；登录、续期或有本人快照时均不得混入示例。示例只读，`agenda-local` 不返回示例，MCP 仅在未登录且显式 `includeDemo` 时返回。 |
+| `feed` / `refresh` | 桌面的 `feed` 只查询缓存；网络刷新走 `refresh`。`page` / `pageSize` 在筛选、去重和排序之后切片，返回 `total`、`totalPages` 等分页字段。MCP 的 `campus_public_search` 另用 `offset` / `limit`，公开源冷启动时可以刷新。 |
+| `campus-shuttle` | 桌面按日期自动选表，可手动覆盖；`autoScheduleType` 是自动判断，`dayType` 是本次实际用表，手动切换在 `dayBasis` 标记为 `manual_override`，标签读 `dayBadge`。MCP 不指定表型时可返回两套，不应擅自认定某套为当天运行。 |
+
+## 对话工具与确认
+
+1. [mcp.mjs](../src/mcp.mjs) 注册 stdio 工具；[mcp-host.mjs](../src/mcp-host.mjs) 通过本地 IPC 将明确列出的操作交给 Host。MCP 子进程的公开数据目录与 Host 分开，不访问学校浏览器或 Windows 凭据。不要把登录凭据、Cookie 或原始上游响应送进工具结果。
+2. 查询和本地日程修改直接执行；西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起 DSH 主对话确认。**Blackboard 有两条路径**：用户明确指定完整本机路径时走 `bb_submit_assignment`；手动选附件时先准备、在校园页核对并冻结附件，再用 `campus_submit_bb` 确认提交。
+3. 写入结果应区分已核实、待核实和未提交；保留官方复查入口或可定位的本地深链。待核实时查状态，不自动重发写请求。校方写入、核实和本地同步是不同步骤。
+4. 改工具名、参数、结果或注册条件时，沿 `mcp.mjs` → `mcp-host.mjs` → `host.mjs` 查调用链；有原生确认的再查 `tools.mjs`，有对话卡的再查 `client.mjs` 和 `ToolCards.jsx`。用 `mcp.test.mjs` 验证 stdio 行为，再按业务补测；改卡片时加 `client-v2.test.mjs` 和实际桌面验收。
+
+### 对话工具索引
+
+以 [MCP `registerTools`](../src/mcp.mjs) 和 [原生工具 `apply`](../src/tools.mjs) 的参数与结果为准。宿主按服务能力启用部分工具，原生确认依赖 `userQuestions`。
+
+| 模块 | MCP 工具 | DSH 原生工具 |
+| --- | --- | --- |
+| 教务 | `school_timetable_status`、`school_timetable`、`school_grade_terms`、`school_grades`、`school_exams` | — |
+| 本地日程 | `calendar_list`、`calendar_edit` | `campus_save_event` |
+| 资讯、资料、评课 | `campus_public_search`、`course_reviews`、`campus_feed_feedback`、`campus_custom_feeds` | — |
+| 班车 | `campus_shuttle` | — |
+| 第二课堂 | `youth_list_activities`、`youth_activity_detail`、`youth_credits_attendance`、`youth_request_enroll`、`youth_request_cancel`、`youth_action_status` | `campus_submit_youth_action` |
+| 西区图书馆 | `library_space_categories`、`library_space_availability`、`library_my_reservations`、`library_request_booking`、`library_booking_status` | `campus_submit_library_booking` |
+| 高新图书馆 | `hs_library_categories`、`hs_library_availability`、`hs_library_my_reservations`、`hs_library_request_booking`、`hs_library_request_cancel`、`hs_library_booking_status` | `campus_submit_hs_library` |
+| Blackboard | `bb_list_courses`、`bb_list_assignments`、`bb_inspect_assignment`、`bb_submit_assignment`、`bb_request_submission`、`bb_submission_status` | `campus_submit_bb` |
+
+## 业务入口
+
+| 业务 | 实现入口 | 定向测试 |
+| --- | --- | --- |
+| 教务课表、考试、成绩、培养方案 | [school.mjs](../src/school.mjs)、[exams.mjs](../src/exams.mjs)、[grades.mjs](../src/grades.mjs)、[training-plan.mjs](../src/training-plan.mjs)。培养方案由 [TrainingPlanDialog.jsx](../src/client/TrainingPlanDialog.jsx) 调 Host，不注册 MCP 工具 | `school.test.mjs`、`exams.test.mjs`、`grades.test.mjs`、`training-plan.test.mjs`；同步变化加 `owner-cache.test.mjs` |
+| Blackboard | [bb.mjs](../src/bb.mjs) 读课程、作业和提交状态；[bb-actions.mjs](../src/bb-actions.mjs) 管提交；[bb-todos.mjs](../src/bb-todos.mjs) 管本地勾销状态 | `bb.test.mjs`、`owner-cache.test.mjs`；周历截止点加 `week-layout.test.mjs` |
+| 青春科大 | [youth.mjs](../src/youth.mjs) 读活动、人数和学时，[youth-actions.mjs](../src/youth-actions.mjs) 管报名和取消；资讯及周历同步经过 [account-data.mjs](../src/account-data.mjs) | `youth.test.mjs`；同步加 `owner-cache.test.mjs`、`automatic-activities.test.mjs` |
+| 西区／高新图书馆 | 西区 [library-spaces.mjs](../src/library-spaces.mjs) 查空间，[library-booking.mjs](../src/library-booking.mjs) 管预约；高新 [hs-library.mjs](../src/hs-library.mjs) 管查询、预约与取消 | `library-spaces.test.mjs`、`library-booking.test.mjs`、`hs-library.test.mjs`；预约同步加 `owner-cache.test.mjs` |
+| 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 排序，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
+| 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
+| 校园班车 | [campus-transit.mjs](../src/campus-transit.mjs) 解析时刻表、节假日与换乘 | `campus-transit.test.mjs`；工具输出变化加 `mcp.test.mjs` |

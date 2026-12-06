@@ -528,6 +528,7 @@ export function createSchool({
   let changingAccount = false;
   let autoTask = null;
   let autoWanted = false;
+  let resumeCheckedAt = -Infinity;
 
   function releaseReaderWaiters() {
     if (activeReaders === 0) {
@@ -649,6 +650,7 @@ export function createSchool({
 
   function saveConnected(result) {
     if (!Number.isInteger(result.count) || result.count < 0) return save({ state: 'unavailable', reason: 'incompatible' });
+    resumeCheckedAt = -Infinity;
     return save({
       state: 'connected',
       count: result.count,
@@ -1831,8 +1833,9 @@ export function createSchool({
         if (result.kind === 'connected') {
           retainContext(context);
           verifyContext = null;
+          const saved = saveConnected(result);
           context = null;
-          return saveConnected(result);
+          return saved;
         }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           const saved = saveNotConnected(result.kind === 'expired');
@@ -2083,7 +2086,17 @@ export function createSchool({
   }
 
   async function withSchoolContext(operation, { refreshCas = true } = {}) {
-    if (!live && !closed && !loggingOut && record?.state === 'connected') await summary();
+    if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) {
+      // A previous owner exists but this process has no browser yet: verify the
+      // saved profile once (bounded by the same 60s backoff as agenda recovery).
+      // An account-less profile never opens a browser from this path.
+      if (verifying) {
+        await verifying;
+      } else if (record.state !== 'pending' && now() - resumeCheckedAt >= 60_000) {
+        resumeCheckedAt = now();
+        await summary();
+      }
+    }
     while (draining && !closed && !loggingOut) await draining;
     const liveRef = live;
     const disconnected = () => {

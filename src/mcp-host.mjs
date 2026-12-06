@@ -4,16 +4,8 @@
  * It registers one MCP child with the host's MCP manager and exposes a random
  * local named pipe to that child.  The pipe is an explicit operation registry:
  * every request names one known operation and carries a random capability
- * token.  There is no generic proxy.  The current operations are:
- *
- *   school-status    fixed-shape login/availability summary (no timetable)
- *   school-timetable bounded official timetable rows for exact dates
- *   calendar-list    bounded local agenda / local items
- *   calendar-edit    create, update, remove or restore a local item
- *
- * Future authorized operations (Blackboard assignments, venue booking, ...)
- * must be added to `createHostHandlers` one by one, with their own validation
- * and their own output whitelist.  Never forward arbitrary operations.
+ * token. There is no generic proxy. Register each supported operation in
+ * `createHostHandlers` with its own validation and output boundary.
  *
  * No TCP port is opened.  No student id, session token, credential or raw
  * upstream error text is ever sent over the pipe or to the model.
@@ -33,26 +25,26 @@ import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
 import { libraryPlanLink } from './result-links.mjs';
+import {
+  ITEM_KINDS,
+  MAX_COUNT,
+  MAX_HIDDEN,
+  MAX_LIST_ENTRIES,
+  MAX_LIST_NOTES,
+  MAX_TIMETABLE_ENTRIES,
+  MAX_UNSCHEDULED,
+  RANGE_LIMIT_DAYS,
+  SERVER_NAME,
+  SOURCE_URL,
+  TIMETABLE_WARNING_RE
+} from './campus-contract.mjs';
+import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 
-const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
 const IPC_CONNECTION_TIMEOUT_MS = 5_000;
 const READ_TIMEOUT_MS = 25_000;
 const BATCH_TIMEOUT_MS = 45_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
-const MAX_COUNT = 1_000_000;
-const RANGE_LIMIT_DAYS = 31;
-const MAX_TIMETABLE_ENTRIES = 1_000;
-const MAX_LIST_ENTRIES = 400;
-const MAX_UNSCHEDULED = 200;
-const MAX_HIDDEN = 100;
-const MAX_LIST_NOTES = 500;
-const MAX_WARNINGS = 12;
-const TIMETABLE_WARNING_RE = /^(?:date_mapping_missing|week_date_mapping_missing|custom_dates_not_expanded|activity_shape_unverified|no_mapped_dates_in_range)(?::\d+)?$/;
-const MAX_EPOCH = 4_102_444_800_000; // 2100-01-01T00:00:00Z
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const ITEM_KINDS = new Set(['course', 'exam', 'event', 'task', 'note']);
 const EDIT_ACTIONS = new Set(['create', 'update', 'remove', 'restore']);
 const EDIT_KEYS = [
   'action',
@@ -187,18 +179,6 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function exactDate(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!DATE_RE.test(text)) return null;
-  try {
-    localMidnight(text);
-    return text;
-  } catch {
-    return null;
-  }
-}
-
 function boundedRange(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw publicError('日期区间格式无效');
@@ -213,33 +193,9 @@ function boundedRange(raw) {
   return { from, through };
 }
 
-function clockText(raw) {
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim();
-  return TIME_RE.test(text) ? text : null;
-}
-
-function epochValue(raw) {
-  return Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_EPOCH ? raw : null;
-}
-
 function minutesOf(clock) {
   const [hour, minute] = clock.split(':').map(Number);
   return hour * 60 + minute;
-}
-
-function warningList(raw, accept = null) {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set();
-  const warnings = [];
-  for (const value of raw) {
-    const text = sanitizeText(value, 160);
-    if (!text || seen.has(text) || (accept && !accept(text))) continue;
-    seen.add(text);
-    warnings.push(text);
-    if (warnings.length >= MAX_WARNINGS) break;
-  }
-  return warnings;
 }
 
 function knownKind(raw) {
@@ -932,15 +888,6 @@ export async function createCampusPipe({ handlers } = {}) {
 }
 
 /**
- * Backward-compatible single-operation pipe used by the first status RPC.
- * New callers should use `createCampusPipe` with explicit handlers.
- */
-export async function createSchoolStatusPipe({ summary } = {}) {
-  if (typeof summary !== 'function') throw new TypeError('summary must be a function');
-  return createCampusPipe({ handlers: { 'school-status': summary } });
-}
-
-/**
  * Pick a plain Node executable for the child.  Desktop may run the Host in
  * Electron: if its bundled Node is present, use that and avoid depending on
  * the ELECTRON_RUN_AS_NODE fuse; otherwise fall back to Electron-as-Node.
@@ -984,7 +931,7 @@ export function buildMcpRegistration(pipe, dataDir) {
   };
 }
 
-export const name = 'dsh-ustc-campus-mcp';
+export const name = SERVER_NAME;
 export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouth', 'ustcYouthActions', 'ustcExams', 'ustcTransit', 'profileContext'];
 
 export async function apply(ctx) {

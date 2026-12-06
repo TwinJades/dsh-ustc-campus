@@ -29,10 +29,7 @@ import { shanghaiEpoch } from './public-fetch.mjs';
 
 export const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
 export const BB_PORTAL_PATH = '/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1';
-export const BB_STATES = Object.freeze([
-  'ready', 'executing', 'verified', 'stopped_before_write', 'uncertain'
-]);
-export const BB_PHASES = Object.freeze([
+const BB_PHASES = Object.freeze([
   'prepared', 'preflight', 'new_attempt_requested', 'materials_verified', 'submit_requested'
 ]);
 

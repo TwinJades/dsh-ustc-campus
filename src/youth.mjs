@@ -34,7 +34,6 @@ import { shanghaiEpoch } from './public-fetch.mjs';
 import { mapLimited } from './concurrency.mjs';
 
 export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
-export const YOUTH_LOGIN_URL = `${YOUTH_ORIGIN}/login`;
 export const YOUTH_SERVICE = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/`;
 export const YOUTH_ENROLLED_URL = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/myproject/HaveSign`;
 

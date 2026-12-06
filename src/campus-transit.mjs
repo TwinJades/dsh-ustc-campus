@@ -25,6 +25,7 @@
 import { load } from 'cheerio';
 import { join } from 'node:path';
 import { createSnapshotCache } from './snapshot-cache.mjs';
+import { CAMPUSES } from './campus-contract.mjs';
 
 import { errorText, fetchText, sanitizeText } from './public-fetch.mjs';
 
@@ -37,7 +38,7 @@ export const TRANSIT_SOURCE = Object.freeze({
   host: 'weixine.ustc.edu.cn',
   category: '校园班车',
   officialIndexUrl: 'https://www.ustc.edu.cn/ggfw/xxcx.htm',
-  campuses: Object.freeze(['东区', '西区', '南区', '北区', '中区', '高新园区', '先研院', '太湖路园区']),
+  campuses: CAMPUSES,
   dayTypes: Object.freeze(['workday', 'holiday']),
   timeBasis: 'origin-departure',
   coverage:
@@ -117,7 +118,6 @@ const CAMPUS_ALIASES = new Map([
 
 const GAOXIN_LINE_STOPS = new Set(['高新园区', '先研院']);
 const TAIHU_LINE_STOP = '太湖路园区';
-const CORE_CAMPUSES = new Set(['东区', '西区', '南区', '北区']);
 const MIDDLE_CAMPUS_NOTE = '中校区校内无独立班车站点（东侧经下穿隧道连东区、西侧经肥西路连西区、北侧经黄山路连北区），已按就近东区/西区站点查询。';
 
 class SourceShapeError extends Error {

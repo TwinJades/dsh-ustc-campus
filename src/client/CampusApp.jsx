@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ensureCampusStyles } from '../material.mjs';
 import {
+  CAMPUS_REPOSITORY_URL,
   campusApi,
   cycleThemePref,
   getResolvedTheme,
@@ -16,6 +17,7 @@ import { FeedView } from './FeedView.jsx';
 import {
   CalendarIcon,
   CampusCapIcon,
+  GitHubIcon,
   MonitorIcon,
   MoonIcon,
   NewspaperIcon,
@@ -177,6 +179,10 @@ export function CampusApp() {
           </div>
 
           <div className="uc-top-bar-actions">
+            <a className="uc-icon-btn" href={CAMPUS_REPOSITORY_URL} target="_blank" rel="noopener noreferrer"
+              aria-label="打开项目 GitHub 仓库（新窗口）" title="项目 GitHub 仓库">
+              <GitHubIcon />
+            </a>
             <MdIconButton
               label={themeToggleLabel(themePreference, resolvedTheme)}
               onClick={() => cycleThemePref()}

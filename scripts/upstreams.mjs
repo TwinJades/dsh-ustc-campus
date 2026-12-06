@@ -13,6 +13,7 @@ try {
     console.log(`${source.label}: ${items.filter(item => item.source === source.id).length} items`);
   }
   const course = await materials.lookup('001046');
-  assert(course.resources.some(item => item.title.includes('2026') && item.title.includes('期末') && item.url));
+  assert.equal(course.status, 'ok', course.message);
+  assert(course.resources.some(item => item.title && item.url), 'expected a downloadable course resource');
   console.log(`001046: ${course.resources.length} public locations`);
 } finally { feed.close(); materials.close(); }

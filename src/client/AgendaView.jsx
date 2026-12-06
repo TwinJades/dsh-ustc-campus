@@ -92,6 +92,7 @@ export function AgendaView({
   const [narrowPane, setNarrowPane] = useState('calendar');
   const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
   const [showCompletedTodos, setShowCompletedTodos] = useState(false);
+  const [demoBusy, setDemoBusy] = useState(false);
 
   // Dialog states
   const [detailTarget, setDetailTarget] = useState(null); // { item, date, removedView? }
@@ -108,10 +109,10 @@ export function AgendaView({
   const schoolStateHintRef = useRef(onSchoolStateHint);
   schoolStateHintRef.current = onSchoolStateHint;
 
-  const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, { silent = false } = {}) => {
+  const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, { silent = false, replace = false } = {}) => {
     const targetWeek = overrideWeek ?? week;
-    const key = String(targetWeek);
-    if (flightRef.current?.key === key && (!refresh || flightRef.current.refresh)) {
+    const key = `${accountVersion}:${targetWeek}`;
+    if (!replace && flightRef.current?.key === key && (!refresh || flightRef.current.refresh)) {
       return flightRef.current.promise;
     }
     const id = ++seqRef.current;
@@ -127,8 +128,8 @@ export function AgendaView({
     }).then((data) => {
       if (id === seqRef.current) {
         setAgenda(data);
-        if (data?.school?.state === 'pending') onWatchPending?.();
-        if (data?.school?.state) schoolStateHintRef.current?.(data.school.state);
+        if (data?.accountState === 'pending') onWatchPending?.();
+        if (data?.accountState) schoolStateHintRef.current?.(data.accountState);
       }
       return data;
     }).catch((err) => {
@@ -141,13 +142,26 @@ export function AgendaView({
     });
     flightRef.current = { key, refresh, promise };
     return promise;
-  }, [week, onWatchPending]);
+  }, [week, accountVersion, onWatchPending]);
+  const currentAgendaLoader = useRef(loadAgenda);
+  currentAgendaLoader.current = loadAgenda;
 
-  // Load when visible / week / account changes
+  // The desktop renderer can mount before the plugin's local route is ready.
   useEffect(() => {
     if (!active) return;
-    void loadAgenda(false);
-  }, [active, week, accountVersion, loadAgenda]);
+    let cancelled = false;
+    let timer;
+    let remaining = 3;
+    const load = async () => {
+      if (await loadAgenda(false) || cancelled || remaining-- === 0) return;
+      timer = setTimeout(load, 1000);
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [active, loadAgenda]);
 
   // Bounded silent SWR re-fetch while background sync is in flight
   useEffect(() => {
@@ -321,12 +335,29 @@ export function AgendaView({
       void loadAgenda(false);
     }
   };
+  const toggleDemoAgenda = async () => {
+    setDemoBusy(true);
+    setErrorMsg('');
+    try {
+      await campusApi('demo-agenda', { enabled: !demoVisible });
+      await currentAgendaLoader.current(false, null, { replace: true });
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const demoAvailable = agenda?.demoAvailable && (!schoolStatus || schoolStatus.state === 'signed_out');
+  const demoVisible = demoAvailable && agenda.demoActive;
+  const entries = useMemo(() => !agenda?.demoActive || demoVisible
+    ? agenda?.entries : agenda.entries.filter(item => !item.demo), [agenda?.entries, agenda?.demoActive, demoVisible]);
 
   const todayIso = shIsoDate(Date.now());
   const currentMonday = mondayOf();
   const weekLayout = useMemo(
-    () => layoutWeek(week, agenda?.entries ?? [], agenda?.assignments?.open ?? []),
-    [week, agenda?.entries, agenda?.assignments?.open]
+    () => layoutWeek(week, entries ?? [], agenda?.assignments?.open ?? []),
+    [week, entries, agenda?.assignments?.open]
   );
 
   // Course identity -> palette slot survives week switches and is cleared when
@@ -362,10 +393,10 @@ export function AgendaView({
 
   const openTasks = useMemo(
     () => [
-      ...(agenda?.entries ?? []).filter((x) => x.kind === 'task'),
+      ...(entries ?? []).filter((x) => x.kind === 'task'),
       ...(agenda?.unscheduled ?? []).filter((x) => x.kind === 'task')
     ],
-    [agenda?.entries, agenda?.unscheduled]
+    [entries, agenda?.unscheduled]
   );
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
@@ -383,9 +414,9 @@ export function AgendaView({
   const syncChips = useMemo(() => {
     if (!agenda) return [];
     const chips = [];
-    const has = (t) => (agenda.imported ?? []).some((x) => !x.demo && x.kind === t);
+    const has = (t) => (agenda.imported ?? []).some((x) => x.kind === t);
     if (!has('course') && !agenda.school) chips.push({ tone: 'neutral', text: '尚未导入课表' });
-    if (!has('exam') && (!agenda.exams || agenda.exams.state === 'not_connected')) {
+    if (!demoVisible && !has('exam') && (!agenda.exams || agenda.exams.state === 'not_connected')) {
       chips.push({ tone: 'neutral', text: '尚未导入考试' });
     }
     if (agenda.youth?.state === 'ok') {
@@ -402,7 +433,7 @@ export function AgendaView({
       const count = assignments.open?.length ?? 0;
       chips.push({ tone: assignments.complete ? 'secondary' : 'warning',
         text: `本学期 Blackboard 作业待办：${count} 项${assignments.complete ? '' : '（部分）'}` });
-    } else if (assignments?.state === 'unavailable' || (assignments?.state === 'not_connected' && agenda.school?.state === 'connected' && !agenda.syncing)) {
+    } else if (assignments?.state === 'unavailable' || (assignments?.state === 'not_connected' && agenda.accountState === 'connected' && !agenda.syncing)) {
       chips.push({ tone: 'warning', text: '暂时无法同步本学期 BB 作业，请稍后刷新' });
     }
     const reservations = agenda.reservations;
@@ -410,17 +441,17 @@ export function AgendaView({
       const count = agenda.entries.filter(entry => entry.kind === 'reservation').length;
       chips.push({ tone: reservations.complete ? 'tertiary' : 'warning',
         text: `本周图书馆预约：${count} 项${reservations.complete ? '' : '（部分）'}` });
-    } else if (reservations && !reservations.complete && !agenda.syncing && agenda.school?.state === 'connected') {
+    } else if (reservations && !reservations.complete && !agenda.syncing && agenda.accountState === 'connected') {
       chips.push({ tone: 'warning', text: '图书馆预约未同步完整，请稍后刷新' });
     }
     if (agenda.truncated) {
       chips.push({ tone: 'warning', text: '部分日程未完整展开' });
     }
     return chips;
-  }, [agenda]);
+  }, [agenda, demoVisible]);
 
   const schoolAlert = useMemo(() => {
-    const st = agenda?.school?.state ?? schoolStatus?.state;
+    const st = schoolStatus?.state ?? agenda?.accountState;
     if (st === 'pending') {
       const mfa = schoolStatus?.reason === 'mfa';
       return {
@@ -432,13 +463,17 @@ export function AgendaView({
       };
     }
     if (st === 'expired') {
-      return { tone: 'error', text: '学校登录已失效，重新登录后可恢复日程同步。', actionLabel: '重新登录' };
+      return { tone: 'warning', text: agenda?.stale
+        ? '正在显示本机缓存。学校登录已失效，重新登录后可刷新日程。'
+        : '学校登录已失效，重新登录后可恢复日程同步。', actionLabel: '重新登录' };
     }
     if (st === 'signed_out') {
-      return { tone: 'info', text: '登录学校账号后自动同步课表、考试、已报名二课、图书馆预约和 Blackboard 作业待办。', actionLabel: '登录学校账号' };
+      return { tone: 'info', text: demoVisible
+        ? '正在显示示例课表与待办。登录后换成本人校务日程，本地事项不变。'
+        : '登录学校账号后自动同步课表、考试、已报名二课、图书馆预约和 Blackboard 作业待办。', actionLabel: '登录学校账号' };
     }
     return null;
-  }, [agenda?.school?.state, schoolStatus]);
+  }, [agenda?.accountState, agenda?.stale, schoolStatus, demoVisible]);
 
   const hourTicks = useMemo(() => {
     const ticks = [];
@@ -534,6 +569,13 @@ export function AgendaView({
                 label: '导入 .ics 日历',
                 onSelect: () => setImportOpen(true)
               },
+              ...(demoAvailable ? [{
+                key: 'demo',
+                icon: <UploadIcon size={16} />,
+                label: demoVisible ? '移除示例课表与待办' : '导入示例课表与待办',
+                disabled: demoBusy,
+                onSelect: () => void toggleDemoAgenda()
+              }] : []),
               {
                 key: 'trash',
                 icon: <TrashIcon size={16} />,
@@ -570,7 +612,7 @@ export function AgendaView({
         <div className="uc-chip-row">
           <MdBadge tone="primary">
             <span className="uc-tabular">
-              {agenda ? `${agenda.from} 至 ${agenda.through} · ${agenda.entries?.length ?? 0} 项` : '正在加载日程…'}
+              {agenda ? `${agenda.from} 至 ${agenda.through} · ${entries?.length ?? 0} 项` : '正在加载日程…'}
             </span>
           </MdBadge>
           {syncChips.map((c, i) => (
@@ -827,13 +869,15 @@ export function AgendaView({
                 })}
                 {openTasks.map((item) => (
                   <li key={item.id} className="uc-task-row">
-                    <input
-                      type="checkbox"
-                      className="uc-task-check"
-                      checked={Boolean(item.done)}
-                      aria-label={`完成 ${item.title}`}
-                      onChange={() => void handleToggleTask(item)}
-                    />
+                    {item.demo ? <MdBadge tone="neutral">示例</MdBadge> : (
+                      <input
+                        type="checkbox"
+                        className="uc-task-check"
+                        checked={Boolean(item.done)}
+                        aria-label={`完成 ${item.title}`}
+                        onChange={() => void handleToggleTask(item)}
+                      />
+                    )}
                     <div className="uc-task-body">
                       <button
                         type="button"
@@ -946,7 +990,7 @@ export function AgendaView({
 
       {/* Detail Dialog */}
       <ItemDetailDialog
-        target={detailTarget}
+        target={detailTarget?.item?.demo && !demoVisible ? null : detailTarget}
         onClose={() => setDetailTarget(null)}
         onEdit={(item) => {
           setDetailTarget(null);
@@ -994,7 +1038,7 @@ export function AgendaView({
       />
 
       <MdDialog
-        open={Boolean(stackDialog)}
+        open={Boolean(stackDialog) && (demoVisible || !stackDialog.items.some(item => item.demo))}
         onClose={() => setStackDialog(null)}
         title={stackDialog ? `同一时段 ${stackDialog.items.length} 门课程` : '叠课'}
       >
@@ -1049,7 +1093,7 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
           <MdButton variant="tonal" onClick={onClose}>关闭</MdButton>
         ) : (
           <>
-            {item.kind === 'assignment' ? null : (
+            {item.kind === 'assignment' || item.demo ? null : (
               <MdButton
                 variant="text"
                 style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}

@@ -1886,3 +1886,53 @@ test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session 
   assert.equal(casPage.clicks, 1);
   await school.close();
 });
+
+test('withSchoolContext resumes a persisted owner after restart instead of demanding a new sign-in', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: null, scheduleAvailable: null,
+    checkedAt: Date.now() - 60_000, connectedAt: Date.now() - 86_400_000, reason: null,
+    credentialPause: false, autoFor: null
+  }));
+  const launcher = makeLauncher({ context: () => fakeContext({ request: mockRequest() }) });
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+
+  const context = await school.withSchoolContext(ctx => ctx);
+  assert.ok(context, 'the resumed session is handed to the operation');
+  assert.equal(launcher.launches.length, 1, 'the saved profile is checked once');
+  assert.equal((await school.status()).state, 'connected');
+});
+
+test('withSchoolContext never opens a browser for an account-less profile', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher();
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+
+  await assert.rejects(
+    () => school.withSchoolContext(() => null),
+    error => error.code === 'SCHOOL_NOT_CONNECTED'
+  );
+  assert.equal(launcher.launches.length, 0);
+});
+
+test('a failed owned-session resume cools down instead of opening a browser per call', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: null, scheduleAvailable: null,
+    checkedAt: Date.now() - 60_000, connectedAt: Date.now() - 86_400_000, reason: null,
+    credentialPause: false, autoFor: null
+  }));
+  const launcher = makeLauncher({ context: () => expiredContext() });
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+
+  await assert.rejects(() => school.withSchoolContext(() => null));
+  assert.equal((await school.status()).state, 'expired');
+  assert.equal(launcher.launches.length, 1);
+  await assert.rejects(() => school.withSchoolContext(() => null));
+  assert.equal(launcher.launches.length, 1, 'the failed resume is not retried within its cooldown');
+});

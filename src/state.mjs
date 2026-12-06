@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from '
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DAY, shDate, localMidnight, parseCalendar, calendarEntries } from './calendar.mjs';
+import { DEMO_SOURCE, demoEntries } from './demo-agenda.mjs';
 import { createFeed, FEED_SOURCES } from './feed.mjs';
 import { createCustomFeeds, CustomFeedError } from './custom-feeds.mjs';
 import { createRecommender } from './recommender.mjs';
@@ -15,14 +16,13 @@ const FEED_SNAPSHOT_LIMIT = 12;
 const NO_EXTRA_ITEMS = [];
 const localKinds = new Set(['course', 'exam']);
 const schoolKinds = new Set(['exam', 'event', 'reservation']);
-const readLabels = { schedule: '课表', saved: '收藏', items: '日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
+const readLabels = { schedule: '课表', saved: '收藏', items: '日程', 'demo-agenda': '示例日程', recommender: '推荐偏好', 'custom-feeds': '自定义订阅' };
 export class CampusInputError extends Error {}
 function clockMinutes(value) {
   if (typeof value !== 'string') return null;
   const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
   return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
-const demoText = () => readFileSync(new URL('../demo/demo.ics', import.meta.url), 'utf8');
 
 export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {}) {
   const storageIssues = new Map();
@@ -53,6 +53,22 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   const materials = createMaterials({ read, write, now, fetch });
   const localItems = createLocalItems({ read, write, now });
   let schedule = read('schedule') ?? {};
+  let demoAt = read('demo-agenda')?.importedAt;
+  const legacyDemo = Object.values(schedule).find(item => item.demo);
+  if (legacyDemo) {
+    schedule = Object.fromEntries(Object.entries(schedule).filter(([, item]) => !item.demo));
+    if (!storageIssues.has('demo-agenda')) {
+      try {
+        // Save the preference before removing its old source. An explicit null
+        // already means disabled and must win over any legacy entry on disk.
+        if (demoAt === undefined && Number.isFinite(legacyDemo.importedAt)) {
+          demoAt = legacyDemo.importedAt;
+          write('demo-agenda', { importedAt: demoAt });
+        }
+        write('schedule', schedule);
+      } catch { /* Original data or the migrated preference remains; retry on next open. */ }
+    }
+  }
   let saved = read('saved') ?? {};
   let recommendationAgenda;
   const feedSnapshots = new Map();
@@ -80,7 +96,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       try {
         const report = { warnings: [], truncated: false };
         const entries = calendarEntries(item.calendar, {
-          start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75,
+          start, end, kind: item.kind, source: item.label, report, maxMs: 75,
         });
         const found = entries.find(entry => entry.id === id);
         if (found) return { ...found, date };
@@ -168,16 +184,17 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     let truncated = false;
     const hidden = localItems.hiddenIds();
     for (const [id, item] of Object.entries(schedule)) {
-      if (item.demo && !includeDemo) continue;
       const report = { warnings: [], truncated: false };
-      entries.push(...calendarEntries(item.calendar, { start, end, kind: item.demo ? 'all' : item.kind, source: item.label, report, maxMs: 75 })
+      entries.push(...calendarEntries(item.calendar, { start, end, kind: item.kind, source: item.label, report, maxMs: 75 })
         .filter(entry => !hidden.has(entry.id)));
       truncated ||= report.truncated;
       const issues = [...new Set([...(item.calendar.warnings ?? []), ...report.warnings])];
-      imported.push({ id, label: item.label, kind: item.kind, demo: item.demo, importedAt: item.importedAt,
+      imported.push({ id, label: item.label, kind: item.kind, importedAt: item.importedAt,
         truncated: report.truncated, warnings: issues });
       if (issues.length || report.truncated) warnings.push(`${item.label}：${report.truncated ? '未完整展开' : '有日历警告'}${issues.length ? `（${issues[0]}）` : ''}`);
     }
+    const demoActive = includeDemo && Number.isFinite(demoAt);
+    if (demoActive) entries.push(...demoEntries(start, end));
     const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
     const enrolledIds = new Set();
     if (Array.isArray(trustedEntries)) for (const entry of trustedEntries) {
@@ -191,24 +208,30 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const personal = localItems.entriesIn(from, through);
     entries.push(...personal.entries);
     entries.sort((a, b) => (a.start ?? localMidnight(a.date)) - (b.start ?? localMidnight(b.date)));
-    return { from, through, timezone: 'Asia/Shanghai', imported, entries, unscheduled: personal.unscheduled, truncated, warnings };
+    return { from, through, timezone: 'Asia/Shanghai', imported, entries, unscheduled: personal.unscheduled, truncated, warnings, demoActive };
   }
-  function importCalendar({ kind, source, text, demo = false }) {
+  function importCalendar({ kind, source, text }) {
     if (!localKinds.has(kind)) throw new CampusInputError('请选择课程或考试');
-    if (demo) { kind = 'course'; source = '示例课表（测试数据）'; text = demoText(); }
     if (typeof source !== 'string' || !source.trim() || source.length > 160) throw new CampusInputError('来源名称须为 1–160 字');
     if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_ICS) throw new CampusInputError('ICS 文件最大 1 MiB');
     const label = source.trim();
     let calendar;
     try { calendar = parseCalendar(text); }
     catch (error) { throw new CampusInputError(error.message); }
-    const id = `${demo ? 'demo' : 'personal'}:${kind}:${label}`;
+    const id = `personal:${kind}:${label}`;
     if (!Object.hasOwn(schedule, id) && Object.keys(schedule).length >= 20) throw new CampusInputError('最多可保留 20 个导入来源，请先移除不再使用的来源');
-    const next = { ...schedule, [id]: { label, kind, demo, calendar, importedAt: now() } };
+    const next = { ...schedule, [id]: { label, kind, calendar, importedAt: now() } };
     write('schedule', next);
     schedule = next;
     recommendationAgenda = undefined;
-    return { id, label, kind, demo, seriesCount: calendar.series.length, warnings: calendar.warnings ?? [] };
+    return { id, label, kind, demo: false, seriesCount: calendar.series.length, warnings: calendar.warnings ?? [] };
+  }
+  function setDemoAgenda(enabled) {
+    const importedAt = enabled ? now() : null;
+    if (enabled === Number.isFinite(demoAt)) return { demoActive: enabled, source: DEMO_SOURCE };
+    write('demo-agenda', { importedAt });
+    demoAt = importedAt;
+    return { demoActive: enabled, source: DEMO_SOURCE };
   }
   function forgetCalendar({ id }) {
     if (typeof id !== 'string' || !Object.hasOwn(schedule, id)) throw new CampusInputError('找不到该导入来源');
@@ -391,7 +414,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       throw error;
     }
   }
-  return { agenda, importCalendar, forgetCalendar, queryFeed, saveEvent, mutateItem, findItems,
+  return { agenda, importCalendar, forgetCalendar, setDemoAgenda, queryFeed, saveEvent, mutateItem, findItems,
     recordFeedFeedback, feedProfile, listCustomFeeds, addCustomFeed, removeCustomFeed,
     validateAgendaRange: range, clearExtraFeedData,
     refresh: async options => {

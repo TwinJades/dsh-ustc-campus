@@ -179,7 +179,7 @@ test('stale slices return during coalesced network reads; manual refresh joins; 
   const started = [];
   const load = key => { started.push(key); return gate.promise.then(() => key === 'timetable' ? schedule : empty); };
   const personal = createAccountData({ dir, now: () => now,
-    school: { ...school, semesterAgenda: () => load('timetable') }, youth: { read: () => load('enrolled') },
+    school: { ...school, isLive: () => true, semesterAgenda: () => load('timetable') }, youth: { read: () => load('enrolled') },
     createExams: cache => ({ snapshot: options => cache.refresh('exams', () => load('exams'), options) }) });
   try {
     const old = await personal.agenda(week(first));
@@ -494,4 +494,113 @@ test('a verified BB submission crosses out the exact item and leaves unknown or 
   view = await personal.agenda({ ...week(first), refresh: true });
   assert.deepEqual(view.assignments.open.map(row => row.id), ['bb_1:3', 'bb_1:4']);
   assert.deepEqual(view.assignments.completed.map(row => [row.id, row.doneReason]), [['bb_1:2', 'submitted']]);
+});
+
+test('a warm owner restart serves cached rows without opening a session check', async t => {
+  const { dir, file } = setup(t);
+  const now = Date.now();
+  const seed = createSnapshotCache(file, { now: () => now });
+  await seed.refresh('timetable', () => schedule);
+  await seed.refresh('exams', () => empty);
+  await seed.refresh('enrolled', () => empty);
+  let summaries = 0;
+  let agendaReads = 0;
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => false,
+    async summary() { summaries++; return { state: 'connected' }; },
+    semesterAgenda: () => { agendaReads++; return schedule; },
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: () => empty },
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', () => empty, options) }) });
+  t.after(() => personal.close());
+
+  const out = await personal.agenda(week(next));
+  assert.deepEqual(out.schoolEntries.map(row => row.title), ['Next course']);
+  assert.equal(out.syncing, false);
+  assert.equal(summaries, 0, 'fresh cached data does not force a cold-start check');
+  assert.equal(agendaReads, 0);
+});
+
+test('a stale owner restart resumes the saved profile once and refreshes without blocking cached rows', async t => {
+  const { dir, file } = setup(t);
+  let now = Date.now();
+  const seed = createSnapshotCache(file, { now: () => now });
+  await seed.refresh('timetable', () => schedule);
+  await seed.refresh('exams', () => empty);
+  await seed.refresh('enrolled', () => empty);
+  now += 7 * 60 * 60_000;
+  let live = false;
+  let summaries = 0;
+  let agendaReads = 0;
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => live,
+    async summary() { summaries++; live = true; return { state: 'connected' }; },
+    semesterAgenda: () => { agendaReads++; return schedule; },
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: () => empty },
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', () => empty, options) }) });
+  t.after(() => personal.close());
+
+  const out = await personal.agenda(week(next));
+  assert.deepEqual(out.schoolEntries.map(row => row.title), ['Next course']);
+  assert.equal(out.syncing, true);
+  assert.equal(summaries, 1, 'the saved profile is verified once');
+  assert.equal(agendaReads, 0, 'the response never waits for that verification');
+  await settle();
+  assert.equal(agendaReads, 1, 'the resumed live session refreshes the stale timetable');
+  const second = await personal.agenda(week(next));
+  assert.equal(summaries, 1);
+  assert.equal(second.syncing, false);
+});
+
+test('a supplements-only cold start keeps cached Blackboard items without a timetable snapshot', async t => {
+  const { dir, file } = setup(t);
+  const seed = createSnapshotCache(file);
+  await seed.refresh('assignments-by-term', () => ({
+    state: 'ok', complete: true, term: '2026FA', items: [{
+      id: 'bb_1:1', title: 'Cached deadline', date: first, time: '12:00',
+      dueAt: `${first}T12:00:00+08:00`, courseTitle: 'Demo', url: 'https://www.bb.ustc.edu.cn/'
+    }]
+  }));
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    async summary() { return { state: 'connected' }; },
+    semesterAgenda: () => ({ state: 'pending', reason: 'auto' }),
+    sliceAgenda: snapshot => snapshot
+  };
+  const personal = createAccountData({ dir, school, youth: { read: () => empty },
+    bb: { agenda: () => ({ state: 'pending', reason: 'auto' }) },
+    createExams: cache => ({ snapshot: () => cache.refresh('exams', () => empty) }) });
+  t.after(() => personal.close());
+
+  const out = await personal.agenda(week(first));
+  assert.equal(out.assignments.term, '2026FA');
+  assert.equal(out.assignments.state, 'ok');
+  assert.deepEqual(out.assignments.open.map(row => row.title), ['Cached deadline']);
+});
+
+test('selected courses fall back to the owned disk snapshot when a cold-start refresh cannot authenticate', async t => {
+  const { dir, file } = setup(t);
+  let now = Date.now();
+  const seed = createSnapshotCache(file, { now: () => now });
+  await seed.refresh('timetable', () => ({ ...schedule, selectedCourses: [{ id: 'c1', title: 'Cached course' }] }));
+  now += 7 * 60 * 60_000;
+  const school = {
+    status: () => ({ state: 'expired' }), ownsCachedData: () => true, isLive: () => false,
+    semesterAgenda: () => ({ state: 'expired' }),
+    sliceAgenda: snapshot => snapshot
+  };
+  const personal = createAccountData({ dir, now: () => now, school, youth: { read: () => empty },
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', () => empty, options) }) });
+  t.after(() => personal.close());
+
+  assert.deepEqual(await personal.selectedCourses(), [{ id: 'c1', title: 'Cached course' }]);
 });

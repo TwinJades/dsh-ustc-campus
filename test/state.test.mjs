@@ -7,7 +7,7 @@ import { openCampus } from '../src/state.mjs';
 
 const offline = async () => { throw new TypeError('offline'); };
 const friday = { from: '2026-12-04', through: '2026-12-04' };
-const ics = readFileSync(new URL('../demo/demo.ics', import.meta.url), 'utf8');
+const ics = readFileSync(new URL('./fixtures/demo.ics', import.meta.url), 'utf8');
 function directory(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-ustc-campus-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -258,7 +258,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const task = Promise.resolve().then(async () => {
       if (owner !== epoch || closed) return false;
       const status = school.status().state;
-      if (status !== 'connected' && status !== 'pending') await school.summary();
+      const live = typeof school.isLive === 'function' ? school.isLive() : status === 'connected';
+      if (status !== 'pending' && (status !== 'connected' || !live)) await school.summary();
       return school.status().state === 'connected';
     }).catch(() => false).then(connected => {
       if (owner !== epoch || closed) return false;
@@ -332,10 +333,13 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
         refreshDue();
         syncSupplements();
       };
-      if (status === 'connected') refreshAll();
-      else if (status !== 'pending' && (restoring || (now() - recoveryFailedAt >= RECOVERY_RETRY_MS
-        && (AGENDA_KEYS.some(key => cache.due(key, AGES[key]))
-          || supplements.some(({ key, maxAge }) => cache.due(key, maxAge)))))) {
+      const dueSome = AGENDA_KEYS.some(key => cache.due(key, AGES[key]))
+        || supplements.some(({ key, maxAge }) => cache.due(key, maxAge));
+      const liveReady = typeof school.isLive === 'function' ? school.isLive() : status === 'connected';
+      const resumeOwned = status === 'connected' && owned && !liveReady && dueSome;
+      if (status === 'connected' && !resumeOwned) refreshAll();
+      else if (status !== 'pending' && (resumeOwned || restoring
+        || (now() - recoveryFailedAt >= RECOVERY_RETRY_MS && dueSome))) {
         void restoreSession().then(connected => {
           if (connected && owner === epoch && !closed && school.status().state === 'connected') {
             if (lastSchoolState !== 'connected') cache.clearFailures();
@@ -395,7 +399,9 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const cached = cache.get('timetable');
     const result = cached?.value.selectedCourses && now() - cached.at < AGES.timetable
       ? cached.value : await timetable(true);
-    return owner === epoch && !closed ? result?.selectedCourses ?? null : null;
+    return owner === epoch && !closed
+      ? result?.selectedCourses ?? cached?.value?.selectedCourses ?? null
+      : null;
   }
 
   function courseTitles() {

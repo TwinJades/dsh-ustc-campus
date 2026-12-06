@@ -12,7 +12,6 @@ import {
   apply,
   buildMcpRegistration,
   createCampusPipe,
-  createSchoolStatusPipe,
   normalizeSchoolStatus
 } from '../src/mcp-host.mjs';
 import { parseCalendar } from '../src/calendar.mjs';
@@ -617,15 +616,17 @@ test('course_reviews is registered read-only and validates input before any requ
 test('host registration uses a random local pipe, the expected script and safe status transport', async (t) => {
   const profile = tempDir(t);
   let calls = 0;
-  const pipe = await createSchoolStatusPipe({
-    summary: async () => {
-      calls += 1;
-      return {
-        state: 'connected',
-        count: 7,
-        timetable: [{ title: 'SECRET' }],
-        message: 'SECRET'
-      };
+  const pipe = await createCampusPipe({
+    handlers: {
+      'school-status': async () => {
+        calls += 1;
+        return {
+          state: 'connected',
+          count: 7,
+          timetable: [{ title: 'SECRET' }],
+          message: 'SECRET'
+        };
+      }
     }
   });
   t.after(() => pipe.close());
@@ -663,8 +664,8 @@ test('host registration uses a random local pipe, the expected script and safe s
 });
 
 test('status pipe rejects a request without its random capability token', async (t) => {
-  const pipe = await createSchoolStatusPipe({
-    summary: async () => ({ state: 'connected', count: 99 })
+  const pipe = await createCampusPipe({
+    handlers: { 'school-status': async () => ({ state: 'connected', count: 99 }) }
   });
   t.after(() => pipe.close());
 

@@ -185,19 +185,31 @@ export function apply(ctx) {
     return result;
   }
 
+  function canUseDemo() {
+    return !school.ownsCachedData() && school.status().state === 'signed_out';
+  }
+
   async function dispatchOwner(op,data) {
-    if(op==='agenda-local') return campus.agenda(data);
+    if(op==='agenda-local') return campus.agenda({ ...data, includeDemo: false });
+    if(op==='demo-agenda') {
+      if (!canUseDemo()) throw new CampusInputError('示例日程只在未登录学校账号时使用。');
+      if (typeof data.enabled !== 'boolean') throw new CampusInputError('请选择导入或移除示例日程。');
+      return campus.setDemoAgenda(data.enabled);
+    }
     if(op==='agenda') {
       campus.validateAgendaRange(data.from, data.through);
       const epoch = accountEpoch;
       const { schoolEntries, ...metadata } = await personal.agenda(data);
+      const accountState = school.status().state;
+      const demoAvailable = accountState === 'signed_out' && !school.ownsCachedData();
+      const range = { from: data.from, through: data.through, includeDemo: demoAvailable };
       if (epoch !== accountEpoch) {
         const unavailable = { state: 'not_connected', complete: false };
-        return { ...campus.agenda(data), school: { state: school.status().state, complete: false },
+        return { ...campus.agenda(range), demoAvailable, accountState, school: { state: accountState, complete: false },
           exams: unavailable, assignments: { ...unavailable, open: [], completed: [] }, reservations: { count: 0, complete: false },
           youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
-      return { ...campus.agenda(data, { schoolEntries }), ...metadata };
+      return { ...campus.agenda(range, { schoolEntries }), ...metadata, demoAvailable, accountState };
     }
     if(op==='bb-todo') {
       const epoch = accountEpoch;
@@ -248,6 +260,7 @@ export function apply(ctx) {
   }
   ctx.provide('ustcCampus', {
     ...campus,
+    agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
     refresh: refreshFeed
   });
@@ -316,7 +329,6 @@ function dispatch(campus, school, op, data) {
   switch (op) {
     case 'import': return campus.importCalendar(data);
     case 'forget': return campus.forgetCalendar(data);
-    case 'materials': return campus.lookup(data.query);
     case 'save': return campus.saveEvent(data);
     case 'school-status': return school.status();
     case 'school-summary': return school.summary();

@@ -15,7 +15,7 @@ import {
 
 const fixture = (name) =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
-const demo = readFileSync(new URL('../demo/demo.ics', import.meta.url), 'utf8');
+const demo = fixture('demo.ics');
 
 /** Epoch ms for a wall time in Asia/Shanghai (UTC+8, no DST since 1991). */
 const sh = (year, month, day, hour = 0, minute = 0) =>

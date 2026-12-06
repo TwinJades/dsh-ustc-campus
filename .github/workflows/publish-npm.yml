@@ -39,8 +39,8 @@ jobs:
           gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
             --jq 'if (.isDraft or .isPrerelease) then error("A public stable release is required") else empty end'
           git fetch --depth=1 origin "refs/tags/v$VERSION"
-          # Allow publishing an existing release after doc/workflow-only commits.
-          git diff --exit-code FETCH_HEAD HEAD -- package.json package-lock.json cordis.patch.yml scripts src demo third_party LICENSE README.md
+          # Allow publishing an existing release after commits that leave the package inputs unchanged.
+          git diff --exit-code FETCH_HEAD HEAD -- package.json package-lock.json cordis.patch.yml scripts src third_party LICENSE README.md
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'

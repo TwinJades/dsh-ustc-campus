@@ -1,0 +1,5 @@
+# 科大校园工作台 · Agent 入口
+
+- 项目是 DeepSeek Harness／词元工坊插件。安装与功能看 [README](README.md)；使用方式和实测范围看 [功能指南](docs/campus-capabilities.md)。
+- 本地开发、真实数据验收和安装看 [开发说明](docs/development.md)。源码和测试按 [桌面与日程](docs/architecture.md#桌面与日程)、[账号与数据](docs/architecture.md#账号与数据)、[对话工具](docs/architecture.md#对话工具与确认)、[业务模块](docs/architecture.md#业务入口) 定位。
+- 未完成事项记在 [项目待办](docs/backlog.md)，验收通过后删掉对应条目。旧版记录见 [历史验证](docs/verification.md)。

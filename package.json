@@ -27,7 +27,6 @@
     "cordis.patch.yml",
     "src/*.mjs",
     "dist/client.js",
-    "demo/demo.ics",
     "third_party/"
   ],
   "dsh": {
@@ -46,7 +45,6 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepare": "npm run build",
-    "prepublishOnly": "npm run build",
     "test:campus": "node --test test/*.test.mjs",
     "smoke:upstreams": "node scripts/upstreams.mjs"
   },

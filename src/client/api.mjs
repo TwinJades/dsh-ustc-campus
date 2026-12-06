@@ -1,3 +1,5 @@
+export { CAMPUSES, FEED_CATEGORY_LABELS } from '../campus-contract.mjs';
+
 export const DAY_MS = 86_400_000;
 export const SHANGHAI_TZ = 'Asia/Shanghai';
 export const PANEL_ID = 'ustc-campus';
@@ -14,22 +16,7 @@ export const KIND_LABELS = Object.freeze({
   note: '便笺'
 });
 
-export const FEED_CATEGORY_LABELS = Object.freeze({
-  campus: '学校要闻与综合公告',
-  academic: '本科教务与考试',
-  research: '科研进展与成果',
-  student: '学工资助与学生事务',
-  activity: '团学文化与第二课堂',
-  lecture: '学术讲座与图书馆培训',
-  tech: '开源社区与技术活动',
-  service: '校园网络、医疗、财务与安保',
-  exchange: '国际交流与校际访学',
-  college: '学院通知与学部动态'
-});
-
-export const CAMPUSES = Object.freeze([
-  '东区', '西区', '南区', '北区', '中区', '高新园区', '先研院', '太湖路园区'
-]);
+export const CAMPUS_REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-campus';
 
 const WEEKDAY_SHORT = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 

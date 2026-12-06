@@ -5,18 +5,15 @@
  * Model Context Protocol.  This process owns only a separate public-data
  * directory (news / LUG / study-material caches).  Personal data is reached
  * exclusively through the parent's private operation pipe, which returns
- * bounded, normalized results for:
- *
- *   school_timetable  official timetable rows for exact, bounded dates
- *   calendar_list     the user's local agenda and local items
- *   calendar_edit     create/update/remove/restore local items
+ * bounded, normalized results for the operations declared by `registerTools` and
+ * implemented by the host's explicit IPC handlers.
  *
  * The child never receives credentials, student ids, internal school ids or
  * raw upstream errors, and it never writes into the host's calendar store.
  */
 
 import { connect } from 'node:net';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -24,30 +21,35 @@ import { z } from 'zod';
 
 import { DAY, localMidnight } from './calendar.mjs';
 import { openCampus } from './state.mjs';
-import { FEED_CATEGORIES, FEED_SOURCES } from './feed.mjs';
+import { FEED_SOURCES } from './feed.mjs';
 import { TOPIC_IDS } from './recommender.mjs';
+import {
+  CAMPUSES,
+  DATE_RE,
+  FEED_CATEGORIES,
+  ITEM_KINDS,
+  MAX_COUNT,
+  MAX_HIDDEN,
+  MAX_LIST_ENTRIES,
+  MAX_LIST_NOTES,
+  MAX_TIMETABLE_ENTRIES,
+  MAX_UNSCHEDULED,
+  RANGE_LIMIT_DAYS,
+  SERVER_NAME,
+  SOURCE_URL,
+  TIME_RE,
+  TIMETABLE_WARNING_RE
+} from './campus-contract.mjs';
+import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 
-const SERVER_NAME = 'dsh-ustc-campus-mcp';
-const SERVER_VERSION = '0.3.0';
-const SOURCE_URL = 'https://jw.ustc.edu.cn/for-std/course-table';
+const SERVER_VERSION = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 const IPC_TIMEOUT_MS = 26_000;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
-const MAX_COUNT = 1_000_000;
-const RANGE_LIMIT_DAYS = 31;
-const MAX_TIMETABLE_ENTRIES = 1_000;
-const MAX_LIST_ENTRIES = 400;
-const MAX_UNSCHEDULED = 200;
-const MAX_HIDDEN = 100;
-const MAX_LIST_NOTES = 500;
-const MAX_WARNINGS = 12;
-const TIMETABLE_WARNING_RE = /^(?:date_mapping_missing|week_date_mapping_missing|custom_dates_not_expanded|activity_shape_unverified|no_mapped_dates_in_range)(?::\d+)?$/;
-const MAX_EPOCH = 4_102_444_800_000;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const ITEM_KINDS = new Set(['course', 'exam', 'event', 'task', 'note']);
 
 const STATUS_MESSAGES = Object.freeze({
   ok: '教务课表已连接。查看具体课次请调用 school_timetable。',
@@ -123,18 +125,6 @@ function safeStatus(raw) {
   return Object.freeze({ status, count, source: SOURCE_URL, message: STATUS_MESSAGES[status] });
 }
 
-function exactDate(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!DATE_RE.test(text)) return null;
-  try {
-    localMidnight(text);
-    return text;
-  } catch {
-    return null;
-  }
-}
-
 /** Validate an exact, bounded date range before any IPC request. */
 function checkedRange(from, through) {
   const start = exactDate(from);
@@ -145,30 +135,6 @@ function checkedRange(from, through) {
   if (endMs < startMs) return { error: '结束日期不能早于开始日期' };
   if (endMs - startMs >= RANGE_LIMIT_DAYS * DAY) return { error: '请选择不超过 31 天的日期区间' };
   return { from: start, through: end };
-}
-
-function clockText(raw) {
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim();
-  return TIME_RE.test(text) ? text : null;
-}
-
-function epochValue(raw) {
-  return Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_EPOCH ? raw : null;
-}
-
-function warningList(raw, accept = null) {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set();
-  const warnings = [];
-  for (const value of raw) {
-    const text = sanitizeText(value, 160);
-    if (!text || seen.has(text) || (accept && !accept(text))) continue;
-    seen.add(text);
-    warnings.push(text);
-    if (warnings.length >= MAX_WARNINGS) break;
-  }
-  return warnings;
 }
 
 function safePublicMessage(raw) {
@@ -720,12 +686,12 @@ function registerTools(server) {
     {
       title: '查询本地日程',
       description:
-        '查询本地日历中指定日期区间的安排与已导入课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺；查看示例课表时设 includeDemo 为 true。',
+        '查询本地日历中指定日期区间的安排与已导入课表/考试（北京时间 YYYY-MM-DD，单次最多 31 天），以及未排期的待办和便笺。未登录且已在校园页导入示例时，可设 includeDemo 为 true 一并查看示例课表和待办。',
       inputSchema: z.strictObject({
         from: dateField('起始日期 YYYY-MM-DD'),
         through: dateField('结束日期 YYYY-MM-DD，与起始日期间隔不超过 31 天'),
         keyword: z.string().max(120).optional().describe('按标题、地点、备注或日期筛选'),
-        includeDemo: z.boolean().optional().describe('仅查看示例课时设为 true')
+        includeDemo: z.boolean().optional().describe('是否同时返回已导入且可见的示例日程')
       }),
       annotations: {
         readOnlyHint: true,
@@ -866,7 +832,7 @@ function registerTools(server) {
     addHostTool('school_exams','school-exams','查询本人教务考试安排（1–31 天）及考场信息。',{from:date,through:date});
   }
   if(process.env.CAMPUS_MCP_TRANSIT==='1') {
-    const campus=z.enum(['东区','西区','南区','北区','中区','高新园区','先研院','太湖路园区']);
+    const campus=z.enum(CAMPUSES);
     addHostTool('campus_shuttle','campus-shuttle','查询校车时刻表，覆盖校园班车（东/西/南/北）、高新园区、太湖路园区及中区就近换乘路线。未明确当天运行类型时可省略 scheduleType 同时查看工作日与节假日时刻。',{fromCampus:campus,toCampus:campus,date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),scheduleType:z.enum(['workday','holiday','工作日','节假日']).optional()},true,formatShuttleForMcp);
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {

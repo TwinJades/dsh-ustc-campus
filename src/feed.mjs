@@ -10,21 +10,6 @@ import {
 import { createRecommender } from './recommender.mjs';
 import { mapLimited } from './concurrency.mjs';
 
-export const FEED_CATEGORY_LABELS = Object.freeze({
-  campus: '学校要闻与综合公告',
-  academic: '本科教务与考试',
-  research: '科研进展与成果',
-  student: '学工资助与学生事务',
-  activity: '团学文化与第二课堂',
-  lecture: '学术讲座与图书馆培训',
-  tech: '开源社区与技术活动',
-  service: '校园网络、医疗、财务与安保',
-  exchange: '国际交流与校际访学',
-  college: '学院通知与学部动态'
-});
-
-export const FEED_CATEGORIES = Object.freeze(Object.keys(FEED_CATEGORY_LABELS));
-
 /**
  * Fixed public sources.  No caller-supplied URL is ever fetched.
  *

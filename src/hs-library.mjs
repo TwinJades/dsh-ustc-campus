@@ -15,7 +15,6 @@ import { cleanText, isNotConnected } from './library-spaces.mjs';
 import { HS_LIBRARY_RESULT_LINK } from './result-links.mjs';
 
 export const HS_LIBRARY_ORIGIN = 'https://hs.lib.ustc.edu.cn';
-export const HS_LIBRARY_PORTAL_URL = `${HS_LIBRARY_ORIGIN}/`;
 const HS_LIBRARY_HOST = 'hs.lib.ustc.edu.cn';
 const HS_LOGIN_SERVICE = 'http://hs.lib.ustc.edu.cn/account/Login';
 const CAS_ENTRY_URL = 'https://passport.ustc.edu.cn/login';
