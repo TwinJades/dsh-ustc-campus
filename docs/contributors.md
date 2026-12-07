@@ -18,6 +18,7 @@
 
 ## 项目间合作与外部参考
 
+- **NotifAI 公开资讯数据源**：中国科大少年班学院 25 级崔俊熙、雷章越、杜思成提供 [NotifAI](https://github.com/NotifAI-USTC/NotifAI) 的公开通知接口。数据源由 NotifAI 提供，双方项目独立；三位同学不参与校园工作台插件开发。
 - **上游合作**：@TwinJades 向 `pyustc` 提交了体育场馆 CAS 登录修复，[PR #8](https://github.com/USTC-XeF2/pyustc/pull/8) 已合并。该修复归属 `pyustc`，不计为校园工作台已实现的场馆预约功能。
 - **公开实现参考**：感谢 `pyustc`、`Life-USTC` 和 `ustc-school-mcp` 提供公开实现，供教务、二课和西区研讨室等接口对照。具体版本见[实现导航](architecture.md#业务入口)，随包分发的依赖见[第三方许可证与声明](third_party/README.md)。
 

@@ -5,10 +5,11 @@ import { DAY, shDate, localMidnight, parseCalendar, calendarEntries } from './ca
 import { DEMO_SOURCE, demoEntries } from './demo-agenda.mjs';
 import { createFeed, FEED_SOURCES } from './feed.mjs';
 import { createCustomFeeds, CustomFeedError } from './custom-feeds.mjs';
-import { createRecommender } from './recommender.mjs';
+import { createRecommender, matchQueryTopics } from './recommender.mjs';
 import { createMaterials } from './materials.mjs';
 import { createLocalItems, LocalItemError } from './local-items.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { normalizeCampusZone } from './campus-identity.mjs';
 
 export const MAX_ICS = 1024 * 1024;
 const MAX_SCHOOL_ENTRIES = 2000;
@@ -72,11 +73,13 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   let saved = read('saved') ?? {};
   let recommendationAgenda;
   const feedSnapshots = new Map();
+  let localRevision = 0;
   let snapshotsVersion;
   let indexedExtras;
 
   function invalidateRecommendations() {
     feedbackVersion++;
+    recommendationAgenda = undefined;
     feedSnapshots.clear();
   }
 
@@ -229,6 +232,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     write('schedule', next);
     schedule = next;
     recommendationAgenda = undefined;
+    localRevision++;
     return { id, label, kind, demo: false, seriesCount: calendar.series.length, warnings: calendar.warnings ?? [] };
   }
   function setDemoAgenda(enabled) {
@@ -243,6 +247,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const { [id]: removed, ...next } = schedule;
     write('schedule', next); schedule = next;
     recommendationAgenda = undefined;
+    localRevision++;
     return { label: removed.label };
   }
   function findAnyFeedItem(lookupId) {
@@ -255,14 +260,35 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
     return customFeeds.getSourceMeta(srcId) ?? null;
   }
-  function queryFeed(options = {}) {
-    const nowMs = now();
-    const from = shDate(nowMs);
-    const recommended = options.sort === 'recommended' || options.sort === 'recommend';
-    if (recommended && recommendationAgenda?.from !== from) {
-      recommendationAgenda = agenda({ from, through: shDate(localMidnight(from) + 30 * DAY) });
+  function getRecommendationAgenda(trusted, current) {
+    const from = shDate(current);
+    const useAuto = recommender.identityAutoEnabled();
+    if (recommendationAgenda?.from !== from || recommendationAgenda.trusted !== trusted || recommendationAgenda.useAuto !== useAuto) {
+      const start = localMidnight(from);
+      const through = shDate(start + 30 * DAY);
+      const intentThrough = shDate(start + 14 * DAY);
+      const ahead = agenda({ from, through }, { schoolEntries: useAuto ? trusted?.schoolEntries : undefined });
+      const recent = useAuto ? agenda({ from: shDate(start - 14 * DAY), through: shDate(start - DAY) }) : null;
+      const intentTopics = new Set();
+      const campusZones = new Set();
+      if (recent) for (const rows of [recent.entries, ahead.entries, ahead.unscheduled]) for (const row of rows) {
+        if (row.date && row.date > intentThrough) continue;
+        if (row.kind === 'task' && row.done) continue;
+        const text = `${row.title} ${row.kind === 'task' ? row.notes ?? '' : ''}`;
+        if (row.kind === 'task' || rows === recent.entries) for (const topic of matchQueryTopics(text)) intentTopics.add(topic);
+        const zone = normalizeCampusZone(`${row.location ?? ''} ${text}`);
+        if (zone) campusZones.add(zone);
+      }
+      const complete = ((useAuto && trusted?.complete === true) || ahead.imported.length > 0) && !ahead.truncated && !ahead.warnings.length;
+      recommendationAgenda = { ...ahead, trusted, complete, useAuto, intentTopics: [...intentTopics], campusZones: [...campusZones] };
     }
-    const coverage = recommended ? recommendationAgenda : null;
+    return recommendationAgenda;
+  }
+
+  function queryFeed(options = {}, trusted) {
+    const nowMs = now();
+    const recommended = options.sort === 'recommended' || options.sort === 'recommend';
+    const coverage = recommended ? getRecommendationAgenda(trusted, nowMs) : null;
     const hostExtraItems = Array.isArray(options.extraItems) ? options.extraItems : NO_EXTRA_ITEMS;
     if (hostExtraItems !== indexedExtras) {
       clearExtraFeedData();
@@ -302,16 +328,20 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       items: visible.map(item => ({ ...item, saved: Object.hasOwn(saved, item.id) })) };
   }
 
-  function computeFeed(options, coverage, hostExtraItems) {
+  function recommendationContext(schoolTitles, coverage = recommendationAgenda) {
     const importedTitles = (coverage?.entries ?? [])
       .filter(entry => entry.kind === 'course' || entry.kind === 'exam')
       .map(entry => entry.title)
       .filter(Boolean);
-    const hostCourseTitles = Array.isArray(options.courseTitles)
-      ? options.courseTitles.slice(0, 40).map(x => sanitizeText(String(x ?? ''), 120)).filter(Boolean)
+    const hostCourseTitles = coverage?.useAuto && Array.isArray(schoolTitles)
+      ? schoolTitles.slice(0, 40).map(x => sanitizeText(String(x ?? ''), 120)).filter(Boolean)
       : [];
     const courseTitles = [...new Set([...hostCourseTitles, ...importedTitles])].slice(0, 40);
     const savedTitles = Object.values(saved).map(item => item.title).filter(Boolean).slice(0, 20);
+    return { courseTitles, savedTitles, intentTopics: coverage?.intentTopics,
+      academicPressure: coverage?.useAuto ? coverage.trusted?.academicPressure : undefined };
+  }
+  function computeFeed(options, coverage, hostExtraItems) {
     const extraItems = [...customFeeds.getItems(), ...hostExtraItems];
     const extraSources = [
       ...customFeeds.getSourceStatuses(),
@@ -327,10 +357,10 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       extraItems,
       extraSources,
       recommender,
-      userContext: { courseTitles, savedTitles },
+      userContext: recommendationContext(options.courseTitles, coverage),
       agenda: coverage?.entries,
       agendaCoverage: coverage ? {
-        ...range(coverage.from, coverage.through), complete: coverage.imported.length > 0 && !coverage.truncated && !coverage.warnings.length,
+        ...range(coverage.from, coverage.through), complete: coverage.complete,
       } : undefined
     });
   }
@@ -341,6 +371,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       const { [id]: event, ...next } = saved;
       write('saved', next); saved = next;
       recommendationAgenda = undefined;
+      localRevision++;
       return { status: 'removed', event };
     }
     if (Object.hasOwn(saved, id)) return { status: 'already_saved', event: saved[id] };
@@ -366,6 +397,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     const next = { ...saved, [id]: event };
     write('saved', next); saved = next;
     recommendationAgenda = undefined;
+    localRevision++;
     recommender.recordFeedback(
       { action: 'save', itemId: id, item },
       { getItem: findAnyFeedItem, getSourceMeta: findAnySourceMeta }
@@ -386,7 +418,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   }
   function setFeedAccount(accountKey) {
     const result = recommender.setAccountKey(accountKey);
-    invalidateRecommendations();
+    if (result.status !== 'unchanged') invalidateRecommendations();
     return result;
   }
   function syncYouthRegistrationSnapshot(data = {}) {
@@ -444,8 +476,10 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
       const result = localItems.mutate(data, {
         findImported: (id, date) => findImported(id, date, trustedEntries),
         includeSchool: trusted?.includeSchool === true,
+        createId: trusted?.createId,
       });
       recommendationAgenda = undefined;
+      localRevision++;
       return result;
     } catch (error) {
       if (error instanceof LocalItemError) throw new CampusInputError(error.message);
@@ -463,6 +497,17 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   }
   return { agenda, importCalendar, forgetCalendar, setDemoAgenda, queryFeed, saveEvent, mutateItem, findItems,
     localTaskBoard: localItems.taskBoard,
+    recommender, localRevision: () => localRevision, invalidateRecommendations,
+    recommendationCampusZones: trusted => getRecommendationAgenda(trusted, now()).campusZones,
+    recommendationContext(schoolTitles, trusted) {
+      const coverage = getRecommendationAgenda(trusted, now());
+      return { userContext: recommendationContext(schoolTitles, coverage), fingerprint: `${localRevision}/${trusted?.fingerprint ?? ''}` };
+    },
+    sourceLabels() {
+      return { ...Object.fromEntries(Object.entries(FEED_SOURCES).map(([id, entry]) => [id, entry.label])),
+        ...Object.fromEntries(customFeeds.getSourceStatuses().map(entry => [entry.id, entry.label])),
+        'youth-enrolling': '青春科大 · 报名中二课' };
+    },
     recordFeedFeedback, feedProfile, setFeedAccount, syncYouthRegistrationSnapshot, cancelYouthRegistration,
     tuneFeedTopic, undoFeedTopicAdjustment, listCustomFeeds, addCustomFeed, removeCustomFeed,
     validateAgendaRange: range, clearExtraFeedData,

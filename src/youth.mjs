@@ -584,8 +584,14 @@ function confirmedRegistration(record, itemId) {
   const status = `${record.applyStatus_dictText ?? ''} ${record.itemStatus_dictText ?? ''}`;
   if (!title || /待审核|待审批|待确认|待填写|未完成报名|草稿|暂存|未报名|未通过|报名失败|驳回|拒绝/.test(status)) return null;
   const parent = cleanId(record.pid);
+  const module = cleanText(record.moduleName ?? record.module_dictText, 80);
+  const organizer = cleanText(record.businessDeptName ?? record.bussinessDeptName ?? record.businessDeptId_dictText, 120);
+  const location = locationOf(record);
   return {
     itemId, title,
+    ...(module ? { module } : {}),
+    ...(organizer ? { organizer } : {}),
+    ...(location ? { location } : {}),
     start: localTime(record.st ?? record.startTime)?.epoch,
     end: localTime(record.et ?? record.endTime)?.epoch,
     ...(parent && parent !== '0' && parent !== itemId ? { seriesKey: parent } : {})

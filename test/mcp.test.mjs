@@ -11,6 +11,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   apply,
   buildMcpRegistration,
+  inject,
   createCampusPipe,
   createHostHandlers,
   normalizeSchoolStatus
@@ -117,6 +118,7 @@ function fakeContext(dir, summary, extra = {}) {
       ustcYouthActions: extra.youthActions,
       ustcExams: extra.exams,
       ustcTransit: extra.transit,
+      ustcNotifAi: extra.notifai,
       effect(fn) {
         const dispose = fn();
         cleanups.push(dispose);
@@ -1252,4 +1254,497 @@ test('feed MCP search is explicit, and topic tuning cannot bypass host verificat
   assert.equal(direct.status, 'forbidden');
   assert.equal(tuneCalls.length, 1);
   assert.deepEqual(handlers['feed-tune']({ action: 'undo', adjustmentId: '00000000-0000-4000-8000-000000000001' }), { status: 'undone' });
+});
+
+/* ------------------------------------------------------------------ */
+/* NotifAI (scope='notifai' on campus_public_search; 0 new tool names)  */
+/* ------------------------------------------------------------------ */
+
+const NOTIFAI_BODY = '字'.repeat(4_100);
+
+/** An in-memory stand-in for the host's NotifAI store. */
+function notifaiStore(overrides = {}) {
+  const calls = { list: [], sync: [], detail: [], fetched: [] };
+  const items = [
+    {
+      id: 'notice-exam-1',
+      title: '关于2026年秋季学期期末考试安排的通知',
+      sourceId: 'teach',
+      source: '教务处',
+      sourceGroup: '校级部门',
+      categories: ['exam'],
+      contentType: 'notice',
+      publishDate: '2026-12-01',
+      deadline: '2026-12-20',
+      aiSummary: '期末考试将于1月5日开始，请及时查询考场。',
+      targetAudience: '全体本科生',
+      originUrl: 'https://www.teach.ustc.edu.cn/notice/1',
+      attachments: [{ name: '考场安排.pdf', url: 'https://www.teach.ustc.edu.cn/files/1.pdf' }],
+      contentLoaded: true,
+      cleanContent: NOTIFAI_BODY,
+      bookmarked: true,
+      todoItemId: 'local-todo-1',
+      firstSeen: '2026-12-01T00:00:00.000Z',
+      lastCrawl: '2026-12-07T10:00:00.000Z',
+      upstreamMissing: false,
+      score: 0.91,
+      reason: '近期截止 · 考试安排',
+      topics: ['academic_course'],
+      apiKey: 'SECRET-UPSTREAM-KEY'
+    },
+    {
+      id: 'notice-lib-2',
+      title: '图书馆寒假开放时间',
+      sourceId: 'library',
+      source: '图书馆',
+      sourceGroup: '校级部门',
+      categories: ['library'],
+      contentType: 'news',
+      publishDate: '2026-12-05',
+      deadline: null,
+      aiSummary: '',
+      targetAudience: '',
+      originUrl: 'http://library.ustc.edu.cn/hours',
+      attachments: [{ name: '内网', url: 'http://192.168.1.10/hours.pdf' }],
+      contentLoaded: false,
+      bookmarked: false,
+      todoItemId: null,
+      firstSeen: '2026-12-05T00:00:00.000Z',
+      lastCrawl: '2026-12-07T10:00:00.000Z',
+      upstreamMissing: false
+    }
+  ];
+  const state = { state: 'ok', lastSyncAt: 1_767_000_000_000, lastUpstreamCrawlAt: '2026-12-07T10:56:14Z', cachedCount: 2,
+    bookmarkedCount: 1, upcomingDeadlines7d: 1, retentionDays: 180, upstreamError: null, ...overrides.status };
+  const store = {
+    calls,
+    state,
+    items,
+    list: async (data, trusted) => {
+      calls.list.push({ data, trusted });
+      if (overrides.list) return overrides.list(data, trusted, items);
+      const hit = data.keyword ? items.filter((item) => item.title.includes(data.keyword)) : items;
+      return { items: hit, total: hit.length, sources: [{ id: 'teach', name: '教务处', group: '校级部门', count: 1 }],
+        categories: [{ key: 'exam', name: '考试安排', description: '考试相关', count: 1 }], sync: state };
+    },
+    sync: async (options) => {
+      calls.sync.push(options);
+      return { sync: state, syncedNew: 0, pruned: 0 };
+    },
+    cachedDetail: ({ id }) => {
+      calls.detail.push({ id });
+      const item = items.find((entry) => entry.id === id);
+      if (!item) throw new Error('本机缓存中没有这条 NotifAI 通知。');
+      return { ...item, ...(overrides.unloaded?.has(id) ? { contentLoaded: false, cleanContent: '' } : {}) };
+    },
+    detail: async ({ id }) => {
+      calls.fetched.push(id);
+      if (overrides.fetchDetail) return overrides.fetchDetail(id);
+      const item = items.find((entry) => entry.id === id);
+      if (!item) throw new Error('本机缓存中没有这条 NotifAI 通知。');
+      return { item: { ...item, contentLoaded: true, cleanContent: NOTIFAI_BODY }, fromCache: false, upstreamError: null };
+    },
+    status: () => state,
+    ...overrides.methods
+  };
+  return store;
+}
+
+async function notifaiClient(t, overrides) {
+  const store = notifaiStore(overrides);
+  const campus = { feedProfile: () => ({}), recordFeedFeedback: () => ({ ok: true }), tuneFeedTopic: () => ({ status: 'forbidden' }) };
+  const entry = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { notifai: store, campus });
+  const client = await connect(t, entry);
+  return { client, store, entry };
+}
+
+function notifaiPayload(result) {
+  const payload = parseText(result);
+  assert.equal(payload.timezone, 'Asia/Shanghai');
+  assert.equal(payload.feed ?? null, null);
+  assert.equal(payload.materials ?? null, null);
+  assert.ok(payload.notifai);
+  return payload.notifai;
+}
+
+test('campus_public_search scope=notifai adds no tool name and projects only public fields', async (t) => {
+  const { client, store } = await notifaiClient(t);
+  const { tools } = await client.listTools();
+  const names = tools.map((tool) => tool.name);
+  assert.equal(names.includes('notifai_search'), false);
+  assert.equal(names.filter((name) => /notifai/i.test(name)).length, 0);
+  const before = ['school_timetable_status', 'school_timetable', 'calendar_list', 'calendar_edit', 'campus_public_search',
+    'course_reviews', 'campus_feed_feedback', 'campus_tune_feed_topic', 'campus_custom_feeds'];
+  for (const name of before) assert.ok(names.includes(name), `missing ${name}`);
+  const search = tools.find((tool) => tool.name === 'campus_public_search');
+  assert.ok(search.inputSchema.properties.scope.enum.includes('notifai'));
+  for (const key of ['onlyDeadlines', 'deadlineDays', 'noticeId', 'contentType']) {
+    assert.ok(search.inputSchema.properties[key], `missing schema key ${key}`);
+  }
+  assert.equal(search.annotations?.readOnlyHint, true);
+
+  const notifai = notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai' } }));
+  assert.equal(notifai.status, 'ok');
+  assert.equal(notifai.total, 2);
+  assert.equal(notifai.items.length, 2);
+  assert.deepEqual(store.calls.list[0].trusted, { offset: 0, deadlineDays: 30, searchChannel: 'chat', publicOnly: true });
+  assert.equal(store.calls.list[0].data.pageSize, 10);
+  assert.equal(store.calls.list[0].data.sort, 'recommended');
+  assert.equal(store.calls.sync.length, 0, 'a warm cache must not trigger a sync');
+
+  const [exam, library] = notifai.items;
+  assert.deepEqual(Object.keys(exam).sort(), [
+    'aiSummary', 'attachments', 'categories', 'contentLoaded', 'contentType', 'deadline', 'id', 'originUrl',
+    'publishDate', 'reason', 'score', 'source', 'sourceGroup', 'sourceId', 'targetAudience', 'title', 'topics',
+    'upstreamMissing'
+  ].sort());
+  assert.equal(exam.originUrl, 'https://www.teach.ustc.edu.cn/notice/1');
+  assert.equal(exam.cleanContent, undefined, 'list results never carry a body');
+  assert.equal(exam.bookmarked, undefined);
+  assert.equal(exam.todoItemId, undefined);
+  assert.equal(exam.firstSeen, undefined);
+  assert.equal(library.originUrl, null, 'a non-https school address is not a review link');
+  assert.deepEqual(library.attachments, [], 'private-network attachment links are dropped');
+  assert.deepEqual(notifai.categories, [{ key: 'exam', name: '考试安排', description: '考试相关', count: 1 }]);
+  assert.equal(notifai.sync.state, 'ok');
+  assert.equal(notifai.sync.bookmarkedCount, undefined, 'the owner\'s favorite count is personal data');
+});
+
+test('campus_public_search scope=notifai filters by keyword, category and deadline window', async (t) => {
+  const { client, store } = await notifaiClient(t);
+  const byKeyword = notifaiPayload(await client.callTool({
+    name: 'campus_public_search', arguments: { scope: 'notifai', keyword: '期末考试' }
+  }));
+  assert.equal(store.calls.list.at(-1).data.keyword, '期末考试');
+  assert.equal(store.calls.list.at(-1).data.recordSearch, true, 'the keyword is kept in the local profile only');
+  assert.equal(byKeyword.items.length, 1);
+  assert.equal(byKeyword.items[0].id, 'notice-exam-1');
+  assert.equal(byKeyword.nextOffset, null);
+
+  await client.callTool({
+    name: 'campus_public_search', arguments: { scope: 'notifai', category: 'exam', contentType: 'notice', source: 'teach', limit: 1 }
+  });
+  const filtered = store.calls.list.at(-1).data;
+  assert.equal(filtered.category, 'exam');
+  assert.equal(filtered.contentType, 'notice');
+  assert.equal(filtered.source, 'teach');
+  assert.equal(filtered.pageSize, 1);
+
+  await client.callTool({
+    name: 'campus_public_search', arguments: { scope: 'notifai', onlyDeadlines: true, deadlineDays: 7, offset: 2 }
+  });
+  const deadlines = store.calls.list.at(-1);
+  assert.equal(deadlines.data.view, 'deadlines');
+  assert.equal(deadlines.data.sort, 'deadline');
+  assert.equal(deadlines.trusted.deadlineDays, 7, 'MCP accepts 1-90 days, not only the desktop 7/30/90 steps');
+  assert.equal(deadlines.trusted.offset, 2);
+
+  const implied = notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { noticeId: 'notice-exam-1' } }));
+  assert.ok(implied.item, 'a noticeId alone implies the NotifAI scope');
+
+  for (const arguments_ of [{ scope: 'notifai', deadlineDays: 0 }, { scope: 'notifai', deadlineDays: 91 },
+    { scope: 'notifai', deadlineDays: 1.5 }, { scope: 'notifai', noticeId: 'x'.repeat(121) },
+    { scope: 'notifai', contentType: 'blog' }, { scope: 'notifai', category: 'Bad Key' }]) {
+    const invalid = await client.callTool({ name: 'campus_public_search', arguments: arguments_ });
+    assert.equal(invalid.isError, true, JSON.stringify(arguments_));
+  }
+  assert.equal(store.calls.list.length, 3, 'invalid input is rejected before any store query');
+});
+
+test('campus_public_search scope=notifai detail clips the body and links only the official page', async (t) => {
+  const { client, store } = await notifaiClient(t);
+  const result = await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-exam-1' } });
+  const notifai = notifaiPayload(result);
+  assert.deepEqual(store.calls.detail, [{ id: 'notice-exam-1' }]);
+  assert.equal(store.calls.list.length, 0, 'a detail read does not run a list query');
+  assert.equal(store.calls.sync.length, 0);
+  const { item } = notifai;
+  assert.equal([...item.cleanContent].length, 4_000);
+  assert.equal(item.contentTruncated, true);
+  assert.equal(item.bookmarked, undefined);
+  assert.equal(item.todoItemId, undefined);
+  assert.equal(item.apiKey, undefined);
+  assert.equal(JSON.stringify(result).includes('SECRET'), false);
+  assert.deepEqual(parseText(result).review, {
+    kind: 'official_source',
+    label: '查看通知原文（学校官网）',
+    url: 'https://www.teach.ustc.edu.cn/notice/1'
+  });
+  const onDemand = parseText(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-lib-2' } }));
+  assert.equal(onDemand.notifai.bodyStatus, undefined, 'a successful on-demand fetch carries no failure status');
+  assert.equal([...onDemand.notifai.item.cleanContent].length, 4_000, 'a cached notice without a body is fetched on demand');
+  assert.deepEqual(store.calls.fetched, ['notice-lib-2'], 'only the body of a cached notice is fetched');
+  assert.equal(onDemand.review, undefined, 'no official page means no review link');
+  assert.equal(store.calls.sync.length, 0, 'an on-demand body never triggers a sync');
+
+  const missing = await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-gone' } });
+  assert.equal(missing.isError, true);
+  assert.equal(JSON.stringify(missing).includes('本机缓存'), false, 'store messages are not relayed verbatim');
+});
+
+test('campus_public_search scope=notifai bounds the wait for a body and reports it when the fetch fails', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const { client, store } = await notifaiClient(t, { unloaded: new Set(['notice-lib-2']), fetchDetail: () => gate });
+  const started = Date.now();
+  const result = parseText(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-lib-2' } }));
+  release();
+  assert.equal(store.calls.fetched.length, 1);
+  assert.equal(result.notifai.bodyStatus, 'not_downloaded');
+  assert.equal(result.notifai.item.title, '图书馆寒假开放时间', 'the cached summary is still returned');
+  assert.equal(result.notifai.item.cleanContent, '');
+  assert.equal(Date.now() - started < 11_000, true, 'the wait stops at the 8 second bound');
+});
+
+test('campus_public_search scope=notifai reports a failed body fetch without leaking the upstream error', async (t) => {
+  const { client } = await notifaiClient(t, {
+    unloaded: new Set(['notice-lib-2']),
+    fetchDetail: () => { throw new Error('ECONNRESET SECRET-HOST'); }
+  });
+  const result = parseText(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-lib-2' } }));
+  assert.equal(result.notifai.bodyStatus, 'not_downloaded');
+  assert.equal(result.notifai.item.title, '图书馆寒假开放时间');
+  assert.equal(JSON.stringify(result).includes('SECRET-HOST'), false, 'upstream errors stay in the host');
+});
+
+test('campus_public_search scope=notifai fetches a body with no search or identity payload', async (t) => {
+  const { client, store } = await notifaiClient(t, { unloaded: new Set(['notice-lib-2']) });
+  const payload = parseText(await client.callTool({
+    name: 'campus_public_search', arguments: { scope: 'notifai', noticeId: 'notice-lib-2', keyword: '秘密', interests: ['密码'] }
+  }));
+  assert.ok(payload.notifai.item.cleanContent.length > 0);
+  assert.deepEqual(store.calls.fetched, ['notice-lib-2'], 'the body request carries only the notice id');
+  assert.deepEqual(store.calls.list, [], 'a detail read runs no list query');
+});
+
+test('campus_public_search scope=notifai resolves the research collision and allows sort=time', async (t) => {
+  const dataDir = tempDir(t, 'dsh-campus-mcp-collision-');
+  seedPublicData(dataDir);
+  const legacy = { id: 'news-research:/info/1055/124.htm', source: 'news-research', title: '测试科研进展',
+    url: 'https://news.ustc.edu.cn/info/1055/124.htm', date: '2026-12-01', time: null, location: null, start: null, end: null };
+  writeFileSync(join(dataDir, 'feed.json'), JSON.stringify({ version: 1,
+    sources: { 'news-research': { items: [legacy], fetchedAt: Date.now(), error: null } }
+  }));
+  const store = notifaiStore();
+  const registered = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { notifai: store });
+  const client = await connect(t, { ...registered, env: { ...registered.env, CAMPUS_MCP_DATA_DIR: dataDir } });
+  const notifai = notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', category: 'research' } }));
+  assert.equal(notifai.status, 'ok');
+  assert.equal(store.calls.list.at(-1).data.category, 'research');
+
+  const legacySearch = parseText(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'feed', category: 'research' } }));
+  assert.equal(legacySearch.feed.items[0]?.title, legacy.title);
+  assert.equal(store.calls.list.length, 1, 'the legacy scope keeps the legacy meaning of research');
+
+  const timed = notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', sort: 'time' } }));
+  assert.equal(timed.status, 'ok');
+  assert.equal(store.calls.list.at(-1).data.sort, 'time');
+});
+
+test('campus_public_search scope=notifai implies onlyDeadlines from deadlineDays', async (t) => {
+  const { client, store } = await notifaiClient(t);
+  notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', deadlineDays: 7 } }));
+  let call = store.calls.list.at(-1);
+  assert.equal(call.data.view, 'deadlines');
+  assert.equal(call.data.sort, 'deadline');
+  assert.equal(call.trusted.deadlineDays, 7);
+
+  notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', deadlineDays: 7, sort: 'time' } }));
+  call = store.calls.list.at(-1);
+  assert.equal(call.data.view, 'deadlines', 'the implied deadline filter still applies');
+  assert.equal(call.data.sort, 'time', 'an explicit sort wins over the implied deadline order');
+
+  notifaiPayload(await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai' } }));
+  call = store.calls.list.at(-1);
+  assert.equal(call.data.view, undefined);
+  assert.equal(call.data.sort, 'recommended');
+});
+
+test('campus_public_search scope=notifai wakes a cold cache once and reads offline when upstream is down', async (t) => {
+  let syncs = 0;
+  let ready = false;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const store = notifaiStore({
+    status: { state: 'idle', lastSyncAt: null, cachedCount: 0, lastUpstreamCrawlAt: null, bookmarkedCount: 0, upcomingDeadlines7d: 0 },
+    list: (data, trusted, items) => {
+      // After the failed cold start the host keeps serving whatever is cached.
+      const visible = ready ? items : [];
+      return { items: visible, total: visible.length, sync: { state: 'degraded', lastSyncAt: null, cachedCount: visible.length,
+        bookmarkedCount: 0, upcomingDeadlines7d: 0, retentionDays: 180, upstreamError: 'connect ETIMEDOUT SECRET-HOST api.notifai.top' } };
+    },
+    methods: {
+      sync: async (options) => {
+        store.calls.sync.push(options);
+        syncs += 1;
+        await gate;
+        ready = true;
+        return {};
+      },
+      status: () => ({ state: 'idle', lastSyncAt: null, cachedCount: 0 })
+    }
+  });
+  const entry = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { notifai: store });
+  const client = await connect(t, entry);
+
+  const first = client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', keyword: '选课' } });
+  const second = client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai', keyword: '补考' } });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(syncs, 1, 'concurrent cold starts share one sync');
+  release();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  for (const result of [firstResult, secondResult]) {
+    const notifai = notifaiPayload(result);
+    assert.equal(notifai.status, 'ok');
+    assert.equal(notifai.sync.state, 'degraded');
+    assert.equal(notifai.total, 2, 'a concurrent caller must wait for the shared cold start');
+    assert.equal(notifai.sync.upstreamError, 'NotifAI 暂时无法同步，以下内容来自本机缓存。');
+    assert.equal(JSON.stringify(result).includes('SECRET-HOST'), false, 'raw upstream errors stay in the host');
+    assert.equal(JSON.stringify(result).includes('ETIMEDOUT'), false);
+  }
+  assert.equal(store.calls.sync.length, 1);
+  assert.deepEqual(store.calls.sync[0], {}, 'the cold-start sync never forwards the search words');
+  assert.equal(store.calls.list.every((call) => call.trusted.searchChannel === 'chat'), true);
+
+  await client.callTool({ name: 'campus_public_search', arguments: { scope: 'notifai' } });
+  assert.equal(store.calls.sync.length, 1, 'later calls do not repeat the cold start');
+});
+
+test('campus_public_search keeps legacy scopes and rejects NotifAI-only options outside notifai', async (t) => {
+  const dataDir = tempDir(t, 'dsh-campus-mcp-legacy-');
+  seedPublicData(dataDir);
+  const store = notifaiStore();
+  const registered = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { notifai: store });
+  const entry = { ...registered, env: { ...registered.env, CAMPUS_MCP_DATA_DIR: dataDir } };
+  const client = await connect(t, entry);
+
+  const legacy = parseText(await client.callTool({ name: 'campus_public_search', arguments: { keyword: '测试', source: 'news' } }));
+  assert.equal(legacy.feed.items.length, 1);
+  assert.equal(legacy.feed.items[0].url, 'https://news.ustc.edu.cn/info/1055/123.htm');
+  assert.equal(legacy.materials, null);
+  assert.equal(legacy.notifai, undefined);
+  assert.equal(store.calls.list.length, 0, 'legacy scopes never touch the NotifAI store');
+
+  const materials = parseText(await client.callTool({ name: 'campus_public_search', arguments: { query: '001046' } }));
+  assert.equal(materials.feed, null);
+  assert.equal(materials.materials.resources.length, 1);
+
+  for (const arguments_ of [{ scope: 'all', category: 'not_a_category' }, { scope: 'all', deadlineDays: 7 },
+    { scope: 'feed', onlyDeadlines: true }, { scope: 'feed', noticeId: 'notice-exam-1' },
+    { scope: 'materials', contentType: 'notice' },
+    { scope: 'notifai', category: 'Bad Key' }, { scope: 'notifai', query: '001046' }]) {
+    const invalid = await client.callTool({ name: 'campus_public_search', arguments: arguments_ });
+    assert.equal(invalid.isError, true, JSON.stringify(arguments_));
+  }
+  assert.equal(store.calls.list.length, 0, 'rejected legacy calls never widen into NotifAI');
+});
+
+test('NotifAI pipe handlers are mounted only with the host service and hide it from other hosts', async (t) => {
+  const bare = createHostHandlers({});
+  assert.equal(bare['notifai-search'], undefined);
+  assert.equal(bare['notifai-detail'], undefined);
+  const pipe = await createCampusPipe({ handlers: bare });
+  t.after(() => pipe.close());
+  const unknown = await pipeRequest(pipe, { op: 'notifai-search', args: {} });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error, 'bad-request');
+
+  const store = notifaiStore();
+  const withService = await createCampusPipe({ handlers: createHostHandlers({ ustcNotifAi: store }) });
+  t.after(() => withService.close());
+  const listed = await pipeRequest(withService, { op: 'notifai-search', args: { offset: 0, pageSize: 2 } });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.result.items.length, 2);
+  assert.equal(JSON.stringify(listed).includes('SECRET'), false);
+  assert.equal(JSON.stringify(listed).includes('bookmarked'), false);
+  assert.equal(JSON.stringify(listed).includes('todoItemId'), false);
+  assert.deepEqual(store.calls.list[0].trusted, { offset: 0, deadlineDays: 30, searchChannel: 'chat', publicOnly: true });
+
+  const detail = await pipeRequest(withService, { op: 'notifai-detail', args: { id: 'notice-exam-1' } });
+  assert.equal([...detail.result.item.cleanContent].length, 4_000);
+  const absent = await pipeRequest(withService, { op: 'notifai-detail', args: { id: 'notice-gone' } });
+  assert.equal(absent.ok, true);
+  assert.equal(absent.result.item, null);
+});
+
+test('NotifAI search describes only the matched sources, at most 15, over a 137 source catalog', async (t) => {
+  const catalog = Array.from({ length: 137 }, (_, index) => ({
+    id: `src-${index}`, name: `来源${index}号`, group: index % 2 ? '二级学院' : '校级部门', count: 3
+  }));
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    id: `notice-${index}`, title: `通知 ${index}`, sourceId: `src-${index}`, source: `来源${index}号`, sourceGroup: '校级部门',
+    categories: ['admin'], contentType: 'notice', publishDate: '2026-12-01', deadline: null, aiSummary: '', targetAudience: '',
+    originUrl: null, attachments: [], contentLoaded: true, cleanContent: '', bookmarked: false, todoItemId: null, upstreamMissing: false
+  }));
+  const store = notifaiStore({ list: () => ({ items, total: 20, sources: catalog, categories: [], sync: { state: 'ok' } }) });
+  const pipe = await createCampusPipe({ handlers: createHostHandlers({ ustcNotifAi: store }) });
+  t.after(() => pipe.close());
+  const { ok, result } = await pipeRequest(pipe, { op: 'notifai-search', args: { pageSize: 30 } });
+  assert.equal(ok, true);
+  assert.equal(result.sources.length, 15, 'the catalog of 137 sources is never dumped');
+  assert.deepEqual(result.sources[0], { id: 'src-0', name: '来源0号', group: '校级部门', count: 3 });
+  assert.equal(result.sources.some((entry) => entry.id === 'src-99'), false, 'sources without a hit are not described');
+  assert.equal(JSON.stringify(result).length < 12_000, true, 'the response stays small');
+});
+
+test('campus_feed_feedback profile returns the original profile with a redacted effective identity and used source labels', async (t) => {
+  const profile = {
+    shortTermInterests: [{ term: '选课', weight: 0.5 }],
+    pinnedInterests: ['古琴'],
+    topics: [{ id: 'academic_course', label: '选课教务与培养', sourceLabels: ['资讯反馈'] }],
+    topSources: [{ source: 'notifai:teach', ctr: 0.6 }, { source: 'news', ctr: 0.4 }],
+    mutedTopics: [],
+    weights: { shortTerm: 0.24 },
+    stats: { totalPositive: 2 },
+    identity: {
+      autoEnabled: true,
+      youthGapBoostEnabled: false,
+      auto: { major: '数学与应用数学', studentId: 'PB00000001', colleges: ['少年班学院'] },
+      manual: { major: '计算机科学与技术', gradeYear: 2024 },
+      effective: {
+        degreeLevel: 'undergrad', gradeYear: 2024, colleges: ['少年班学院', 'PB00000001 计算机学院', 'xsyxx1@mail.ustc.edu.cn'],
+        major: '计算机科学与技术', hasMinor: true, campusZones: ['main', 'east'], focusStages: ['course_credits', 'secret_stage'],
+        youthGapModules: ['美', '劳育', '劳动', '劳']
+      },
+      autoSources: ['教务学籍信息']
+    },
+    sourceLabels: { 'notifai:teach': 'NotifAI · 教务处', news: '学校新闻', 'notifai:unused': 'NotifAI · 无人引用' },
+    accountScopedProfile: { accountKey: 'SECRET-ACCOUNT-KEY', fields: {} },
+    futureField: 'SECRET-FUTURE-FIELD'
+  };
+  const campus = { feedProfile: () => profile, recordFeedFeedback: () => ({ ok: true }), tuneFeedTopic: () => ({ status: 'forbidden' }) };
+  const registered = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { campus });
+  const client = await connect(t, registered);
+  const { tools } = await client.listTools();
+  const names = tools.map((tool) => tool.name).sort();
+  assert.deepEqual(names, ['calendar_edit', 'calendar_list', 'campus_custom_feeds', 'campus_feed_feedback', 'campus_public_search',
+    'campus_tune_feed_topic', 'course_reviews', 'school_timetable', 'school_timetable_status']);
+
+  const result = parseText(await client.callTool({ name: 'campus_feed_feedback', arguments: { action: 'profile' } }));
+  assert.deepEqual(result.shortTermInterests, profile.shortTermInterests);
+  assert.deepEqual(result.pinnedInterests, ['古琴']);
+  assert.deepEqual(result.topics, profile.topics);
+  assert.deepEqual(result.stats, { totalPositive: 2 });
+  assert.deepEqual(result.identity, {
+    autoEnabled: true,
+    youthGapBoostEnabled: false,
+    effective: {
+      degreeLevel: 'undergrad', gradeYear: 2024, colleges: ['少年班学院'], major: '计算机科学与技术', hasMinor: true,
+      campusZones: ['main'], focusStages: ['course_credits'], youthGapModules: ['美育', '劳育']
+    }
+  });
+  assert.deepEqual(result.sourceLabels, { 'notifai:teach': 'NotifAI · 教务处', news: '学校新闻' });
+  const text = JSON.stringify(result);
+  for (const secret of ['SECRET', 'PB00000001', 'xsyxx1', 'studentId', 'accountKey', 'autoSources', '"auto"', '"manual"', 'secret_stage']) {
+    assert.equal(text.includes(secret), false, `${secret} must not reach the model`);
+  }
+  assert.deepEqual(Object.keys(result).sort(), [
+    'identity', 'mutedTopics', 'pinnedInterests', 'shortTermInterests', 'sourceLabels', 'stats', 'topics', 'topSources', 'weights'
+  ].sort(), 'only allow-listed keys are returned');
+});
+
+test('the host injects the NotifAI service and the child registers no NotifAI tool name', async () => {
+  assert.equal(inject.includes('ustcNotifAi'), true);
+  assert.equal(inject.includes('profileContext'), true);
 });

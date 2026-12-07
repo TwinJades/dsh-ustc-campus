@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { z } from 'zod';
 import { CampusInputError, MAX_ICS, openCampus } from './state.mjs';
 import { createSchool } from './school.mjs';
 import { localMidnight } from './calendar.mjs';
@@ -17,8 +18,21 @@ import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
 import { createTrainingPlan } from './training-plan.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
+import { createNotifAi } from './notifai.mjs';
+import { createUpdater } from './updater.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
+
+const identityChanges = z.strictObject({
+  autoEnabled: z.boolean().optional(), youthGapBoostEnabled: z.boolean().optional(), resetManual: z.boolean().optional(),
+  manual: z.strictObject({
+    degreeLevel: z.enum(['undergrad', 'master', 'phd']).nullable().optional(),
+    gradeYear: z.number().int().min(2000).max(2100).nullable().optional(),
+    colleges: z.array(z.string().max(80)).max(8).optional(), major: z.string().max(100).nullable().optional(),
+    hasMinor: z.boolean().optional(), campusZones: z.array(z.enum(['main', 'gaoxin'])).max(2).optional(),
+    focusStages: z.array(z.enum(['course_credits', 'youth_credits', 'research_competition', 'grad_admission', 'abroad', 'career'])).max(6).optional()
+  }).optional()
+});
 
 async function readBoundedBody(request, limit) {
   const reader = request.body?.getReader();
@@ -63,12 +77,25 @@ export function apply(ctx) {
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
   const personal = createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary,
+    currentEpoch: () => accountEpoch,
     onYouthRegistrations: snapshot => {
       campus.setFeedAccount(snapshot.accountKey);
       campus.syncYouthRegistrationSnapshot(snapshot);
     },
     createExams: cache => createExams({ withSchoolContext: school.withSchoolContext, cache }) });
   const { exams } = personal;
+  const notifai = createNotifAi({ dir, recommender: campus.recommender,
+    recommendationContext: () => campus.recommendationContext(personal.courseTitles(), reconcileIdentity()),
+    localRevision: campus.localRevision,
+    mutateItem: campus.mutateItem,
+    findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
+  });
+  const updater = createUpdater({ ctx, dir });
+  const localOps = new Map([
+    ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
+    ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
+    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate]
+  ]);
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
   const trainingPlan = createTrainingPlan({
@@ -92,6 +119,40 @@ export function apply(ctx) {
   const libraryApprovals = new Map();
   let accountSignal = new AbortController();
   let accountEpoch = 0;
+  let profileSnapshot, profileOwner;
+  function reconcileIdentity() {
+    const accountKey = school.feedAccountKey();
+    campus.setFeedAccount(accountKey);
+    const snapshot = personal.recommendationSnapshot();
+    if (profileSnapshot !== snapshot || profileOwner !== accountKey) {
+      profileSnapshot = snapshot;
+      profileOwner = accountKey;
+      if (accountKey) campus.recommender.setAccountProfile({ accountKey, fields: snapshot.fields, sources: snapshot.sources });
+    }
+    const behavioral = campus.recommender.identityAutoEnabled()
+      ? new Set([...campus.recommendationCampusZones(snapshot), ...(!accountKey ? transit.campusZones() : [])]) : [];
+    campus.recommender.setBehaviorCampusZones([...behavioral]);
+    return snapshot;
+  }
+
+  function refreshIdentity(readTrainingPlan = trainingPlan.read) {
+    if (school.status().state !== 'connected' || !school.feedAccountKey() || !campus.recommender.identityAutoEnabled()) return;
+    const epoch = accountEpoch;
+    void personal.refreshRecommendationProfile({ readTrainingPlan })
+      .then(() => { if (epoch === accountEpoch) reconcileIdentity(); }).catch(() => {});
+  }
+
+  function readFeedProfile() {
+    reconcileIdentity();
+    refreshIdentity();
+    return { ...campus.feedProfile(), sourceLabels: { ...campus.sourceLabels(), ...notifai.sourceLabels() } };
+  }
+
+  function recordFeedFeedback(data) {
+    if (data.action === 'reset' && data.confirm !== true) throw new CampusInputError('请先确认清空本地兴趣画像。');
+    const result = campus.recordFeedFeedback(data);
+    return result?.profile ? { ...result, profile: readFeedProfile() } : result;
+  }
   function invalidateAccountData() {
     accountEpoch++;
     accountSignal.abort();
@@ -102,14 +163,18 @@ export function apply(ctx) {
     youthActions.clear();
     campus.clearExtraFeedData();
     campus.setFeedAccount(null);
+    profileSnapshot = profileOwner = undefined;
+    campus.recommender.setBehaviorCampusZones([]);
     personal.invalidate();
   }
   campus.setFeedAccount(school.feedAccountKey());
   const queryFeed = (data = {}) => {
-    campus.setFeedAccount(school.feedAccountKey());
-    return campus.queryFeed({ ...data, courseTitles: personal.courseTitles(), ...personal.feed() });
+    const recommended = data.sort === 'recommended' || data.sort === 'recommend';
+    const trusted = recommended ? reconcileIdentity() : undefined;
+    return campus.queryFeed({ ...data, ...(recommended && { courseTitles: personal.courseTitles() }), ...personal.feed() }, trusted);
   };
   async function refreshFeed(options = {}) {
+    refreshIdentity();
     const [result] = await Promise.all([
       campus.refresh(options), personal.refreshFeed(options.force === true)
     ]);
@@ -264,6 +329,8 @@ export function apply(ctx) {
   }
 
   async function dispatchOwner(op,data) {
+    const localOp = localOps.get(op);
+    if (localOp) return localOp(data);
     if(op==='agenda-local') return campus.agenda({ ...data, includeDemo: false });
     if(op==='demo-agenda') {
       if (!canUseDemo()) throw new CampusInputError('示例日程只在未登录学校账号时使用。');
@@ -274,6 +341,7 @@ export function apply(ctx) {
       campus.validateAgendaRange(data.from, data.through);
       const epoch = accountEpoch;
       const { schoolEntries, ...metadata } = await personal.agenda(data);
+      if (epoch === accountEpoch) refreshIdentity();
       const accountState = school.status().state;
       const demoAvailable = accountState === 'signed_out' && !school.ownsCachedData();
       const range = { from: data.from, through: data.through, includeDemo: demoAvailable };
@@ -301,13 +369,21 @@ export function apply(ctx) {
     if(op==='item-find') return campus.findItems(data,{includeSchool:true});
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
     if(op==='school-logout') return school.logout();
-    if(op==='school-login') return school.login({manual:data.manual===true});
+    if(op==='school-login') {
+      const result = await school.login({ manual: data.manual === true });
+      refreshIdentity();
+      return result;
+    }
     if(op==='school-credentials-save') return school.saveCredentials(data);
     if(op==='bb-requests') return bbActions.list();
     if(op==='bb-status') return bbActions.status(data.id);
     if(op==='grade-terms') return grades.terms();
     if(op==='grade-read') return grades.read(data);
-    if(op==='plan-read') return trainingPlan.read();
+    if(op==='plan-read') {
+      const opened = trainingPlan.read();
+      refreshIdentity(() => opened);
+      return opened;
+    }
     if(op==='school-exams') return exams.read(data);
     if(op==='campus-shuttle') return transit.read({ ...data, autoResolve: true });
     if(op==='library-space-categories') return librarySpaces.categories();
@@ -327,10 +403,14 @@ export function apply(ctx) {
       await refreshFeed({ force: data.force === true });
       return queryFeed({ ...data, recordSearch: false });
     }
-    if(op==='feed-feedback') return campus.recordFeedFeedback(data);
-    if(op==='feed-profile') {
-      campus.setFeedAccount(school.feedAccountKey());
-      return campus.feedProfile();
+    if(op==='feed-feedback') return recordFeedFeedback(data);
+    if(op==='feed-profile') return readFeedProfile();
+    if(op==='feed-profile-identity') {
+      const patch = identityChanges.safeParse(data);
+      if (!patch.success) throw new CampusInputError('校园身份设置无效。');
+      campus.recommender.setIdentityPreferences(patch.data);
+      if (patch.data.autoEnabled === true) profileSnapshot = undefined;
+      return { status: 'saved', profile: readFeedProfile() };
     }
     if(op==='feed-tune') {
       if (data.action !== 'undo') throw new CampusInputError('请通过对话工具调整单个话题。');
@@ -349,8 +429,10 @@ export function apply(ctx) {
     ...campus,
     agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
+    feedProfile: readFeedProfile,
     refresh: refreshFeed
   });
+  ctx.provide('ustcNotifAi', { list: notifai.list, sync: notifai.sync, status: notifai.status, detail: notifai.detail, cachedDetail: notifai.cachedDetail });
   ctx.provide('ustcSchool', { ...school, async agenda(data) {
     campus.validateAgendaRange(data?.from, data?.through);
     return personal.timetableFor(data);
@@ -382,7 +464,14 @@ export function apply(ctx) {
   });
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
-  ctx.effect(() => async () => { accountSignal.abort(); personal.close(); campus.close(); await school.close(); });
+  ctx.effect(() => async () => {
+    accountEpoch++;
+    accountSignal.abort();
+    notifai.close();
+    personal.close();
+    campus.close();
+    await school.close();
+  });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {

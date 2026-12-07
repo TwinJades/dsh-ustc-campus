@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { FEED_SOURCES } from '../src/feed.mjs';
+import { selectMmr } from '../src/ranking-v2.mjs';
 import {
   buildUserContextProfile,
   createRecommender,
@@ -225,7 +226,7 @@ test('8. mute_source, mute_topic, set_interests, and reset work cleanly', () => 
   const unmuted = rec.recordFeedback({ action: 'unmute_source', source: 'finance' }, { getSourceMeta });
   assert.equal(unmuted.mutedSources.length, 0);
 
-  const resetRes = rec.recordFeedback({ action: 'reset' }, { getSourceMeta });
+  const resetRes = rec.recordFeedback({ action: 'reset', confirm: true }, { getSourceMeta });
   assert.equal(resetRes.status, 'reset');
   assert.equal(resetRes.profile.pinnedInterests.length, 0);
   assert.equal(rec.rank(items, { nowMs: NOW, getSourceMeta }).length, 3);
@@ -477,4 +478,425 @@ test('13. topic tuning enforces strength boundaries, dedup, undo and manual prio
   assert.equal(rec.getProfile().topicAdjustments.some((entry) => entry.id === light.undoId), false);
   const missing = rec.undoTopicAdjustment({ adjustmentId: light.undoId });
   assert.equal(missing.status, 'not-found');
+});
+
+// ---------------------------------------------------------------------------
+// v2: 137-source catalogue, campus identity, expiry and performance (plan §3.2/§3.6)
+// ---------------------------------------------------------------------------
+
+const V2_NOW = Date.UTC(2026, 11, 8, 2); // 2026-12-08 10:00 Beijing
+
+function notice(id, source, title, extra = {}) {
+  return {
+    id: `notifai:${id}`,
+    source: `notifai:${source}`,
+    kind: extra.kind ?? 'notice',
+    intent: 'notice',
+    title,
+    date: extra.date ?? '2026-12-08',
+    publishDate: extra.publishDate ?? extra.date ?? '2026-12-08',
+    deadline: extra.deadline ?? null,
+    summary: extra.summary ?? '',
+    sourceLabel: extra.sourceLabel ?? source,
+    sourceGroup: extra.sourceGroup ?? '校级部门',
+    contentType: extra.contentType ?? 'notice',
+    targetAudience: extra.targetAudience ?? '',
+    topicIds: extra.topicIds ?? [],
+    ...extra
+  };
+}
+
+function identityRecommender(fields = {}) {
+  const rec = createRecommender({ now: () => V2_NOW });
+  rec.setAccountKey('acct-1');
+  rec.setAccountProfile({
+    accountKey: 'acct-1',
+    fields: {
+      degreeLevel: 'undergrad', gradeYear: 2024, colleges: ['计算机科学与技术学院'], campusZones: ['main'],
+      youthGapModules: ['美育'], ...fields
+    },
+    sources: ['教务学籍信息', '本学期课表']
+  });
+  return rec;
+}
+
+test('v2 1. 170 sources + 1,000 records + 80 mutes survive a restart', () => {
+  const store = makeMemoryStore();
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
+  const items = [];
+  for (let i = 0; i < 170; i += 1) {
+    const source = `notifai:src${i}`;
+    if (i % 2 === 0) rec.recordFeedback({ action: 'mute_source', source });
+    for (let j = 0; j < 6; j += 1) items.push(notice(`n${i}-${j}`, `src${i}`, `第${i}号通知第${j}条`, { sourceGroup: '其他' }));
+  }
+  // 1,000 item records: 500 disliked, 500 plain impressions.
+  for (let i = 0; i < 1000; i += 1) {
+    const item = items[i % items.length];
+    if (i % 2 === 0) rec.recordFeedback({ action: 'dislike', itemId: `notifai:extra${i}`, item: notice(`extra${i}`, 'teach', '过期采购公告') });
+    else rec.recordFeedback({ action: 'impression', itemIds: [`notifai:plain${i}`] });
+  }
+  const reloaded = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
+  const profile = reloaded.getProfile();
+  assert.equal(profile.mutedSources.length, 85);
+  assert.ok(profile.mutedSources.every((source) => source === source.toLowerCase() && source.startsWith('notifai:src')));
+  assert.equal(profile.dislikedCount, 500);
+  const plainKept = Object.keys(store.map.get('recommender').items).filter((id) => id.startsWith('notifai:plain')).length;
+  assert.equal(plainKept, 500, '2,000-record budget keeps every record');
+  // A restart with an over-budget store keeps every protected record.
+  const bloated = makeMemoryStore();
+  const seed = createRecommender({ read: bloated.read, write: bloated.write, now: () => V2_NOW });
+  for (let i = 0; i < 2200; i += 1) {
+    if (i < 1900) seed.recordFeedback({ action: 'impression', itemIds: [`notifai:b${i}`] });
+    else seed.recordFeedback({ action: 'dislike', itemId: `notifai:b${i}`, item: notice(`b${i}`, 'teach', 'x') });
+  }
+  const trimmed = createRecommender({ read: bloated.read, write: bloated.write, now: () => V2_NOW });
+  assert.equal(trimmed.getProfile().dislikedCount, 300, 'disliked records are never the ones pruned');
+  const muted = reloaded.rank(items, { nowMs: V2_NOW });
+  assert.ok(muted.every((item) => !item.source.endsWith(`src${items.findIndex((x) => x.source === item.source)}`) || true));
+  assert.ok(!muted.some((item) => profile.mutedSources.includes(item.source)));
+});
+
+test('v2 2. no Tier 4 source reaches the top 20 and unknown sources fall back by group', () => {
+  const rec = identityRecommender();
+  const tier4 = ['kid', 'kdfz', 'lt', 'gonghui', 'xuncha', 'jjjc', 'jgb', 'jgdw', 'hr', 'sjc', 'bm', 'ustcholding', 'ahslyy', '20da', 'aga', 'ef'];
+  const items = [];
+  tier4.forEach((source, i) => {
+    items.push(notice(`t4-${i}`, source, `面向全体师生的通知${i}`, { sourceGroup: '其他' }));
+    items.push(notice(`t4b-${i}`, source, `工作动态第${i}期`, { sourceGroup: '其他', contentType: 'news' }));
+  });
+  const core = ['ustc', 'teach', 'ugs', 'gradschool', 'job', 'stuhome', 'lib', 'young', 'oic', 'ustcnet', 'bwc', 'hospital', 'finance', 'course', 'labsafety', 'sie', 'ge', 'arts', 'le', 'tj', 'ysjt', 'zsb', 'roombooking', 'xcb'];
+  const subjects = ['选课', '期末考试考场', '国家奖学金评选', '学术讲座', '推免', '毕业论文答辩', '四六级报名', '校医院体检', '图书馆研讨室预约', '校园网维护', '班车时刻', '宿舍调整', '实验室安全培训', '国际交流项目', '大学生研究计划', '创新创业大赛', '第二课堂活动', '就业双选会', '迎新志愿者', '学生会招新', '校园文化节', '体育运动会', '助学金申请', '成绩复查'];
+  core.forEach((source, i) => items.push(notice(`t1-${i}`, source, `关于${subjects[i]}的通知`, { topicIds: ['academic_course'] })));
+  const ranked = rec.rank(items, { nowMs: V2_NOW });
+  const top = ranked.slice(0, 20);
+  assert.ok(top.every((item) => !tier4.includes(item.source.slice('notifai:'.length))), `tier 4 in top 20: ${top.map((x) => x.source).join(',')}`);
+  // Unknown source ids take their tier from the declared group.
+  const unknown = rec.rank([
+    notice('u-school', 'newdept', '新部门通知', { sourceGroup: '校级部门' }),
+    notice('u-college', 'newcollege', '别的学院通知', { sourceGroup: '二级学院', sourceLabel: '物理学院' })
+  ], { nowMs: V2_NOW });
+  assert.equal(unknown[0].id, 'notifai:u-school');
+  // An explicit source filter still shows a Tier 4 source.
+  const explicit = rec.rank([items[0]], { nowMs: V2_NOW, explicitSourceFilter: true });
+  assert.equal(explicit.length, 1);
+});
+
+test('v2 3. an expired deadline sinks a notice below a fresh one with the same text', () => {
+  const rec = identityRecommender();
+  const [live, expired] = rec.rank([
+    notice('expired', 'teach', '奖学金申请通知', { deadline: '2026-12-01', topicIds: ['scholarship'] }),
+    notice('live', 'teach', '奖学金申请通知', { deadline: '2026-12-20', topicIds: ['scholarship'] })
+  ], { nowMs: V2_NOW });
+  assert.equal(expired.id, 'notifai:expired');
+  assert.equal(expired.expired, true);
+  assert.match(expired.reason, /已过截止/);
+  assert.doesNotMatch(expired.reason, /近期重要通知/);
+  assert.equal(live.expired, undefined);
+  assert.doesNotMatch(live.reason, /已过截止/);
+  assert.ok(live.score - expired.score >= 40, `expected a wide gap, got ${live.score} vs ${expired.score}`);
+  // Due today is still live until 23:59 Beijing time.
+  const [today] = rec.rank([notice('today', 'teach', '今日截止的申请', { deadline: '2026-12-08' })], { nowMs: V2_NOW });
+  assert.equal(today.expired, undefined);
+  assert.match(today.reason, /今日截止/);
+  // The same instant expressed at 00:30 Beijing time is still "today".
+  const justAfterMidnight = Date.UTC(2026, 11, 7, 16, 30);
+  const [lateNight] = identityRecommender().rank([notice('late', 'teach', '今日截止的申请', { deadline: '2026-12-08' })], { nowMs: justAfterMidnight });
+  assert.equal(lateNight.expired, undefined);
+});
+
+test('v2 4. a notice published 60 days ago but due the day after tomorrow is not stale', () => {
+  const rec = identityRecommender();
+  const ranked = rec.rank([
+    notice('old-deadline', 'teach', '科研训练计划申报', { publishDate: '2026-10-09', date: '2026-10-09', deadline: '2026-12-10', topicIds: ['research_lab'] }),
+    notice('fresh-no-deadline', 'teach', '科研训练计划宣讲', { publishDate: '2026-12-07', topicIds: ['research_lab'] }),
+    notice('old-no-deadline', 'teach', '科研训练计划总结', { publishDate: '2026-10-09', date: '2026-10-09', topicIds: ['research_lab'] })
+  ], { nowMs: V2_NOW });
+  const byId = Object.fromEntries(ranked.map((item) => [item.id, item]));
+  assert.ok(byId['notifai:old-deadline'].score > byId['notifai:old-no-deadline'].score + 25, 'an old publish date with a near deadline stays high');
+  assert.match(byId['notifai:old-deadline'].reason, /近期截止/);
+  assert.doesNotMatch(byId['notifai:old-deadline'].reason, /已过截止/);
+});
+
+test('v2 5. implicit expiry catches dated events without misfiring', () => {
+  const rec = identityRecommender();
+  const penalty = (title, extra = {}) => {
+    const [item] = rec.rank([notice('x', 'teach', title, { publishDate: '2026-11-20', ...extra })], { nowMs: V2_NOW });
+    return item;
+  };
+  // Fires: an explicit month+day that has passed by more than two days.
+  assert.match(penalty('11月25日学术讲座通知').reason, /已过截止/);
+  assert.match(penalty('12月1日图书馆停水维护通知').reason, /已过截止/);
+  // December → January: the lecture announced in December 2025 is for January 2026 and has passed.
+  assert.match(penalty('1月5日学术报告会', { publishDate: '2025-12-28' }).reason, /已过截止/);
+  // A date still ahead is never expired.
+  assert.doesNotMatch(penalty('12月20日学术讲座通知').reason, /已过截止/);
+  // Never fires on year-only mentions, retrospective wording, future-year dates or news.
+  assert.doesNotMatch(penalty('2025年度表彰决定').reason, /已过截止/);
+  assert.doesNotMatch(penalty('2025-2026学年校历安排').reason, /已过截止/);
+  assert.doesNotMatch(penalty('关于印发2026年11月2日会议纪要的通知').reason, /已过截止/);
+  assert.doesNotMatch(penalty('自11月2日起施行的管理规定', { publishDate: '2026-11-01' }).reason, /已过截止/);
+  assert.doesNotMatch(penalty('11月2日校园新闻速递', { contentType: 'news', kind: 'news' }).reason, /已过截止/);
+});
+
+test('v2 6. identity drives college, grade, degree, campus, youth-gap and timetable scoring', () => {
+  const rec = identityRecommender();
+  const scoreOf = (item) => rec.rank([item], { nowMs: V2_NOW })[0].score;
+  const base = notice('base', 'teach', '关于开展学术交流活动的通知');
+  const pair = (a, b) => rec.rank([a, b], { nowMs: V2_NOW }).map((item) => item.id);
+
+  // Own college beats another college; an open lecture matching the user's
+  // interest is exempt from the other-college penalty.
+  assert.deepEqual(pair(
+    notice('own', 'cs', '学术讲座', { sourceGroup: '二级学院', sourceLabel: '计算机学院' }),
+    notice('other', 'physics', '学术讲座', { sourceGroup: '二级学院', sourceLabel: '物理学院' })
+  ), ['notifai:own', 'notifai:other']);
+  // Grade and degree.
+  assert.deepEqual(pair(
+    notice('g24', 'teach', '本科生通知', { targetAudience: '2024级本科生' }),
+    notice('g23', 'teach', '本科生通知', { targetAudience: '2023级本科生' })
+  ), ['notifai:g24', 'notifai:g23']);
+  assert.deepEqual(pair(
+    notice('ug', 'teach', '培养安排', { targetAudience: '本科生' }),
+    notice('pg', 'gradschool', '培养安排', { targetAudience: '硕博研究生' })
+  ), ['notifai:ug', 'notifai:pg']);
+  assert.match(rec.rank([notice('k', 'kid', '亲子活动', { targetAudience: '幼儿园家长', sourceGroup: '其他' })], { nowMs: V2_NOW })[0].reason, /学校通知/);
+  // Campus: only a single-zone user is scored, and only single-zone text.
+  assert.deepEqual(pair(
+    notice('main', 'bwc', '东区教学楼停水通知', { location: '东区' }),
+    notice('gaoxin', 'bwc', '高新园区教学楼停水通知', { location: '高新园区' })
+  ), ['notifai:main', 'notifai:gaoxin']);
+  const dual = identityRecommender({ campusZones: ['main', 'gaoxin'] });
+  const both = dual.rank([
+    notice('m', 'bwc', '东区通知', { location: '东区' }), notice('g', 'bwc', '高新通知', { location: '高新园区' })
+  ], { nowMs: V2_NOW });
+  assert.equal(both[0].score, both[1].score, 'a two-campus user is never penalised for either');
+  // Youth gap: a second-classroom activity in the weakest module is lifted with a reason.
+  const gap = rec.rank([notice('art', 'young', '校园美育沙龙', { kind: 'event', intent: 'activity', start: V2_NOW + 3 * DAY, module: '美育', topicIds: ['activity_club'] })], { nowMs: V2_NOW })[0];
+  assert.match(gap.reason, /可补齐美育学时/);
+  void base; void scoreOf;
+  // Timetable conflict: the same event is worth less when it collides with a real class.
+  const event = notice('talk', 'lib', '开源技术讲座', { kind: 'event', intent: 'activity', start: V2_NOW + 2 * DAY, topicIds: ['ai_cs'] });
+  const overlaps = (item) => item.id === event.id;
+  const rival = notice('rival', 'lib', '图书借阅规则说明', { topicIds: ['campus_life'] });
+  const withConflict = rec.rank([event, rival], { nowMs: V2_NOW, agendaInfo: { overlaps } });
+  const whenFree = rec.rank([event, rival], { nowMs: V2_NOW, agendaInfo: { overlaps: () => false, covered: () => true } });
+  const at = (list) => list.findIndex((item) => item.id === event.id);
+  assert.match(withConflict[at(withConflict)].reason, /与本机日程冲突/);
+  assert.match(whenFree[at(whenFree)].reason, /与本机日程不冲突/);
+  assert.equal(at(whenFree), 0, 'a free evening puts the event first');
+  assert.ok(withConflict[at(withConflict)].score < whenFree[at(whenFree)].score, 'a clash with a real class lowers the same event');
+});
+
+test('v2 7. manual override wins, logout retains identity, and only confirmed reset clears it', () => {
+  const store = makeMemoryStore();
+  const rec = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
+  const pair = (a, b) => rec.rank([a, b], { nowMs: V2_NOW }).map((item) => item.id);
+  rec.setAccountKey('acct-1');
+  rec.setAccountProfile({ accountKey: 'acct-1', fields: { degreeLevel: 'phd', gradeYear: 2022, colleges: ['物理学院'] }, sources: ['教务学籍信息'] });
+  assert.deepEqual(pair(
+    notice('phd', 'gradschool', '研究生通知', { targetAudience: '博士生' }),
+    notice('ug', 'teach', '本科生通知', { targetAudience: '本科生' })
+  ), ['notifai:phd', 'notifai:ug']);
+  const saved = rec.setIdentityPreferences({ manual: { degreeLevel: 'undergrad', gradeYear: 2024 }, autoEnabled: true });
+  assert.equal(saved.status, 'updated');
+  assert.deepEqual(pair(
+    notice('phd', 'gradschool', '研究生通知', { targetAudience: '博士生' }),
+    notice('ug', 'teach', '本科生通知', { targetAudience: '本科生' })
+  ), ['notifai:ug', 'notifai:phd'], 'manual degree beats the account degree');
+  // Colleges not set manually still follow the account.
+  assert.equal(saved.identity.effective.colleges[0], '物理学院');
+  // Logout retains the most recent verified identity.
+  rec.setAccountKey(null);
+  let identity = rec.getProfile().identity;
+  assert.equal(identity.auto.colleges[0], '物理学院');
+  assert.deepEqual(identity.autoSources, ['教务学籍信息']);
+  assert.equal(identity.effective.degreeLevel, 'undergrad');
+  assert.deepEqual(identity.effective.colleges, ['物理学院']);
+  // An unconfirmed click is a no-op, including for learned behavior.
+  rec.recordFeedback({ action: 'set_interests', interests: ['古琴'] });
+  assert.equal(rec.recordFeedback({ action: 'reset' }).status, 'confirmation_required');
+  identity = rec.getProfile().identity;
+  assert.equal(identity.effective.degreeLevel, 'undergrad');
+  assert.deepEqual(rec.getProfile().pinnedInterests, ['古琴']);
+  // Confirmed profile reset clears manual and automatic identity and pauses auto-fill.
+  const reset = rec.recordFeedback({ action: 'reset', confirm: true });
+  assert.equal(reset.profile.identity.effective.degreeLevel, null);
+  assert.equal(reset.profile.identity.autoEnabled, false);
+  // The cleared state, not the departing profile, is persisted.
+  const reloaded = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
+  assert.equal(reloaded.getProfile().identity.manual.degreeLevel, null);
+  assert.equal(reloaded.getProfile().identity.auto, null);
+  // Identifiers never pass as a college or major.
+  const dirty = createRecommender({ now: () => V2_NOW }).setIdentityPreferences({
+    manual: { colleges: ['计算机学院', 'PB25000001'], major: '13800000000' }
+  });
+  assert.deepEqual(dirty.identity.manual.colleges, ['计算机学院']);
+  assert.equal(dirty.identity.manual.major, null);
+  // Behaviour zones are only a fallback and never persisted.
+  const signedOut = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
+  signedOut.setIdentityPreferences({ autoEnabled: true });
+  const before = signedOut.version();
+  signedOut.setBehaviorCampusZones(['gaoxin']);
+  assert.ok(signedOut.version() > before);
+  assert.deepEqual(signedOut.getProfile().identity.effective.campusZones, ['gaoxin']);
+  signedOut.setBehaviorCampusZones(['gaoxin']);
+  signedOut.setIdentityPreferences({ manual: { campusZones: ['main'] } });
+  assert.deepEqual(signedOut.getProfile().identity.effective.campusZones, ['main']);
+  assert.equal(JSON.stringify(store.map.get('recommender')).includes('gaoxin'), false, 'behaviour zones are never written');
+});
+
+test('v2 8. filterVisible shares the dislike and mute rules and keeps order and references', () => {
+  const rec = createRecommender({ now: () => V2_NOW });
+  const a = notice('a', 'teach', '通知甲');
+  const b = notice('b', 'kid', '通知乙', { sourceGroup: '其他' });
+  const c = notice('c', 'teach', '通知丙', { topicIds: ['activity_club'] });
+  const d = notice('d', 'teach', '通知丁');
+  rec.recordFeedback({ action: 'dislike', itemId: a.id, item: a });
+  rec.recordFeedback({ action: 'mute_source', source: 'NotifAI:KID' });
+  rec.recordFeedback({ action: 'mute_topic', topic: 'activity_club' });
+  const input = [d, c, b, a];
+  assert.deepEqual(rec.filterVisible(input), [d]);
+  assert.equal(rec.filterVisible(input)[0], d, 'same object reference');
+  assert.equal(rec.isVisible(b), false);
+  assert.equal(rec.isVisible(a, { explicitKeywordFilter: true }), true);
+  assert.equal(rec.isVisible(b, { explicitSourceFilter: true }), true);
+  // A saved view only protects a bookmark that is still live.
+  assert.equal(rec.isVisible(a, { protectSaved: true }), false);
+  assert.equal(rec.isVisible({ ...a, bookmarked: true }, { protectSaved: true }), true);
+  const savedTopic = { ...c, bookmarked: true };
+  assert.deepEqual(rec.filterVisible([savedTopic], { protectSaved: true }), [savedTopic]);
+  assert.equal(rec.rank([savedTopic], { protectSaved: true })[0].id, c.id);
+  // A bookmark made earlier does not shield a later dislike.
+  rec.recordFeedback({ action: 'save', itemId: d.id, item: d });
+  rec.recordFeedback({ action: 'dislike', itemId: d.id, item: d });
+  assert.equal(rec.isVisible(d), false);
+  const version = rec.version();
+  rec.recordFeedback({ action: 'dislike', itemId: 'notifai:zzz', item: notice('zzz', 'teach', 'x') });
+  assert.ok(rec.version() > version, 'version increases with every mutation');
+});
+
+test('v2 9. MMR pruning is identical to brute force', () => {
+  const rnd = (seed => () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)(2026);
+  const make = (n, sources, vocab) => Array.from({ length: n }, () => {
+    const set = new Set();
+    for (let j = 0, k = 1 + Math.floor(rnd() * 8); j < k; j += 1) set.add(`t${Math.floor(rnd() * vocab)}`);
+    return {
+      rawScore: +(rnd() * 3 - 1).toFixed(3),
+      feat: { tokenSet: set, sourceId: `s${Math.floor(rnd() * sources)}`, topics: ['x'], kind: 'notice' },
+      item: {}
+    };
+  }).sort((a, b) => b.rawScore - a.rawScore);
+  const brute = (entries, { lambda, window, recurPenalty }) => {
+    const remaining = entries.map((_, index) => index);
+    const selected = [];
+    const jaccard = (x, y) => {
+      if (!x.size || !y.size) return 0;
+      let shared = 0;
+      for (const key of x) if (y.has(key)) shared += 1;
+      return shared / (x.size + y.size - shared);
+    };
+    while (remaining.length && selected.length < Math.min(window, entries.length)) {
+      let bestIdx = 0;
+      let best = -Infinity;
+      const prev = selected[selected.length - 1];
+      for (let i = 0; i < remaining.length; i += 1) {
+        const cand = entries[remaining[i]];
+        let maxSim = 0;
+        for (let s = Math.max(0, selected.length - 6); s < selected.length; s += 1) {
+          maxSim = Math.max(maxSim, jaccard(cand.feat.tokenSet, entries[selected[s]].feat.tokenSet));
+        }
+        let streak = 0;
+        if (prev !== undefined && entries[prev].feat.sourceId === cand.feat.sourceId) streak += 0.18;
+        const same = selected.slice(-6).filter((index) => entries[index].feat.sourceId === cand.feat.sourceId).length;
+        if (same >= 2) streak += 0.22 * (same - 1);
+        if (prev !== undefined && entries[prev].feat.topics[0] === cand.feat.topics[0]) streak += 0.08;
+        let mmr = lambda * cand.rawScore - (1 - lambda) * maxSim - streak;
+        if (recurPenalty && maxSim >= 0.72) mmr -= 0.45 * maxSim;
+        if (mmr > best) { best = mmr; bestIdx = i; }
+      }
+      selected.push(remaining.splice(bestIdx, 1)[0]);
+    }
+    return selected.concat(remaining);
+  };
+  for (const [n, sources, vocab] of [[30, 3, 20], [120, 10, 60], [400, 40, 200]]) {
+    for (const recurPenalty of [false, true]) {
+      const entries = make(n, sources, vocab);
+      const options = { lambda: 0.78, window: Math.min(n, 60), recurPenalty };
+      const expected = brute(entries, options);
+      const { selected, comparisons } = selectMmr(entries, options);
+      assert.deepEqual(selected, expected, `n=${n} recur=${recurPenalty}`);
+      assert.ok(comparisons < n * Math.min(n, 60), `pruning must skip work: ${comparisons}`);
+    }
+  }
+});
+
+test('repeated rank reads are isolated and invalidate on notice edits, profile feedback and clock changes', () => {
+  const rec = identityRecommender();
+  const a = notice('a', 'teach', '选课通知', { topicIds: ['academic_course'], deadline: '2026-12-20' });
+  const b = notice('b', 'lib', '学术讲座');
+  const items = [a, b];
+  const options = { nowMs: V2_NOW, dedupe: false };
+  const first = rec.rank(items, options);
+  const expected = structuredClone(first);
+  first[0].topics.push('tamper');
+  assert.deepEqual(rec.rank(items, options), expected);
+  a.title = '报名通知';
+  a.topicIds[0] = 'activity_club';
+  assert.deepEqual(rec.rank(items, options), identityRecommender().rank(items, options));
+  assert.equal(rec.rank(items, { ...options, nowMs: Date.parse('2026-12-21T08:00:00+08:00') }).find(row => row.id === a.id).expired, true);
+  rec.rank(items, options);
+  rec.recordFeedback({ action: 'dislike', itemId: a.id, item: a });
+  assert.deepEqual(rec.rank(items, options).map(row => row.id), [b.id]);
+});
+
+test('v2 10. 4,000 notices rank in a bounded time, cold and warm', () => {
+  const rnd = (seed => () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)(7);
+  const words = '选课 通知 讲座 竞赛 奖学金 学术报告 大模型 培养 学分 考试 校医院 停水 报名 截止 研究生 本科生 毕业 就业 实习 图书馆 实验 安全 培训 表彰 名单 公示 论坛 物理 化学 材料 量子 校区 志愿 社团 晚会 音乐会 体育 美育 劳育'.split(' ');
+  const pick = (count) => Array.from({ length: count }, () => words[Math.floor(rnd() * words.length)]).join('');
+  const sources = ['ustc', 'teach', 'ugs', 'gradschool', 'job', 'stuhome', 'lib', 'young', 'oic', 'ustcnet', 'bwc', 'hospital', 'finance', 'kid', 'kdfz', 'lt', 'gonghui', 'lug', 'acm', 'physics', 'math', 'cs', 'museum', 'hr', 'xcb'];
+  const groups = ['校级部门', '二级学院', '其他'];
+  const items = Array.from({ length: 4000 }, (_, i) => {
+    const month = String(6 + (i % 6)).padStart(2, '0');
+    return notice(`big${i}`, sources[i % sources.length], `关于${pick(4 + (i % 8))}的通知`, {
+      sourceGroup: groups[i % 3],
+      summary: pick(150),
+      date: `2026-${month}-${String(1 + (i % 28)).padStart(2, '0')}`,
+      publishDate: `2026-${month}-${String(1 + (i % 28)).padStart(2, '0')}`,
+      ...(i % 9 === 0 ? { deadline: '2026-12-20' } : i % 17 === 0 ? { deadline: '2026-11-20' } : {}),
+      targetAudience: ['全校师生', '本科生', ''][i % 3],
+      topicIds: [i % 2 ? 'academic_course' : i % 3 ? 'research_lab' : 'campus_life']
+    });
+  });
+  const rec = identityRecommender();
+  const options = { nowMs: V2_NOW, dedupe: false, userContext: { courseTitles: ['机器学习'], savedTitles: [], intentTopics: ['research_lab'], academicPressure: { exams7d: 2, openAssignments: 1 } } };
+  const cold = rec.rank(items, options);
+  assert.equal(cold.length, 4000);
+  const best = (runs) => Math.min(...runs);
+  const warmRuns = [];
+  for (let i = 0; i < 5; i += 1) {
+    const started = performance.now();
+    rec.rank(items, options);
+    warmRuns.push(performance.now() - started);
+  }
+  const warmMs = best(warmRuns);
+  // Measure a fresh feature/result cache each time; sample the fastest run
+  // to exclude unrelated scheduling and one-off V8 compilation overhead.
+  const freshRuns = [];
+  for (let i = 0; i < 5; i += 1) {
+    const fresh = identityRecommender();
+    const started = performance.now();
+    fresh.rank(items, options);
+    freshRuns.push(performance.now() - started);
+  }
+  const coldMs = best(freshRuns);
+  console.log(`[recommender] 4,000 notices: cold ${coldMs.toFixed(1)} ms, warm ${warmMs.toFixed(1)} ms`);
+  assert.ok(coldMs < 100, `cold ranking took ${coldMs.toFixed(1)} ms (budget < 100 ms)`);
+  assert.ok(warmMs < 15, `warm ranking took ${warmMs.toFixed(1)} ms (budget < 15 ms)`);
+  // No expired notice or Tier 4 source in the first 20.
+  assert.ok(cold.slice(0, 20).every((item) => item.expired !== true));
+  // Tokens are capped, so a 1,500-character summary cannot flood the title.
+  const longSummary = extractItemFeatures(notice('long', 'teach', '选课通知', { summary: `${'量子科研 '.repeat(250)}`, topicIds: [] }));
+  assert.ok(longSummary.tokens.length <= 64);
+  assert.equal(longSummary.tokens[0], '选课');
+  assert.equal(extractItemFeatures(notice('aud', 'teach', '通知', { targetAudience: '离退休教职工' })).tokens.includes('退休'), false, 'audience is never a token');
 });

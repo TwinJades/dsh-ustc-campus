@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DAY, localMidnight, shDate } from './calendar.mjs';
-import { sanitizeText } from './public-fetch.mjs';
+import { safeHttpUrl, sanitizeText } from './public-fetch.mjs';
 import { CampusInputError } from './state.mjs';
 import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
@@ -39,6 +39,8 @@ import {
   TIMETABLE_WARNING_RE
 } from './campus-contract.mjs';
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
+import { NOTIFAI_CONTENT_TYPES, officialNoticeUrl, validNoticeId } from './notifai-upstream.mjs';
+import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
 
 const IPC_MAX_REQUEST_BYTES = 16 * 1024;
 const IPC_CONNECTION_TIMEOUT_MS = 5_000;
@@ -119,7 +121,105 @@ const TIMETABLE_STATES = new Map([
   ['error', 'error'],
   ['failed', 'error']
 ]);
+/** The body of one cached notice is fetched on demand within a bounded wait. */
+const NOTIFAI_DETAIL_TIMEOUT_MS = 8_000;
+/** Most matched sources described in one response. */
+const NOTIFAI_MAX_MATCHED_SOURCES = 15;
+/** NotifAI's public category keys, shared by the pipe boundary and the MCP schema. */
+export const NOTIFAI_CATEGORIES = Object.freeze([
+  'course_selection', 'exam', 'scholarship', 'academic_lecture', 'campus_event', 'enrollment',
+  'course_info', 'graduation', 'internship_job', 'library', 'admin', 'research', 'competition',
+  'abroad', 'party', 'logistics', 'other'
+]);
+/** Any well-formed upstream key is valid: upstream may add categories the store already accepts. */
+const NOTIFAI_CATEGORY_KEY = /^[a-z0-9_]{1,80}$/;
+/** Longest body excerpt (code points) the model may receive for one notice. */
+const NOTIFAI_DETAIL_LIMIT = 4_000;
+/** Bounded wait on a shared cold-start sync so one tool call cannot hang. */
+const NOTIFAI_COLD_START_TIMEOUT_MS = 20_000;
+const NOTIFAI_MAX_ATTACHMENTS = 20;
 
+/** Cut text to at most `max` Unicode code points without splitting a pair. */
+function clipCodePoints(raw, max) {
+  if (typeof raw !== 'string' || raw.length <= max) return typeof raw === 'string' ? raw : '';
+  const chars = [...raw];
+  return chars.length <= max ? raw : chars.slice(0, max).join('');
+}
+
+/**
+ * Project a stored notice onto the public fields the model may see.  Favorites,
+ * todo links and crawl bookkeeping stay in the host; nothing here can throw
+ * on a malformed record, which is simply dropped.
+ */
+export function notifaiPublicItem(raw, { detail = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !validNoticeId(raw.id)) return null;
+  const title = sanitizeText(raw.title, 300);
+  if (!title) return null;
+  const item = {
+    id: raw.id,
+    title,
+    sourceId: sanitizeText(raw.sourceId, 80),
+    source: sanitizeText(raw.source, 80),
+    sourceGroup: ['校级部门', '二级学院', '其他'].includes(raw.sourceGroup) ? raw.sourceGroup : '其他',
+    categories: Array.isArray(raw.categories)
+      ? [...new Set(raw.categories.filter((key) => typeof key === 'string' && NOTIFAI_CATEGORY_KEY.test(key)))].slice(0, 8)
+      : [],
+    contentType: NOTIFAI_CONTENT_TYPES.has(raw.contentType) ? raw.contentType : null,
+    publishDate: exactDate(raw.publishDate),
+    deadline: exactDate(raw.deadline),
+    aiSummary: sanitizeText(raw.aiSummary, 600),
+    targetAudience: sanitizeText(raw.targetAudience, 300),
+    originUrl: officialNoticeUrl(raw.originUrl),
+    attachments: Array.isArray(raw.attachments)
+      ? raw.attachments.slice(0, NOTIFAI_MAX_ATTACHMENTS)
+        .map((entry) => {
+          const url = officialNoticeUrl(entry?.url) ?? safeHttpUrl(entry?.url);
+          const name = sanitizeText(entry?.name, 200);
+          return url && name && !isLocalUrl(url) ? { name, url } : null;
+        })
+        .filter(Boolean)
+      : [],
+    contentLoaded: raw.contentLoaded === true,
+    upstreamMissing: raw.upstreamMissing === true,
+    ...(Number.isFinite(raw.score) ? { score: raw.score } : {}),
+    ...(typeof raw.reason === 'string' && raw.reason ? { reason: sanitizeText(raw.reason, 200) } : {}),
+    ...(Array.isArray(raw.topics) && raw.topics.length
+      ? { topics: raw.topics.slice(0, 16).map((topic) => sanitizeText(topic, 64)).filter(Boolean) }
+      : {})
+  };
+  if (detail) {
+    item.cleanContent = clipCodePoints(raw.cleanContent, NOTIFAI_DETAIL_LIMIT);
+    item.contentTruncated = typeof raw.cleanContent === 'string' && [...raw.cleanContent].length > NOTIFAI_DETAIL_LIMIT;
+  }
+  return item;
+}
+
+/** Attachment hosts are re-checked here: the pipe never carries a private-network link. */
+function isLocalUrl(href) {
+  const host = new URL(href).hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return !host.includes('.') || host === 'localhost' || /\.(?:localhost|local|internal|lan|home|arpa)$/.test(host)
+    || host.split('.').every((part) => /^\d{1,3}$/.test(part))
+    || /^[0-9a-f:]+$/i.test(host) && host.includes(':');
+}
+
+function notifaiSyncStatus(raw) {
+  const status = raw && typeof raw === 'object' ? raw : {};
+  const state = ['idle', 'syncing', 'ok', 'degraded', 'error'].includes(status.state) ? status.state : 'idle';
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 && value <= MAX_COUNT ? value : 0);
+  const failed = state === 'degraded' || state === 'error';
+  return {
+    state,
+    lastSyncAt: Number.isSafeInteger(status.lastSyncAt) && status.lastSyncAt > 0 ? status.lastSyncAt : null,
+    lastUpstreamCrawlAt: typeof status.lastUpstreamCrawlAt === 'string' && status.lastUpstreamCrawlAt.length <= 40
+      ? sanitizeText(status.lastUpstreamCrawlAt, 40) || null
+      : null,
+    cachedCount: count(status.cachedCount),
+    upcomingDeadlines7d: count(status.upcomingDeadlines7d),
+    retentionDays: count(status.retentionDays),
+    // A fixed sentence: the upstream's own error text never crosses the pipe.
+    upstreamError: failed ? 'NotifAI 暂时无法同步，以下内容来自本机缓存。' : null
+  };
+}
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
 const SERVER_SCRIPT = join(PLUGIN_ROOT, 'mcp.mjs');
 
@@ -128,6 +228,237 @@ function publicError(message) {
   const error = new Error(message);
   error.publicMessage = message;
   return error;
+}
+/**
+ * `notifai-search` / `notifai-detail` read the host's single local cache.
+ * They never crawl upstream on the model's behalf: a cold cache waits once
+ * (bounded, shared across concurrent calls) on the store's own sync and then
+ * reports whatever is cached, so an unreachable upstream still leaves the
+ * tool usable.  Only the body of a notice already in the local cache is
+ * fetched on demand, again within a bounded wait.
+ */
+function notifaiHandlers(service) {
+  let coldStart = null;
+  const wake = () => {
+    if (!coldStart) {
+      coldStart = Promise.resolve()
+        .then(() => withTimeout(Promise.resolve(service.sync({})), NOTIFAI_COLD_START_TIMEOUT_MS))
+        .then(
+          () => undefined,
+          () => undefined
+        )
+        .finally(() => {
+          coldStart = null;
+        });
+    }
+    return coldStart;
+  };
+  // A store that still reports idle after a sync (for example one whose sync
+  // failed before recording progress) must not be restarted on every call.
+  let coldStartAttempted = false;
+  const warmUp = () => {
+    if (coldStart) return coldStart;
+    if (coldStartAttempted) return;
+    const status = service.status();
+    if (status?.state !== 'idle' || (status.lastSyncAt ?? 0) > 0 || status.cachedCount > 0) return;
+    coldStartAttempted = true;
+    return wake();
+  };
+
+  return {
+    'notifai-search': async (args = {}) => {
+      await warmUp();
+      const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 && args.offset <= 20_000 ? args.offset : 0;
+      const text = (value, max) => (typeof value === 'string' && value.length <= max ? value : undefined);
+      const deadlineDays = Number.isSafeInteger(args.deadlineDays) && args.deadlineDays >= 1 && args.deadlineDays <= 90
+        ? args.deadlineDays
+        : 30;
+      // An explicit sort wins; only a deadlines-only query without one falls back to deadline order.
+      const sort = args.sort === 'deadline' || args.sort === 'time' ? args.sort
+        : args.onlyDeadlines === true ? 'deadline' : 'recommended';
+      // Search words stay on this machine: the store records them only in the local profile.
+      const result = await service.list({
+        ...(args.onlyDeadlines === true ? { view: 'deadlines' } : {}),
+        sort,
+        keyword: text(args.keyword, 200),
+        source: text(args.source, 150),
+        category: text(args.category, 80),
+        contentType: NOTIFAI_CONTENT_TYPES.has(args.contentType) ? args.contentType : undefined,
+        interests: Array.isArray(args.interests) ? args.interests.filter((entry) => typeof entry === 'string' && entry.length <= 64).slice(0, 12) : undefined,
+        pageSize: Number.isSafeInteger(args.pageSize) && args.pageSize >= 1 && args.pageSize <= 50 ? args.pageSize : 20,
+        recordSearch: typeof args.keyword === 'string' && args.keyword.trim() !== ''
+      }, { offset, deadlineDays, searchChannel: 'chat', publicOnly: true });
+      if (!result || !Array.isArray(result.items)) {
+        return { items: [], total: 0, sync: notifaiSyncStatus(result?.sync) };
+      }
+      return {
+        items: result.items.map((item) => notifaiPublicItem(item)).filter(Boolean),
+        total: Number.isSafeInteger(result.total) && result.total >= 0 ? result.total : 0,
+        sync: notifaiSyncStatus(result.sync),
+        sources: matchedSources(result.sources, result.items),
+        categories: Array.isArray(result.categories)
+          ? result.categories.filter((entry) => typeof entry?.key === 'string' && NOTIFAI_CATEGORY_KEY.test(entry.key)).map((entry) => ({
+            key: entry.key,
+            name: sanitizeText(entry.name, 80),
+            description: sanitizeText(entry.description, 200),
+            count: Number.isSafeInteger(entry?.count) && entry.count >= 0 ? entry.count : 0
+          }))
+          : []
+      };
+    },
+    'notifai-detail': async (args = {}) => {
+      // Only a notice already in the local cache is read; an absent one is
+      // reported, never looked up upstream.
+      let cached;
+      try {
+        cached = service.cachedDetail({ id: args.id });
+      } catch {
+        return { item: null };
+      }
+      const item = notifaiPublicItem(cached, { detail: true });
+      if (!item) return { item: null };
+      if (item.contentLoaded) return { item };
+      if (item.upstreamMissing) return { item, bodyStatus: 'not_downloaded' };
+      if (typeof service.detail !== 'function') return { item, bodyStatus: 'not_downloaded' };
+      try {
+        const fetched = await withTimeout(
+          Promise.resolve().then(() => service.detail({ id: args.id })),
+          NOTIFAI_DETAIL_TIMEOUT_MS
+        );
+        const fresh = notifaiPublicItem(fetched?.item ?? fetched, { detail: true });
+        if (fresh?.contentLoaded) return { item: fresh };
+        if (fresh?.upstreamMissing) return { item: fresh, bodyStatus: 'not_downloaded' };
+      } catch {
+        // Fall through: the cached summary is returned with an explicit body status.
+      }
+      return { item, bodyStatus: 'not_downloaded' };
+    }
+  };
+}
+
+/** Describe only the sources the returned page came from, at most 15. */
+function matchedSources(sources, items) {
+  const sourceId = (item) => sanitizeText(item?.sourceId, 80);
+  const known = new Map((Array.isArray(sources) ? sources : []).map((entry) => [sanitizeText(entry?.id, 80), entry]));
+  const matched = new Map();
+  for (const item of items) {
+    const id = sourceId(item);
+    if (id) matched.set(id, (matched.get(id) ?? 0) + 1);
+  }
+  return [...matched].map(([id, hits]) => {
+    const entry = known.get(id);
+    return {
+      id,
+      name: sanitizeText(entry?.name, 80) || sanitizeText(items.find((item) => sourceId(item) === id)?.source, 80) || id,
+      group: ['校级部门', '二级学院', '其他'].includes(entry?.group) ? entry.group : '其他',
+      count: Number.isSafeInteger(entry?.count) && entry.count >= 0 ? entry.count : hits
+    };
+  }).slice(0, NOTIFAI_MAX_MATCHED_SOURCES);
+}
+
+/**
+ * Legacy keys of the recommender profile; the projection fails closed, so a
+ * key added later reaches the model only after it is listed here.
+ */
+const PROFILE_KEYS = Object.freeze([
+  'shortTermInterests', 'longTermInterests', 'pinnedInterests', 'topics', 'topSources', 'topTopics',
+  'topicAdjustments', 'registeredActivities', 'mutedSources', 'mutedTopics', 'dislikedCount', 'weights', 'stats'
+]);
+const PROFILE_IDENTITY_FLAGS = Object.freeze(['autoEnabled', 'youthGapBoostEnabled']);
+/**
+ * Mirrors the recommender's own label guard (`PII_LABEL_RE` in
+ * `ranking-profile.mjs`) so the pipe agrees with what the store accepts.
+ */
+const IDENTITY_PII_LABEL = /@|\d{6,}|身份证|证件号|手机|电话|邮箱|学号|姓名|^P[AB]\d+/i;
+/** Coarse labels must read as names: letters (any script) and separators only. */
+const IDENTITY_NAME = /^[\p{Script=Han}\p{L}\s'’·&（）()\-、/]+$/u;
+
+/** A coarse college or major label, or '' when it carries an id-like token or is not a name. */
+function identityLabel(value) {
+  const text = typeof value === 'string' ? sanitizeText(value, 60) : '';
+  return text && IDENTITY_NAME.test(text) && !IDENTITY_PII_LABEL.test(text) ? text : '';
+}
+
+/** Deduplicated, bounded labels from a list. */
+function identityLabels(values, cap) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const label = identityLabel(value);
+    if (label && !out.includes(label)) out.push(label);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/** The five youth-education modules under their full display labels. */
+const YOUTH_MODULE_LABELS = Object.freeze({ 德: '德育', 智: '智育', 体: '体育', 美: '美育', 劳: '劳育',
+  德育: '德育', 智育: '智育', 体育: '体育', 美育: '美育', 劳育: '劳育' });
+
+/** Accept either the short or the full spelling and always expose the full display label. */
+function youthGapLabels(values) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const label = typeof value === 'string' && Object.hasOwn(YOUTH_MODULE_LABELS, value) ? YOUTH_MODULE_LABELS[value] : null;
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out;
+}
+
+/** Keep only the listed enumerations, deduplicated and bounded. */
+function identityEnums(values, allowed, cap) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    if (allowed.includes(value) && !out.includes(value)) out.push(value);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/**
+ * Project the recommender profile for the pipe.  Only the legacy keys pass,
+ * and only `identity.effective` plus its two enable flags survive the
+ * identity: `auto` and `manual` stay in the host.  `sourceLabels` is narrowed
+ * to the sources this profile names, so the full source map is never sent.
+ */
+function mcpFeedProfile(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const output = {};
+  for (const key of PROFILE_KEYS) if (raw[key] !== undefined) output[key] = raw[key];
+  const identity = raw.identity;
+  const effective = identity?.effective;
+  if (effective && typeof effective === 'object') {
+    const projected = {};
+    for (const key of PROFILE_IDENTITY_FLAGS) projected[key] = identity[key] === true;
+    projected.effective = {
+      degreeLevel: IDENTITY_DEGREE_LEVELS.includes(effective.degreeLevel) ? effective.degreeLevel : null,
+      gradeYear: Number.isSafeInteger(effective.gradeYear) && effective.gradeYear >= 1900 && effective.gradeYear <= 2200 ? effective.gradeYear : null,
+      colleges: identityLabels(effective.colleges, 6),
+      major: identityLabel(effective.major) || null,
+      hasMinor: effective.hasMinor === true,
+      campusZones: identityEnums(effective.campusZones, IDENTITY_ZONES, 2),
+      focusStages: identityEnums(effective.focusStages, IDENTITY_FOCUS_STAGES, 6),
+      youthGapModules: youthGapLabels(effective.youthGapModules)
+    };
+    output.identity = projected;
+  }
+  const labels = raw.sourceLabels;
+  if (labels && typeof labels === 'object' && !Array.isArray(labels)) {
+    const used = new Set();
+    for (const entry of Array.isArray(raw.topSources) ? raw.topSources : []) {
+      if (typeof entry?.source === 'string') used.add(entry.source);
+    }
+    for (const source of Array.isArray(raw.mutedSources) ? raw.mutedSources : []) {
+      if (typeof source === 'string') used.add(source);
+    }
+    const sourceLabels = {};
+    for (const key of used) {
+      const name = typeof labels[key] === 'string' ? sanitizeText(labels[key], 80) : '';
+      if (name) sourceLabels[key] = name;
+    }
+    // Never emit an empty map: it would only cost the model tokens.
+    if (Object.keys(sourceLabels).length) output.sourceLabels = sourceLabels;
+  }
+  return output;
 }
 
 /**
@@ -664,6 +995,9 @@ export function createHostHandlers(ctx) {
     };
   }
   if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
+  if (ctx?.ustcNotifAi && typeof ctx.ustcNotifAi.list === 'function' && typeof ctx.ustcNotifAi.cachedDetail === 'function') {
+    Object.assign(handlers, notifaiHandlers(ctx.ustcNotifAi));
+  }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.queryFeed === 'function') {
     handlers['feed-query'] = async (args = {}) => {
       const recordSearch = args.recordSearch === true && typeof args.keyword === 'string' && args.keyword.trim() !== '';
@@ -698,7 +1032,7 @@ export function createHostHandlers(ctx) {
     };
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.feedProfile === 'function') {
-    handlers['feed-profile'] = () => ctx.ustcCampus.feedProfile();
+    handlers['feed-profile'] = () => mcpFeedProfile(ctx.ustcCampus.feedProfile());
   }
   if (ctx?.ustcCampus && typeof ctx.ustcCampus.tuneFeedTopic === 'function') {
     handlers['feed-tune'] = (args = {}) => {
@@ -971,7 +1305,7 @@ export function buildMcpRegistration(pipe, dataDir) {
 }
 
 export const name = SERVER_NAME;
-export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouth', 'ustcYouthActions', 'ustcExams', 'ustcTransit', 'profileContext'];
+export const inject = ['mcpManager', 'ustcSchool', 'ustcCampus', 'ustcBb', 'ustcGrades', 'ustcLibrarySpaces', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouth', 'ustcYouthActions', 'ustcExams', 'ustcTransit', 'ustcNotifAi', 'profileContext'];
 
 export async function apply(ctx) {
   const dataDir = join(ctx.profileContext.dir, 'ustc-campus-mcp');

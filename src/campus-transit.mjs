@@ -1124,11 +1124,32 @@ export function createCampusTransit(options = {}) {
     });
   }
 
+  // The most recent requested endpoints, kept in memory only: a hint for the
+  // resident-campus inference that never outlives the process or leaves a trace.
+  const usage = [];
+  function recordUsage(from, to) {
+    const zones = [from, to].map(normalizeCampus).map(zone => zone === '高新园区' || zone === '先研院' || zone === '太湖路园区' ? 'gaoxin' : zone ? 'main' : null);
+    for (const zone of zones) {
+      if (!zone) continue;
+      const existing = usage.find(row => row.zone === zone);
+      if (existing) usage.splice(usage.indexOf(existing), 1);
+      usage.push({ zone, at: nowValue(now) });
+    }
+    if (usage.length > 8) usage.splice(0, usage.length - 8);
+  }
+
+  // Zones a signed-out reader may be associated with. Only endpoints asked for
+  // in this process count, so a shuttle lookup never becomes a stored profile.
+  function campusZones() {
+    return [...new Set(usage.map(row => row.zone))];
+  }
+
   async function read(query = {}) {
     const parsedDate = calendarDate(query?.date);
     if (!parsedDate) {
       return invalid('invalid_date', '日期必须是有效的 YYYY-MM-DD 公历日期');
     }
+    recordUsage(query?.fromCampus, query?.toCampus);
     const day = calendarDayType(parsedDate);
     const requested = scheduleTypeFrom(query?.scheduleType ?? query?.dayType);
     const manual = requested != null && requested !== day.autoScheduleType;
@@ -1282,5 +1303,5 @@ export function createCampusTransit(options = {}) {
     });
   }
 
-  return { read };
+  return { read, campusZones };
 }

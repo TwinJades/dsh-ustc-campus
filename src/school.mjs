@@ -2,6 +2,7 @@ import { load } from 'cheerio';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { parseStudentInfoPage } from './campus-identity.mjs';
 
 /**
  * Isolated USTC academic-system session.
@@ -41,6 +42,8 @@ const CAS_LOGIN_PATH = '/cas/login';
 const READ_CONTEXT_PATH = '/for-std/course-table';
 const READ_DATA_PATH = '/for-std/course-table/get-data';
 const INFO_PATH = /^\/for-std\/course-table\/info\/(\d+)$/;
+// Student record page: only the six whitelisted fields in parseStudentInfoPage are read from it.
+const STUDENT_INFO_PATH = '/for-std/student-info';
 const PRINT_PREFIX = /^\/for-std\/course-table\/semester\/(\d+)\/print-data\/(\d+)$/;
 const MAX_HTML_CHARS = 2_000_000;
 const STATUS_VERSION = 1;
@@ -1179,6 +1182,21 @@ export function createSchool({
     return createHmac('sha256', courseColorSeed()).update(`feed-owner\0${studentId}`).digest('hex');
   }
 
+  // Read the whitelisted identity fields from the student's own EAMS record.
+  // The raw page never leaves this call and nothing is persisted here; the
+  // owner-bound cache and TTL live in account-data.
+  async function readIdentity(context) {
+    const read = await requestRead(context, new URL(STUDENT_INFO_PATH, SCHOOL_ORIGIN).href, path => path === STUDENT_INFO_PATH);
+    if (read.kind !== 'response') return readFailure(read, Boolean(record?.connectedAt));
+    if (read.status === 401 || read.status === 403) return notConnected(Boolean(record?.connectedAt));
+    if (read.status !== 200) return { kind: 'unavailable', reason: read.status >= 500 ? 'network' : 'incompatible' };
+    let html;
+    try { html = await read.response.text(); } finally { await disposeResponse(read.response); }
+    if (typeof html !== 'string' || html.length > MAX_HTML_CHARS) return { kind: 'unavailable', reason: 'incompatible' };
+    const identity = parseStudentInfoPage(html);
+    return identity ? { kind: 'connected', identity } : { kind: 'unavailable', reason: 'incompatible' };
+  }
+
   // Dates come solely from the upstream week/weekday mapping. Keep the whole
   // semester so changing the requested window never requires another fetch.
   async function readAgenda(context, priorConnected) {
@@ -2154,6 +2172,7 @@ export function createSchool({
     semesterAgenda,
     sliceAgenda,
     ownsCachedData,
+    readIdentity: options => withSchoolContext(readIdentity, options),
     feedAccountKey: () => ownsCachedData() ? record?.accountKey ?? null : null,
     isLive: () => Boolean(live && contextUsable(live.context)),
     withSchoolContext,

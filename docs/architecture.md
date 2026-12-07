@@ -18,6 +18,7 @@
 
 - **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 Windows 凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
 - **个人快照与后台同步**：[account-data.mjs](../src/account-data.mjs) 和 [snapshot-cache.mjs](../src/snapshot-cache.mjs) 管个人缓存。退出或换号时，Host 撤销旧账号的在途任务和确认，再清理个人缓存；测试须覆盖旧请求晚到时不能把数据写回来。对应 `owner-cache.test.mjs`。
+- **校园身份画像**：[campus-identity.mjs](../src/campus-identity.mjs) 只保留白名单学籍字段，结合校务快照推导常用园区和五育缺口。退出学校账号清理个人校务快照，但保留已提取的粗粒度画像；另一学校账号不会继承。工作台的「重置画像」须二次确认，清空后暂停自动识别。
 - **本地日程和公开缓存**：[state.mjs](../src/state.mjs) 管导入日历、用户事项、收藏和资讯偏好；班车使用 [campus-transit.mjs](../src/campus-transit.mjs) 的独立公开缓存。不要把本地用户事项或公开班车缓存划入退出学校账号时清理的个人快照。对应 `state.test.mjs`、`local-items.test.mjs`、`owner-cache.test.mjs` 和 `campus-transit.test.mjs`。
 
 ### 桌面 API 约定
@@ -27,6 +28,10 @@
 | `agenda` | 已有个人快照时先切片返回，按需后台刷新；显式 `refresh: true` 或无快照需要回源时可以等待上游。`stale`、`syncing` 用于界面同步状态，`cachedAt` 是该账号**课表**快照时间，不代表考试、二课、作业和预约全部刷新。 |
 | `demo-agenda` | 仅在无已验证账号所有权、明确未登录时接受 `enabled`。`agenda` 以真实账号状态决定 `demoAvailable` 和 `demoActive`；登录、续期或有本人快照时均不得混入示例。示例只读，`agenda-local` 不返回示例，MCP 仅在未登录且显式 `includeDemo` 时返回。 |
 | `feed` / `refresh` | 桌面的 `feed` 只查询缓存；网络刷新走 `refresh`。`page` / `pageSize` 在筛选、去重和排序之后切片，返回 `total`、`totalPages` 等分页字段。MCP 的 `campus_public_search` 另用 `offset` / `limit`，公开源冷启动时可以刷新。 |
+| `notifai-list` / `notifai-sync` / `notifai-detail` | 列表和搜索只读本地缓存；显式同步及首次打开未缓存的正文才访问公开接口。截止日期是北京时间日历日。旧资讯仍走 `feed`。 |
+| `notifai-bookmark` / `notifai-to-todo` / `notifai-feedback` | 阅读收藏和本地待办独立；只有确认待办表单才写日程。有用、不感兴趣、阅读、收藏与主动搜索复用本地兴趣画像。 |
+| `feed-profile` / `feed-profile-identity` | 共用画像提供脱敏校园身份和中文来源名；仅桌面可改手动覆盖与自动识别开关。MCP 按需返回生效的粗粒度标签。 |
+| `plugin-info` / `plugin-check-update` / `plugin-apply-update` | 信息读取不联网；检查和下载来自 GitHub Releases，下载失败不触碰旧版。不支持安全替换时提供已校验的本地安装包。 |
 | `campus-shuttle` | 桌面按日期自动选表，可手动覆盖；`autoScheduleType` 是自动判断，`dayType` 是本次实际用表，手动切换在 `dayBasis` 标记为 `manual_override`，标签读 `dayBadge`。MCP 不指定表型时可返回两套，不应擅自认定某套为当天运行。 |
 
 ## 对话工具与确认
@@ -60,6 +65,8 @@
 | 青春科大 | [YouthActivities.jsx](../src/client/YouthActivities.jsx) 管列表与学时，[YouthDetailDialog.jsx](../src/client/YouthDetailDialog.jsx) 管场次和确认；[youth.mjs](../src/youth.mjs) 读取校方数据，[youth-actions.mjs](../src/youth-actions.mjs) 管报名或取消；[account-data.mjs](../src/account-data.mjs) 同步资讯和周历 | `youth.test.mjs`、`mcp.test.mjs`；同步加 `owner-cache.test.mjs`、`automatic-activities.test.mjs` |
 | 西区／高新图书馆 | 西区 [library-spaces.mjs](../src/library-spaces.mjs) 查空间，[library-booking.mjs](../src/library-booking.mjs) 管预约；高新 [hs-library.mjs](../src/hs-library.mjs) 管查询、预约与取消 | `library-spaces.test.mjs`、`library-booking.test.mjs`、`hs-library.test.mjs`；预约同步加 `owner-cache.test.mjs` |
 | 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 排序，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
+| NotifAI 公开通知 | [notifai.mjs](../src/notifai.mjs) 存本机 SQLite、搜索与转换待办；[notifai-upstream.mjs](../src/notifai-upstream.mjs) 只读取公开接口；`campus_public_search(scope: 'notifai')` 走既有 IPC，不复用旧资讯源 | `notifai.test.mjs`、`mcp.test.mjs`、`owner-cache.test.mjs` |
+| 插件版本与更新 | [updater.mjs](../src/updater.mjs) 查询 GitHub Release、下载并核验包，交宿主安装 | `updater.test.mjs`、`owner-cache.test.mjs` |
 | 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
 | 校园班车 | [campus-transit.mjs](../src/campus-transit.mjs) 解析时刻表、节假日与换乘 | `campus-transit.test.mjs`；工具输出变化加 `mcp.test.mjs` |
 

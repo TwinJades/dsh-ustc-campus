@@ -232,7 +232,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     return { items, hidden, warnings: warning() };
   }
 
-  function mutate(data, { findImported, includeSchool = false } = {}) {
+  function mutate(data, { findImported, includeSchool = false, createId } = {}) {
     if (!isObject(data)) throw new LocalItemError('请求格式无效');
     const action = data.action;
     if (!ACTIONS.has(action)) throw new LocalItemError('操作须为 create、update、remove 或 restore');
@@ -240,12 +240,16 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     if (action === 'create') {
       if (data.id != null) throw new LocalItemError('新建日程不需要 ID');
       const draft = normalizeDraft(data);
-      const duplicate = Object.values(store.items).find(item => isObject(item) && signature(item) === signature(draft));
+      const duplicate = createId ? store.items[createId]
+        : Object.values(store.items).find(item => isObject(item) && signature(item) === signature(draft));
       if (duplicate) return { status: 'exists', item: copy(duplicate) };
       const timestamp = now();
-      const item = { id: `per_${randomUUID()}`, ...draft, ...(draft.done ? { completedAt: timestamp } : {}),
+      const item = { id: createId ?? `per_${randomUUID()}`, ...draft, ...(draft.done ? { completedAt: timestamp } : {}),
         createdAt: timestamp, updatedAt: timestamp };
-      persist({ ...store, items: { ...store.items, [item.id]: item } });
+      if (createId && Object.hasOwn(store.hidden, createId)) {
+        const { [createId]: removed, ...hidden } = store.hidden;
+        persist({ ...store, hidden, items: { ...store.items, [item.id]: item } });
+      } else persist({ ...store, items: { ...store.items, [item.id]: item } });
       return { status: 'created', item: copy(item) };
     }
 

@@ -156,3 +156,23 @@ test('topic tune and undo invalidate the current-minute recommended snapshot imm
   assert.doesNotMatch(undone.items[0].reason, /希望多推/);
   assert.equal(campus.feedProfile().topicAdjustments.length, 0);
 });
+
+test('recommended activities use trusted school timetable and never accept a client-supplied agenda', t => {
+  const now = Date.parse('2026-12-04T09:00:00+08:00');
+  const campus = openCampus(directory(t), { now: () => now, fetch: offline });
+  t.after(() => campus.close());
+  const start = Date.parse('2026-12-07T15:00:00+08:00');
+  const exam = { id: 'school_exam', kind: 'exam', title: '官方考试', date: '2026-12-07', start, end: start + 3600_000 };
+  const extraItems = ['busy', 'free'].map((id, index) => ({ id, source: 'fixture', title: `报名讲座 ${id}`, intent: 'activity',
+    date: '2026-12-07', start: start + index * 3600_000, end: start + (index + 1) * 3600_000 }));
+  const request = { source: 'fixture', sort: 'recommended', extraItems, schoolEntries: [exam] };
+  const clientOnly = campus.queryFeed(request);
+  assert.doesNotMatch(clientOnly.items.find(item => item.id === 'busy').reason, /冲突；|日程冲突/);
+  const official = campus.queryFeed(request, { schoolEntries: [exam], complete: true, fingerprint: 'verified' });
+  assert.equal(official.items[0].id, 'free');
+  assert.match(official.items.find(item => item.id === 'busy').reason, /冲突/);
+  assert.match(official.items.find(item => item.id === 'free').reason, /不冲突/);
+  campus.recommender.setIdentityPreferences({ autoEnabled: false });
+  const disabled = campus.queryFeed(request, { schoolEntries: [exam], complete: true, fingerprint: 'verified' });
+  assert.doesNotMatch(disabled.items.find(item => item.id === 'busy').reason, /与本机日程冲突/);
+});

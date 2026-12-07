@@ -1284,6 +1284,7 @@ function publicItem(item, interests, agenda, nowMs, coverage, sourceMeta = null)
   if (item.organizer) projected.organizer = item.organizer;
   if (item.enrollment && typeof item.enrollment === 'object') projected.enrollment = item.enrollment;
   if (item.hours !== undefined && item.hours !== null) projected.hours = item.hours;
+  if (item.module) projected.module = item.module;
   if (item.youthItemId) projected.youthItemId = item.youthItemId;
   if (item.registered !== undefined && item.registered !== null) projected.registered = item.registered;
   return projected;

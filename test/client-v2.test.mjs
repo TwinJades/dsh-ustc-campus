@@ -269,3 +269,79 @@ test('date & url helpers format Asia/Shanghai dates and sanitize external URLs',
   assert.equal(safeExternalUrl('javascript:alert(1)'), null);
   assert.equal(safeExternalUrl('https://user:pass@example.com/'), null);
 });
+
+test('clearing the feed profile asks for confirmation first and only then clears identity', async () => {
+  const source = readFileSync(join(ROOT, 'src/client/FeedView.jsx'), 'utf8');
+  const { outputFiles: [out] } = await build({ stdin: { contents: `${source}\nexport { FeedProfileDialog };`,
+    loader: 'jsx', resolveDir: join(ROOT, 'src/client') }, write: false, bundle: true, format: 'cjs',
+    external: ['react'], jsx: 'automatic', logLevel: 'silent' });
+
+  let hooks, cursor, effects;
+  const slot = (init) => { const i = cursor++; if (!(i in hooks)) hooks[i] = init; return hooks[i]; };
+  const react = {
+    Fragment: 'Fragment',
+    // The automatic runtime passes children as a prop, so keep them on the node for tree walks.
+    jsx: (type, props) => ({ type, props: props ?? {}, children: [].concat(props?.children ?? []) }),
+    jsxs: (type, props) => ({ type, props: props ?? {}, children: [].concat(props?.children ?? []) }),
+    useState: (init) => { const cell = slot({ value: typeof init === 'function' ? init() : init });
+      return [cell.value, (next) => { cell.value = typeof next === 'function' ? next(cell.value) : next; }]; },
+    useEffect: (fn) => { effects.push(fn); return () => {}; },
+    useMemo: (fn) => fn(), useCallback: (fn) => fn, useRef: (init) => slot({ current: init }), useId: () => 'id'
+  };
+  const calls = [];
+  let autoEnabled = true;
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    calls.push({ op, data });
+    if (op === 'feed-profile-identity') autoEnabled = data.autoEnabled;
+    if (op === 'feed-feedback' && data.action === 'reset' && data.confirm === true) autoEnabled = false;
+    const profile = { pinnedInterests: [], identity: { autoEnabled } };
+    return { ok: true, status: 200, json: async () => ({ value: op === 'feed-profile' ? profile : { profile } }) };
+  };
+  const mod = { exports: {} };
+  const sandbox = { console, setTimeout, clearTimeout, window: {}, document: {}, URL, Element: class Element {}, fetch };
+  vm.runInNewContext(`(function(module, exports, require) {${out.text}})`, sandbox)(
+    mod, mod.exports, (id) => { if (id === 'react' || id === 'react/jsx-runtime') return react; throw new Error(`Unexpected require: ${id}`); });
+  const Dialog = mod.exports.FeedProfileDialog;
+
+  const render = (props) => { cursor = 0; effects = []; return Dialog(props); };
+  const mount = (props) => { hooks = {}; return render(props); };
+  const find = (node, predicate, found = []) => {
+    if (Array.isArray(node)) { node.forEach((child) => find(child, predicate, found)); return found; }
+    if (!node || typeof node !== 'object') return found;
+    if (predicate(node)) found.push(node);
+    find(node.children, predicate, found);
+    find(node.props.footer, predicate, found);
+    return find(node.props.action, predicate, found);
+  };
+  const byText = (tree, text) => find(tree, (n) => n.children.some((child) => child === text));
+  // Handlers fire their RPC without awaiting, so let the mock response land before re-rendering.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const changed = [], snacks = [];
+  const base = { open: true, localInterests: [], onClose() {}, onProfileChanged: () => changed.push(1),
+    onShowSnackbar: (s) => snacks.push(s.message) };
+
+  let tree = mount(base);
+  await Promise.all(effects.map((fn) => fn())); // Opening loads the profile, which reports auto identification on.
+  tree = render(base);
+  assert.equal(byText(tree, '恢复自动识别').length, 0, 'no resume action while automatic identification is on');
+
+  byText(tree, '清除画像')[0].props.onClick();
+  assert.equal(calls.filter((c) => c.op === 'feed-feedback').length, 0, 'opening the dialog sends no feedback RPC');
+  tree = render(base);
+  byText(tree, '取消')[0].props.onClick();
+  tree = render(base);
+  assert.equal(calls.filter((c) => c.op === 'feed-feedback').length, 0, 'cancel sends no feedback RPC');
+
+  byText(tree, '清除画像')[0].props.onClick();
+  tree = render(base);
+  byText(tree, '清除')[0].props.onClick();
+  await settle();
+  assert.deepEqual(calls.filter((c) => c.op === 'feed-feedback'), [{ op: 'feed-feedback', data: { action: 'reset', confirm: true } }]);
+  tree = render(base);
+  assert.equal(byText(tree, '恢复自动识别').length, 1, 'a cleared profile offers to resume automatic identification');
+  byText(tree, '恢复自动识别')[0].props.onClick();
+  await settle();
+  assert.deepEqual(calls.at(-1), { op: 'feed-profile-identity', data: { autoEnabled: true } });
+  assert.equal(autoEnabled, true);
+});

@@ -44,6 +44,7 @@ import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.m
 import { sanitizeText } from './public-fetch.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
+import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
 
 const SERVER_VERSION = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8')
@@ -51,6 +52,23 @@ const SERVER_VERSION = JSON.parse(
 const IPC_TIMEOUT_MS = 26_000;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
 
+const FEED_CATEGORY_SET = new Set(FEED_CATEGORIES);
+/**
+ * NotifAI category keys as of 2026-12, listed for the model's guidance.  The
+ * store is the authority: upstream may add keys, so any well-formed key is
+ * accepted and a key outside the legacy feed set routes the query to NotifAI.
+ */
+const NOTIFAI_CATEGORIES = Object.freeze([
+  'course_selection', 'exam', 'scholarship', 'academic_lecture', 'campus_event', 'enrollment',
+  'course_info', 'graduation', 'internship_job', 'library', 'admin', 'research', 'competition',
+  'abroad', 'party', 'logistics', 'other'
+]);
+const NOTIFAI_CONTENT_TYPES = new Set(['news', 'notice', 'public_notice', 'other']);
+const NOTIFAI_SOURCE_GROUPS = new Set(['校级部门', '二级学院', '其他']);
+/** Same shape the store accepts for an upstream category key. */
+const NOTIFAI_CATEGORY_KEY = /^[a-z0-9_]{1,80}$/;
+/** Longest body excerpt (code points) for one notice, re-applied on this side of the pipe. */
+const NOTIFAI_DETAIL_LIMIT = 4_000;
 const STATUS_MESSAGES = Object.freeze({
   ok: '教务课表已连接。查看具体课次请调用 school_timetable。',
   pending: '请在打开的独立浏览器窗口完成统一身份认证。',
@@ -247,6 +265,195 @@ function errorResult(message) {
   return { isError: true, content: [{ type: 'text', text: message }] };
 }
 
+
+/**
+ * Re-project one NotifAI notice after it crosses the pipe.  Only the public
+ * fields below are copied, so a host that returned favorites, todo links or
+ * any other local state would still not leak it to the model.
+ */
+function notifaiItem(raw, detail) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = sanitizeText(raw.id, 120);
+  const title = sanitizeText(raw.title, 300);
+  if (!id || !title) return null;
+  const dateOrNull = (value) => (typeof value === 'string' && DATE_RE.test(value) ? value : null);
+  const categories = Array.isArray(raw.categories)
+    ? raw.categories.filter((key) => typeof key === 'string' && NOTIFAI_CATEGORY_KEY.test(key)).slice(0, 8)
+    : [];
+  const item = {
+    id,
+    title,
+    sourceId: sanitizeText(raw.sourceId, 80),
+    source: sanitizeText(raw.source, 80),
+    sourceGroup: NOTIFAI_SOURCE_GROUPS.has(raw.sourceGroup) ? raw.sourceGroup : '其他',
+    categories,
+    contentType: NOTIFAI_CONTENT_TYPES.has(raw.contentType) ? raw.contentType : null,
+    publishDate: dateOrNull(raw.publishDate),
+    deadline: dateOrNull(raw.deadline),
+    aiSummary: sanitizeText(raw.aiSummary, 600),
+    targetAudience: sanitizeText(raw.targetAudience, 300),
+    originUrl: officialOrigin(raw.originUrl),
+    attachments: Array.isArray(raw.attachments)
+      ? raw.attachments.slice(0, 20).map((entry) => {
+        const url = clickableUrl(entry?.url);
+        const name = sanitizeText(entry?.name, 200);
+        return url && name ? { name, url } : null;
+      }).filter(Boolean)
+      : [],
+    contentLoaded: raw.contentLoaded === true,
+    upstreamMissing: raw.upstreamMissing === true,
+    ...(Number.isFinite(raw.score) ? { score: raw.score } : {}),
+    ...(typeof raw.reason === 'string' && raw.reason ? { reason: sanitizeText(raw.reason, 200) } : {}),
+    ...(Array.isArray(raw.topics) && raw.topics.length
+      ? { topics: raw.topics.slice(0, 16).map((topic) => sanitizeText(topic, 64)).filter(Boolean) }
+      : {})
+  };
+  if (detail) {
+    const body = clipCodePoints(typeof raw.cleanContent === 'string' ? raw.cleanContent : '', NOTIFAI_DETAIL_LIMIT);
+    item.cleanContent = body;
+    item.contentTruncated = raw.contentTruncated === true || body.length < (raw.cleanContent?.length ?? 0);
+  }
+  return item;
+}
+
+/** The school's own page for a notice, or null for anything that is not a school https address. */
+function officialOrigin(raw) {
+  const href = clickableUrl(raw);
+  if (!href) return null;
+  try {
+    const { protocol, hostname, port } = new URL(href);
+    return protocol === 'https:' && !port && /(?:^|\.)(ustc\.edu\.cn|ustclug\.org)$/.test(hostname) ? href : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipCodePoints(raw, max) {
+  if (raw.length <= max) return raw;
+  const chars = [...raw];
+  return chars.length <= max ? raw : chars.slice(0, max).join('');
+}
+
+function notifaiSync(raw) {
+  if (!raw || typeof raw !== 'object') return { state: 'idle', lastSyncAt: null, cachedCount: 0, upstreamError: null };
+  const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+  const failed = raw.state === 'degraded' || raw.state === 'error';
+  return {
+    state: ['idle', 'syncing', 'ok', 'degraded', 'error'].includes(raw.state) ? raw.state : 'idle',
+    lastSyncAt: Number.isSafeInteger(raw.lastSyncAt) && raw.lastSyncAt > 0 ? raw.lastSyncAt : null,
+    lastUpstreamCrawlAt: sanitizeText(raw.lastUpstreamCrawlAt, 40) || null,
+    cachedCount: count(raw.cachedCount),
+    upcomingDeadlines7d: count(raw.upcomingDeadlines7d),
+    retentionDays: count(raw.retentionDays),
+    upstreamError: failed ? 'NotifAI 暂时无法同步，以下内容来自本机缓存。' : null
+  };
+}
+
+/** The review link for one notice: only its verified official school page. */
+function officialReview(originUrl, label) {
+  const url = officialOrigin(originUrl);
+  return url ? { kind: 'official_source', label, url } : null;
+}
+
+/**
+ * Legacy keys of the recommender profile; this fails closed, so a key added
+ * later reaches the model only after it is listed here.
+ */
+const PROFILE_KEYS = Object.freeze([
+  'shortTermInterests', 'longTermInterests', 'pinnedInterests', 'topics', 'topSources', 'topTopics',
+  'topicAdjustments', 'registeredActivities', 'mutedSources', 'mutedTopics', 'dislikedCount', 'weights', 'stats'
+]);
+const PROFILE_IDENTITY_FLAGS = Object.freeze(['autoEnabled', 'youthGapBoostEnabled']);
+const IDENTITY_ENUMS = Object.freeze({
+  degreeLevel: IDENTITY_DEGREE_LEVELS,
+  campusZones: IDENTITY_ZONES,
+  focusStages: IDENTITY_FOCUS_STAGES,
+});
+/** The five youth-education modules under their full display labels. */
+const YOUTH_MODULE_LABELS = Object.freeze({ 德: '德育', 智: '智育', 体: '体育', 美: '美育', 劳: '劳育',
+  德育: '德育', 智育: '智育', 体育: '体育', 美育: '美育', 劳育: '劳育' });
+
+/** Accept either the short or the full spelling and always expose the full display label. */
+function youthGapLabels(values) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const label = typeof value === 'string' && Object.hasOwn(YOUTH_MODULE_LABELS, value) ? YOUTH_MODULE_LABELS[value] : null;
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out;
+}
+
+/** Mirrors the recommender's own label guard so both sides of the pipe agree. */
+const IDENTITY_PII_LABEL = /@|\d{6,}|身份证|证件号|手机|电话|邮箱|学号|姓名|^P[AB]\d+/i;
+const IDENTITY_NAME = /^[\p{Script=Han}\p{L}\s'’·&（）()\-、/]+$/u;
+
+/** A coarse college or major label, or '' when it carries an id-like token or is not a name. */
+function identityLabel(value) {
+  const text = typeof value === 'string' ? sanitizeText(value, 60) : '';
+  return text && IDENTITY_NAME.test(text) && !IDENTITY_PII_LABEL.test(text) ? text : '';
+}
+
+/** Deduplicated, bounded labels from a list. */
+function identityLabels(values, cap) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const label = identityLabel(value);
+    if (label && !out.includes(label)) out.push(label);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/** Keep only the listed enumerations, deduplicated and bounded. */
+function identityEnums(values, allowed, cap) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    if (allowed.includes(value) && !out.includes(value)) out.push(value);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/**
+ * Reduce a feed profile to what the model may see.  Only the legacy keys and
+ * `identity.effective` survive; `auto` and `manual`, student ids, names, raw
+ * grades or note text never reach the model.  `sourceLabels` is narrowed to
+ * the sources this profile names.  Applied again here so that neither an
+ * unexpected host reply nor the local fallback store can widen the result.
+ */
+function mcpProfile(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const output = {};
+  for (const key of PROFILE_KEYS) if (raw[key] !== undefined) output[key] = raw[key];
+  const identity = raw.identity;
+  const effective = identity?.effective;
+  if (effective && typeof effective === 'object') {
+    const projected = {};
+    for (const key of PROFILE_IDENTITY_FLAGS) projected[key] = identity[key] === true;
+    projected.effective = {
+      degreeLevel: IDENTITY_ENUMS.degreeLevel.includes(effective.degreeLevel) ? effective.degreeLevel : null,
+      gradeYear: Number.isSafeInteger(effective.gradeYear) && effective.gradeYear >= 1900 && effective.gradeYear <= 2200 ? effective.gradeYear : null,
+      colleges: identityLabels(effective.colleges, 6),
+      major: identityLabel(effective.major) || null,
+      hasMinor: effective.hasMinor === true,
+      campusZones: identityEnums(effective.campusZones, IDENTITY_ENUMS.campusZones, 2),
+      focusStages: identityEnums(effective.focusStages, IDENTITY_ENUMS.focusStages, 6),
+      youthGapModules: youthGapLabels(effective.youthGapModules)
+    };
+    output.identity = projected;
+  }
+  const labels = raw.sourceLabels;
+  if (labels && typeof labels === 'object' && !Array.isArray(labels)) {
+    const sourceLabels = {};
+    for (const entry of Array.isArray(output.topSources) ? output.topSources.slice(0, 10) : []) {
+      const key = entry?.source;
+      const name = typeof key === 'string' && typeof labels[key] === 'string' ? sanitizeText(labels[key], 80) : '';
+      if (name) sourceLabels[key] = name;
+    }
+    if (Object.keys(sourceLabels).length) output.sourceLabels = sourceLabels;
+  }
+  return output;
+}
 const officialLink = (label, url, kind='official_portal') => ({label,url,kind});
 const timetableLink = officialLink('打开教务课表核对',SOURCE_URL);
 const gradeLink = officialLink('打开教务成绩单核对','https://jw.ustc.edu.cn/for-std/grade/sheet');
@@ -877,26 +1084,30 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
+        '检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。scope=notifai 查询 NotifAI 汇总的校方公开通知（本机缓存，含截止日期）：传 keyword/onlyDeadlines/deadlineDays/category/contentType 筛选，传 noticeId 读取单条正文节选。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
       inputSchema: {
-        scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
+        scope: z.enum(['all', 'feed', 'materials', 'notifai']).optional().describe('查询范围：all、feed（仅校园资讯）、materials（仅课程资料）或 notifai（NotifAI 汇总的校方公开通知）'),
         query: z
           .string()
           .max(200)
           .optional()
           .describe('课程名或课号，用于查询也西书架公开资料索引'),
-        keyword: z.string().max(120).optional().describe('资讯标题/地点关键词'),
-        source: z.string().max(80).optional().describe('按具体来源筛选（如 news/teach/lug/youth-enrolling/custom:*）；省略则全部'),
-        category: z.enum(FEED_CATEGORIES).optional().describe('按分类筛选（campus/academic/research/student/activity/lecture/tech/service/exchange/college）'),
+        keyword: z.string().max(120).optional().describe('关键词：课程资料、校园资讯标题/地点、NotifAI 通知标题与摘要'),
+        source: z.string().max(80).optional().describe('按具体来源筛选（校园资讯如 news/teach/lug/youth-enrolling/custom:*；NotifAI 传来源 ID，如 teach）；省略则全部'),
         intent: z.enum(['all', 'activity', 'notice']).optional().describe('按内容意图筛选：all（全部）、activity（活动/讲座/二课）或 notice（通知/新闻）'),
-        sort: z.enum(['time', 'recommended']).optional().describe('按时间或个性化推荐排序'),
+        sort: z.enum(['time', 'recommended', 'deadline']).optional().describe('按时间、个性化推荐排序；deadline（按截止日期升序）仅用于 notifai'),
+        category: z.string().regex(/^[a-z0-9_]{1,80}$/).optional().describe(`按分类 key 筛选。校园资讯：${FEED_CATEGORIES.join('/')}；notifai：${NOTIFAI_CATEGORIES.join('/')}（以返回的 categories 为准）`),
         interests: z
           .array(z.string().max(64))
           .max(12)
           .optional()
           .describe('用户明确给出的兴趣关键词，用于推荐排序'),
-        offset: z.number().int().min(0).max(500).optional().describe('资讯分页起点，默认 0'),
-        limit: z.number().int().min(1).max(30).optional().describe('返回多少条资讯，默认 10')
+        offset: z.number().int().min(0).max(500).optional().describe('分页起点（校园资讯与 NotifAI 通知通用），默认 0'),
+        limit: z.number().int().min(1).max(30).optional().describe('返回多少条结果，默认 10'),
+        onlyDeadlines: z.boolean().optional().describe('仅 notifai：只看有截止日期的通知，按截止日期升序'),
+        deadlineDays: z.number().int().min(1).max(90).optional().describe('仅 notifai：未来 N 天内截止（1–90，默认 30）；传入即只看有截止日期的通知'),
+        contentType: z.enum(['news', 'notice', 'public_notice', 'other']).optional().describe('仅 notifai：按文体筛选'),
+        noticeId: z.string().max(120).optional().describe('仅 notifai：读取这一条通知的详情与正文节选（正文最多 4000 字）')
       },
       annotations: {
         readOnlyHint: true,
@@ -904,10 +1115,68 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ scope, query, keyword, source, category, intent, sort, interests, offset = 0, limit = 10 }) => {
+    async ({ scope, query, keyword, source, category, intent, sort, interests, offset = 0, limit = 10,
+      onlyDeadlines, deadlineDays, contentType, noticeId }) => {
       try {
         const hasQuery = typeof query === 'string' && Boolean(query.trim());
-        const effectiveScope = scope ?? (hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all');
+        // 'research' exists in both vocabularies, so the legacy feed set is
+        // consulted only when the caller has not asked for NotifAI.
+        const isNotifaiCategory = Boolean(category) && (scope === 'notifai' || !FEED_CATEGORY_SET.has(category));
+        const effectiveScope = scope ?? (
+          (onlyDeadlines !== undefined || deadlineDays !== undefined || contentType !== undefined || noticeId !== undefined
+            || isNotifaiCategory || sort === 'deadline') && !hasQuery && intent === undefined ? 'notifai'
+            : hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all'
+        );
+        if (effectiveScope === 'notifai') {
+          if (hasQuery) return errorResult('scope=notifai 不查询课程资料，请去掉 query。');
+          const deadlinesOnly = onlyDeadlines === true || deadlineDays !== undefined;
+          const reply = noticeId !== undefined
+            ? await requestHost('notifai-detail', { id: noticeId })
+            : await requestHost('notifai-search', {
+              keyword, source, category, contentType, interests,
+              onlyDeadlines: deadlinesOnly,
+              deadlineDays: deadlinesOnly ? (deadlineDays ?? 30) : undefined,
+              sort: sort ?? (deadlinesOnly ? 'deadline' : 'recommended'),
+              offset: Math.trunc(offset), pageSize: Math.trunc(limit)
+            });
+          const value = reply.ok ? reply.value : null;
+          if (noticeId !== undefined) {
+            return (value && value.item)
+              ? textResult({
+                timezone: 'Asia/Shanghai',
+                notifai: {
+                  item: notifaiItem(value.item, true),
+                  ...(value.bodyStatus ? { bodyStatus: value.bodyStatus } : {})
+                }
+              }, officialReview(value.item.originUrl, '查看通知原文（学校官网）'))
+              : errorResult('本机没有这条通知的缓存，请先在校园页 NotifAI 页签打开它。');
+          }
+          if (!value || !Array.isArray(value.items)) {
+            return textResult({
+              timezone: 'Asia/Shanghai',
+              notifai: { status: 'unavailable', items: [], total: 0, message: 'NotifAI 通知暂时无法查询，请稍后重试。' }
+            });
+          }
+          return textResult({
+            timezone: 'Asia/Shanghai',
+            notifai: {
+              status: 'ok',
+              items: value.items.map((item) => notifaiItem(item, false)).filter(Boolean),
+              total: Number.isSafeInteger(value.total) && value.total >= 0 ? value.total : 0,
+              offset: Math.trunc(offset),
+              nextOffset: Math.trunc(offset) + value.items.length < value.total && value.items.length > 0
+                ? Math.trunc(offset) + value.items.length
+                : null,
+              sources: Array.isArray(value.sources) ? value.sources : [],
+              categories: Array.isArray(value.categories) ? value.categories : [],
+              sync: notifaiSync(value.sync)
+            }
+          });
+        }
+        if (isNotifaiCategory || onlyDeadlines !== undefined || deadlineDays !== undefined || contentType !== undefined
+          || noticeId !== undefined || sort === 'deadline') {
+          return errorResult('onlyDeadlines、deadlineDays、contentType、noticeId 与 NotifAI 分类、deadline 排序仅用于 scope=notifai。');
+        }
         const result = {
           timezone: 'Asia/Shanghai',
           feed: null,
@@ -1032,8 +1301,8 @@ function registerTools(server) {
       async (args) => {
         if (args.action === 'profile') {
           const reply = await requestHost('feed-profile', {});
-          if (reply.ok && reply.value) return textResult(reply.value);
-          return textResult(getCampus().feedProfile());
+          if (reply.ok && reply.value) return textResult(mcpProfile(reply.value));
+          return textResult(mcpProfile(getCampus().feedProfile()));
         }
         const reply = await requestHost('feed-feedback', args);
         if (reply.ok && reply.value) return textResult(reply.value);

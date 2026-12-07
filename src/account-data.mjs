@@ -1,9 +1,13 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createSnapshotCache } from './snapshot-cache.mjs';
 import { enrollmentFromSummary, localTime, YOUTH_SERVICE } from './youth.mjs';
 import { DAY } from './calendar.mjs';
 import { BbTodoError, createBbTodos } from './bb-todos.mjs';
 import { submittedEpoch, termCodeFromLabel } from './bb.mjs';
+import {
+  aggregateCampusZones, CAMPUS_ZONES, normalizeCampusZone, normalizeIdentityFields, normalizePlanSummary, youthGapModules
+} from './campus-identity.mjs';
 
 const HOUR = 60 * 60_000;
 const RECOVERY_RETRY_MS = 60_000;
@@ -19,6 +23,13 @@ const usableEnrollment = (value, previous) => usable(value) && (value.complete |
 const TRANSIENT_STATES = new Set(['pending', 'not_connected', 'expired', 'signed_out']);
 const shouldBackoff = value => !TRANSIENT_STATES.has(value?.state);
 const inRange = (entry, from, through) => entry.date >= from && entry.date <= through;
+// Account-bound recommendation profile. Every value is `{ accountKey, value, readAt }`
+// and is used only while its accountKey is the live school owner.
+const PROFILE_AGES = Object.freeze({ identity: 24 * HOUR, 'training-summary': 12 * HOUR, 'youth-credits': 6 * HOUR });
+const PROFILE_SOURCES = Object.freeze({ identity: '教务学籍信息', 'training-summary': '培养方案修读进度', 'youth-credits': '二课五育学时' });
+const PRESSURE_WINDOW = 7 * DAY;
+const SNAPSHOT_WINDOW = 30 * DAY;
+
 
 function* westWeeks(from, through) {
   const day = Date.parse(`${from}T00:00:00Z`);
@@ -42,7 +53,7 @@ function toFeed(act) {
     title: act.title, url: YOUTH_SERVICE, date: start?.date ?? null,
     time: startClock && endClock ? `${startClock}-${endClock}` : startClock,
     location: act.location, start: start?.epoch ?? null, end: end?.epoch ?? null,
-    secondClassroom: true, organizer: act.organizer, enrollment: enrollmentFromSummary(act),
+    secondClassroom: true, organizer: act.organizer, module: act.module ?? null, enrollment: enrollmentFromSummary(act),
     hours: act.hours, registered: act.registered
   };
 }
@@ -179,7 +190,8 @@ function assignmentState(snapshot, items) {
   return items.length ? 'ok' : 'empty';
 }
 
-export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary, createExams, onYouthRegistrations, now = Date.now }) {
+export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary, createExams, onYouthRegistrations, now = Date.now,
+  readTrainingPlan: trainingPlanReader = null, currentEpoch = null }) {
   const cache = createSnapshotCache(join(dir, 'school-cache.json'), { now });
   if (!school.ownsCachedData()) cache.clear();
   const exams = createExams(cache);
@@ -263,6 +275,196 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const source = campus === 'hs' ? hsSource : westSource(westWeeks(date, date).next().value);
     refreshAfterWrite(source.key, force => refreshSupplement(source, force));
   }
+
+  // ---- Account-bound recommendation profile -------------------------------
+  // Every profile entry is stored as { accountKey, value, readAt } and is read
+  // back only while accountKey is the live school owner, so data fetched for
+  // one account can never be shown to the next one after a switch or logout.
+  const PROFILE_KEYS = Object.keys(PROFILE_AGES);
+  const liveEpoch = () => (typeof currentEpoch === 'function' ? currentEpoch() : epoch);
+  const ownerKey = () => (school.ownsCachedData() ? school.feedAccountKey?.() ?? null : null);
+  const shDate = ms => new Date(ms + 8 * HOUR).toISOString().slice(0, 10);
+  const EMPTY_SNAPSHOT = Object.freeze({ fields: normalizeIdentityFields({}), sources: [], schoolEntries: Object.freeze([]),
+    academicPressure: Object.freeze({ exams7d: 0, openAssignments: 0 }), complete: false, fingerprint: null });
+  let snapshotCache;
+
+  function profileValue(key) {
+    const owner = ownerKey();
+    const entry = cache.get(key)?.value;
+    return owner && entry?.accountKey === owner ? entry.value ?? null : null;
+  }
+
+  function profileStatus() {
+    const owner = ownerKey();
+    const state = key => {
+      if (!owner) return 'not_connected';
+      const entry = cache.get(key)?.value;
+      return entry?.accountKey === owner ? (entry.value ? 'ok' : 'empty') : 'unavailable';
+    };
+    return Object.fromEntries(PROFILE_KEYS.map(key => [key, state(key)]));
+  }
+
+  function profileLoader(key, readTrainingPlan) {
+    if (key === 'identity') {
+      return async () => {
+        const result = await school.readIdentity();
+        return result?.kind === 'connected' ? result.identity : null;
+      };
+    }
+    if (key === 'training-summary') {
+      return async () => (typeof readTrainingPlan === 'function' ? normalizePlanSummary(await readTrainingPlan()) : null);
+    }
+    return async () => {
+      const credits = await youth.readCredits({ page: 1, pageSize: 1 });
+      if (credits?.state !== 'ok' || !credits.moduleHours) return null;
+      // Only the per-module totals are kept; the activity rows are personal records.
+      return { moduleHours: { ...credits.moduleHours }, moduleScores: { ...credits.moduleScores } };
+    };
+  }
+
+  async function refreshRecommendationProfile({ readTrainingPlan = null, force = false } = {}) {
+    if (closed || !ownerKey()) return recommendationSnapshot();
+    const started = liveEpoch();
+    const account = ownerKey();
+    const stale = () => closed || liveEpoch() !== started || ownerKey() !== account;
+    const readPlan = readTrainingPlan ?? trainingPlanReader;
+    // A failing source keeps its previous value, because a loader that throws
+    // writes nothing, and never blocks the others. A read that outlives its
+    // account or epoch is rejected instead of being stored for whoever signs in next.
+    await Promise.all(PROFILE_KEYS.map(key => {
+      const existing = cache.get(key)?.value;
+      return cache.refresh(key, async () => {
+        if (stale()) return undefined;
+        const value = await profileLoader(key, readPlan)();
+        if (value === null && existing?.accountKey === account && existing.value !== null) return undefined;
+        return { accountKey: account, value, readAt: now() };
+      }, { maxAge: PROFILE_AGES[key], force: force || (existing?.accountKey != null && existing.accountKey !== account),
+        accept: entry => entry?.accountKey === account && !stale() }).catch(() => null);
+    }));
+    return recommendationSnapshot();
+  }
+
+  function freshValue(key, maxAge) {
+    const entry = ownerKey() ? cache.get(key) : null;
+    return entry && now() - entry.at < maxAge ? entry.value : undefined;
+  }
+  const RESERVATION_KEYS = (from, through) => ['library-hs', ...Array.from(westWeeks(from, through), week => week.key)];
+  const shClock = (date, value) => (typeof value === 'string' ? Date.parse(`${date}T${value.slice(0, 5)}:00+08:00`) : NaN);
+  const placeOf = entry => [entry.location, entry.campus, entry.building].filter(Boolean).join(' ');
+
+  // Trusted upcoming rows for time-conflict detection, from a snapshot read for
+  // the live owner and still fresh. Rows keep their date and place; a row with a
+  // start is timed, and a row with only a date is an all-day block.
+  function schoolEntries(from, through) {
+    if (!ownerKey()) return [];
+    const rows = [];
+    const windowStart = Date.parse(`${from}T00:00:00+08:00`);
+    const windowEnd = Date.parse(`${through}T23:59:59+08:00`);
+    const push = (kind, entries) => {
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const date = typeof entry?.date === 'string' ? entry.date : null;
+        let start = Number.isFinite(entry?.start) ? entry.start : null;
+        let end = Number.isFinite(entry?.end) ? entry.end : null;
+        // Official rows that only carry a date and clock times are still timed rows.
+        if (start == null && date && entry.startTime && entry.endTime) {
+          start = shClock(date, entry.startTime);
+          end = shClock(date, entry.endTime);
+        }
+        if (start == null) {
+          if (!date || date < from || date > through) continue;
+          rows.push({ kind, title: String(entry.title ?? '').slice(0, 200), date, start: null, end: null });
+          continue;
+        }
+        if (start < windowStart || start > windowEnd) continue;
+        const location = placeOf(entry).slice(0, 120);
+        rows.push({ kind, title: String(entry.title ?? '').slice(0, 200), start,
+          ...(Number.isFinite(end) && end > start ? { end } : {}), ...(date ? { date } : {}),
+          ...(location ? { location } : {}) });
+      }
+    };
+    const timetable = freshValue('timetable', AGES.timetable);
+    push('course', timetable && school.sliceAgenda?.(timetable, { from, through })?.entries);
+    push('exam', freshValue('exams', AGES.exams)?.entries);
+    push('event', freshValue('enrolled', AGES.enrolled)?.entries);
+    for (const key of RESERVATION_KEYS(from, through)) push('reservation', freshValue(key, RESERVATION_AGE)?.entries);
+    const seen = new Set();
+    return rows.filter(row => {
+      const id = `${row.kind}|${row.date ?? ''}|${row.start}|${row.end}|${row.title}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    }).sort((a, b) => (a.start ?? Date.parse(`${a.date}T00:00:00+08:00`)) - (b.start ?? Date.parse(`${b.date}T00:00:00+08:00`)));
+  }
+
+  // Plan §3.1(2): the EAMS record and the timetable weigh the most, then
+  // library bookings, exams and enrolled second-classroom activities. Each
+  // source's weight is shared by its rows, so one busy week cannot dominate.
+  function campusZoneParts() {
+    const parts = [];
+    const spread = (rows, zoneOf, weight) => {
+      const zones = rows.map(zoneOf).filter(Boolean);
+      for (const zone of zones) parts.push({ zone, weight: weight / zones.length });
+    };
+    // eamsCampus is already one of the two zone literals.
+    const eamsZone = CAMPUS_ZONES.includes(profileValue('identity')?.eamsCampus) ? profileValue('identity').eamsCampus : null;
+    if (eamsZone) parts.push({ zone: eamsZone, weight: 0.55 });
+    spread(freshValue('timetable', AGES.timetable)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.55);
+    spread(freshValue('exams', AGES.exams)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.15);
+    const time = now();
+    const bookings = RESERVATION_KEYS(shDate(time), shDate(time + 7 * DAY)).flatMap(key => freshValue(key, RESERVATION_AGE)?.entries ?? []);
+    spread(bookings, entry => normalizeCampusZone(placeOf(entry) || entry.source || ''), 0.20);
+    spread(freshValue('enrolled', AGES.enrolled)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.10);
+    return parts;
+  }
+
+  // Upcoming exams in the next seven days and assignments still to do. An
+  // assignment is open only when it is unsubmitted and not crossed off locally.
+  function academicPressure(entries, time) {
+    const done = new Set([...verifiedAssignments, ...todos.list().map(item => item.id)]);
+    const snapshot = ownerKey() ? cache.get(ASSIGNMENT_CACHE)?.value : null;
+    const term = assignmentScope();
+    const open = usable(snapshot) && (!term || snapshot.term === term)
+      ? (Array.isArray(snapshot.items) ? snapshot.items : []).filter(item => item?.submitted !== true && !done.has(item.id)).length
+      : 0;
+    return { exams7d: entries.filter(row => row.kind === 'exam' && row.start >= time && row.start < time + PRESSURE_WINDOW).length, openAssignments: open };
+  }
+
+  // Stable cached view for the recommender. It never fetches: the host refreshes
+  // the profile after login and on profile access, and reads this in between.
+  // The view is rebuilt only when a watched cache entry, the live epoch, the
+  // owner, the local todo list or the minute changed, so listing the feed does
+  // not rebuild rows.
+  function recommendationSnapshot() {
+    const owner = ownerKey();
+    if (!owner) return EMPTY_SNAPSHOT;
+    const time = now();
+    const from = shDate(time), through = shDate(time + SNAPSHOT_WINDOW);
+    const watched = [...AGENDA_KEYS, ...PROFILE_KEYS, ASSIGNMENT_CACHE, ...RESERVATION_KEYS(from, through)];
+    const stamp = [owner, liveEpoch(), Math.floor(time / 60_000), todos.list().length, verifiedAssignments.size,
+      ...watched.map(key => { const entry = cache.get(key); return entry ? `${entry.at}:${entry.value?.accountKey ?? ''}` : ''; })].join('|');
+    if (snapshotCache?.stamp === stamp) return snapshotCache.value;
+    const identity = profileValue('identity');
+    const plan = profileValue('training-summary');
+    const credits = profileValue('youth-credits');
+    const gaps = youthGapModules(credits?.moduleHours, credits?.moduleScores);
+    const fields = normalizeIdentityFields({
+      degreeLevel: identity?.degreeLevel, gradeYear: identity?.gradeYear, colleges: identity?.college ? [identity.college] : [],
+      major: identity?.major, hasMinor: identity?.hasMinor, youthGapModules: gaps
+    });
+    fields.campusZones = aggregateCampusZones(campusZoneParts());
+    if (plan?.freeElectiveGap > 0 || plan?.peOpen === true || plan?.fourHistoryOpen === true || plan?.hasFailedCourse === true) fields.focusStages.push('course_credits');
+    if (gaps.length) fields.focusStages.push('youth_credits');
+    const schoolRows = schoolEntries(from, through);
+    const pressure = academicPressure(schoolRows, time);
+    const sources = PROFILE_KEYS.filter(key => profileValue(key) != null).map(key => PROFILE_SOURCES[key]);
+    if (fields.campusZones.length) sources.push('本学期课表');
+    // Complete only when every real calendar source was read in full for this owner and is still fresh.
+    const complete = AGENDA_KEYS.every(key => { const value = freshValue(key, AGES[key]); return usable(value) && value.complete === true; });
+    const fingerprint = createHash('sha256').update(stamp).digest('hex').slice(0, 32);
+    snapshotCache = { stamp, value: Object.freeze({ fields, sources, schoolEntries: schoolRows, academicPressure: pressure, complete, fingerprint }) };
+    return snapshotCache.value;
+  }
+
 
   function restoreSession() {
     if (restoring) return restoring;
@@ -509,6 +711,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   return { cache, exams, agenda, timetableFor, selectedCourses, courseTitles, feed, refreshFeed, refreshReservations,
     mutateAssignment, markAssignmentSubmitted,
     refreshEnrollment: () => refreshAfterWrite('enrolled', refreshYouth),
+    recommendationSnapshot, refreshRecommendationProfile, profileStatus, profileValue,
     invalidate() {
       epoch++;
       restoring = undefined;
@@ -520,6 +723,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       titles = [];
       todos.clear();
       cache.clear();
+      snapshotCache = undefined;
     },
     close() {
       closed = true;

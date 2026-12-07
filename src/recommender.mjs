@@ -1,14 +1,26 @@
 import { randomUUID } from 'node:crypto';
 
 import { sanitizeText } from './public-fetch.mjs';
+import {
+  DAY_MS, beijingDayStart, emptyIdentityFields, isIdentityEmpty, mergeIdentity, normalizeIdentityFields,
+  parseBeijingDate, sameYouthModule
+} from './ranking-profile.mjs';
+import {
+  audienceScore, campusZoneScore, contentTypeScore, deadlineProfile, implicitExpiryPenalty, selectMmr,
+  sourceTier, tierAdjustment, WIDE_SOURCE_PREFIX
+} from './ranking-v2.mjs';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const STORE_KEY = 'recommender';
 const STORE_VERSION = 2;
-const MAX_LONG_TERMS = 300;
-const MAX_SHORT_TERMS = 150;
-const MAX_ITEM_RECORDS = 400;
+const MAX_LONG_TERMS = 600;
+const MAX_SHORT_TERMS = 250;
+const MAX_ITEM_RECORDS = 2000;
+const MAX_SOURCE_STATS = 300;
+const MAX_TOPIC_STATS = 64;
+const MAX_SOURCE_ID_LEN = 80;
+const MAX_TOKENS_PER_ITEM = 64;
 const MAX_MUTED = 50;
+const MAX_MUTED_SOURCES = 200;
 const LONG_HALF_LIFE_MS = 45 * DAY_MS;
 const SHORT_HALF_LIFE_MS = 5 * DAY_MS;
 const MAX_SEARCH_TOPICS = 60;
@@ -218,11 +230,21 @@ const STOP_WORDS = new Set([
   '第一', '第二', '第三', '第四', '第五', '一批', '二批', '首批', '汇总', '常见'
 ]);
 
-const DRY_ADMIN_RE = /(?:预算|询价|采购|增值税|资金存放|竞争性选择|招投标|废旧|废弃非机动车)/;
+// Procurement, tender, disposal and staffing notices carry no student value
+// unless the user's own history says otherwise.
+const DRY_ADMIN_RE = /(?:预算|询价|采购|中标|招标|废标|资产处置|增值税|资金存放|竞争性选择|招投标|废旧|废弃非机动车)/;
 
-const DICT_TERMS = Object.freeze(
+const NOTIFAI_PREFIX = WIDE_SOURCE_PREFIX;
+
+/** Curated campus terms, lower-cased once and compiled into one scan. */
+const URGENCY_RE = new RegExp(URGENCY_TERMS.map(({ term }) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+const URGENCY_BY_TERM = new Map(URGENCY_TERMS.map(({ term, score }) => [term, score]));
+
+const DICT_TERMS_LOWER = Object.freeze(
   [...new Set(Object.values(TOPIC_TAXONOMY).flatMap((topic) => topic.keywords.map((kw) => kw.toLowerCase())))]
 );
+// Longest first so an overlapping term (`开源技术` over `开源`) is found as itself.
+const DICT_RE = new RegExp(DICT_TERMS_LOWER.slice().sort((a, b) => b.length - a.length).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -274,50 +296,81 @@ function registrationStrength(record, nowMs) {
   return REGISTRATION_BASE_WEIGHT * near * confirmedFactor;
 }
 
-function parseDateMs(dateText) {
-  if (typeof dateText !== 'string') return null;
-  const match = dateText.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const ms = Date.UTC(year, month - 1, day) - 8 * 60 * 60 * 1000;
-  return Number.isFinite(ms) ? ms : null;
+const TOKEN_NEEDS_CLEANUP = /[<>\s\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\u0000-\u001f]/;
+const LATIN_TOKEN = /[a-z0-9][a-z0-9+.#-]{1,23}/g;
+const HAS_LATIN = /[a-z0-9]/;
+const HAN_TOKEN = /[\u4e00-\u9fff]{2,}/g;
+const TITLE_COLLATOR = new Intl.Collator('zh-CN');
+const rankingDates = new Map();
+
+function rankingDate(text) {
+  if (typeof text !== 'string' || text.length !== 10) return parseBeijingDate(text);
+  let date = rankingDates.get(text);
+  if (date !== undefined) return date;
+  date = parseBeijingDate(text);
+  if (rankingDates.size >= 512) rankingDates.delete(rankingDates.keys().next().value);
+  rankingDates.set(text, date);
+  return date;
 }
 
 /**
  * Hybrid tokenizer: ASCII/alphanumeric words, curated USTC campus terms,
  * and filtered Chinese bigrams for open-vocabulary matching.
  */
-export function tokenize(rawText) {
-  const text = sanitizeText(String(rawText ?? ''), 600).toLowerCase();
+export function tokenize(rawText, maxTokens = 0, { dictionary = true } = {}) {
+  const raw = String(rawText ?? '');
+  const text = (raw.length > 600 || TOKEN_NEEDS_CLEANUP.test(raw) ? sanitizeText(raw, 600) : raw).toLowerCase();
   if (!text) return [];
 
   const tokens = new Set();
+  const limit = maxTokens > 0 ? maxTokens : Infinity;
 
-  for (const match of text.matchAll(/[a-z0-9][a-z0-9+.#-]{1,23}/g)) {
+  if (HAS_LATIN.test(text)) for (const match of text.matchAll(LATIN_TOKEN)) {
     const word = match[0].replace(/^[.-]+|[.-]+$/g, '');
     if (word.length >= 2 && !/^\d{4}$/.test(word) && !/^\d{1,2}$/.test(word)) {
       tokens.add(word);
+      if (tokens.size >= limit) return [...tokens];
     }
   }
 
-  for (const term of DICT_TERMS) {
-    if (text.includes(term)) tokens.add(term);
+  if (dictionary) {
+    for (const match of text.matchAll(DICT_RE)) {
+      tokens.add(match[0]);
+      if (tokens.size >= limit) return [...tokens];
+    }
   }
 
-  for (const match of text.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+  for (const match of text.matchAll(HAN_TOKEN)) {
     const seg = match[0];
     if (seg.length <= 4 && !STOP_WORDS.has(seg)) {
       tokens.add(seg);
+      if (tokens.size >= limit) return [...tokens];
     }
-    for (let i = 0; i < seg.length - 1; i += 1) {
-      const bg = seg.slice(i, i + 2);
-      if (!STOP_WORDS.has(bg)) tokens.add(bg);
+    const end = match.index + seg.length - 1;
+    for (let i = match.index; i < end; i += 1) {
+      const bg = text.slice(i, i + 2);
+      if (!STOP_WORDS.has(bg)) {
+        tokens.add(bg);
+        if (tokens.size >= limit) return [...tokens];
+      }
     }
   }
 
   return [...tokens];
+}
+
+
+
+/**
+ * Title words first (including curated dictionary terms), then body words,
+ * so a long AI summary cannot drown the title. One pass, hard capped.
+ */
+function itemTokens(title, haystack) {
+  const tokens = new Set(tokenize(title, MAX_TOKENS_PER_ITEM));
+  if (tokens.size < MAX_TOKENS_PER_ITEM) {
+    for (const token of tokenize(haystack.slice(0, 160), MAX_TOKENS_PER_ITEM - tokens.size, { dictionary: false })) tokens.add(token);
+  }
+  return tokens;
 }
 
 /** Normalize a title for cross-source near-duplicate clustering. */
@@ -358,26 +411,75 @@ function jaccardSet(a, b) {
   return union > 0 ? intersection / union : 0;
 }
 
-/** Extract topics, tokens, dedup signature, urgency and freshness for an item. */
-export function extractItemFeatures(item, sourceMeta = null, nowMs = Date.now()) {
-  const sourceId = item?.source ?? '';
-  const category = item?.category ?? sourceMeta?.category ?? 'campus';
-  const kind = sourceMeta?.kind ?? (item?.start != null ? 'event' : 'news');
-  const collegeTags = Array.isArray(sourceMeta?.collegeTags) ? sourceMeta.collegeTags : [];
-  const rawHaystack = `${item?.title ?? ''} ${item?.location ?? ''} ${collegeTags.join(' ')}`.toLowerCase();
-
-  const tokens = tokenize(rawHaystack);
-  const tokenSet = new Set(tokens);
-
-  const topicScores = new Map();
-  for (const topic of Object.values(TOPIC_TAXONOMY)) {
-    let hits = 0;
-    for (const kw of topic.keywords) {
-      if (rawHaystack.includes(kw.toLowerCase())) hits += 1;
-    }
-    if (hits > 0) topicScores.set(topic.id, hits);
+// Index the first two UTF-16 code units of each keyword. At each offset we
+// only check terms that can actually start there, including overlapping terms.
+const TOPIC_PREFIXES = new Map();
+const TOPIC_SINGLES = new Map();
+for (const { id, keywords } of Object.values(TOPIC_TAXONOMY)) {
+  for (const keyword of keywords) {
+    const word = keyword.toLowerCase();
+    const index = word.length === 1 ? TOPIC_SINGLES : TOPIC_PREFIXES;
+    const prefix = word.length === 1 ? word.charCodeAt(0) : word.charCodeAt(0) * 65536 + word.charCodeAt(1);
+    let bucket = index.get(prefix);
+    if (!bucket) index.set(prefix, bucket = []);
+    bucket.push({ id, word });
   }
+}
 
+function scoreTopicMatches(text) {
+  const scores = new Map();
+  for (let i = 0; i < text.length; i++) {
+    const base = text.charCodeAt(i) * 65536;
+    const buckets = TOPIC_PREFIXES.get(base + (text.charCodeAt(i + 1) || 0));
+    if (buckets) for (const { id, word } of buckets) {
+      if (text.startsWith(word, i) && text.indexOf(word) === i) scores.set(id, (scores.get(id) ?? 0) + 1);
+    }
+    // Keep one-code-unit keywords independent of the character after them.
+    if (TOPIC_SINGLES.size) {
+      const singles = TOPIC_SINGLES.get(text.charCodeAt(i));
+      if (singles) for (const { id, word } of singles) {
+        if (text.indexOf(word) === i) scores.set(id, (scores.get(id) ?? 0) + 1);
+      }
+    }
+  }
+  return scores;
+}
+
+/**
+ * Extract topics, capped tokens, dedup signature and the time-independent
+ * part of the score. Deadline / age urgency is applied in `rank()` because it
+ * depends on `nowMs` only through day arithmetic kept cheap and cacheable.
+ */
+export function extractItemFeatures(item, sourceMeta = null, { wantDedup = true } = {}) {
+  const sourceId = typeof item?.source === 'string' ? item.source.toLowerCase() : '';
+  const category = item?.category ?? sourceMeta?.category ?? 'campus';
+  const kind = sourceMeta?.kind ?? item?.kind ?? (item?.start != null ? 'event' : 'news');
+  const collegeTags = Array.isArray(sourceMeta?.collegeTags) ? sourceMeta.collegeTags : [];
+  // `targetAudience` is matched by its own rule and never becomes a token.
+  const baseText = `${item?.title ?? ''} ${item?.location ?? ''} ${collegeTags.join(' ')}`;
+  const mappedTopics = Array.isArray(item?.topicIds) ? item.topicIds : null;
+  // The summary is only a source of extra tokens (capped); topics, urgency
+  // and explicit-interest matching read the title and source label, which is
+  // what keeps a 1,500-character AI summary from steering the topic.
+  const indexText = `${baseText} ${mappedTopics ? item.sourceLabel ?? '' : ''}`.toLowerCase();
+  // With no upstream category a bounded summary excerpt also names the topic;
+  // a known category keeps full say so a long summary cannot re-label it.
+  const topicText = mappedTopics && mappedTopics.length === 0
+    ? `${indexText} ${String(item.summary ?? '').slice(0, 120).toLowerCase()}`
+    : indexText;
+  const rawHaystack = (mappedTopics ? `${indexText} ${String(item.summary ?? '').slice(0, 400)}` : indexText).toLowerCase();
+
+  // Title words first, then body words, so a long AI summary cannot drown the title.
+  // Dictionary terms are matched on the title only; the body contributes
+  // plain words and bigrams, which is what the cap is for.
+  const tokenSet = itemTokens(String(item?.title ?? ''), rawHaystack);
+  const tokens = [...tokenSet];
+
+  const topicScores = scoreTopicMatches(topicText);
+
+  if (mappedTopics) for (const id of mappedTopics) {
+    if (Object.hasOwn(TOPIC_TAXONOMY, id)) topicScores.set(id, (topicScores.get(id) ?? 0) + 4);
+  }
   for (const tid of SOURCE_DEFAULT_TOPICS[sourceId] ?? []) {
     topicScores.set(tid, (topicScores.get(tid) ?? 0) + 0.75);
   }
@@ -386,40 +488,26 @@ export function extractItemFeatures(item, sourceMeta = null, nowMs = Date.now())
       topicScores.set(tid, 0.5);
     }
   }
-  const topics = [...topicScores.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 3)
-    .map(([id]) => id);
+
+  const topics = [];
+  for (let i = 0; i < 3 && topicScores.size > 0; i++) {
+    let best, highest = -Infinity;
+    for (const [id, value] of topicScores) {
+      if (value > highest || (value === highest && id < best)) { best = id; highest = value; }
+    }
+    topics.push(best);
+    topicScores.delete(best);
+  }
 
   let urgency = 0;
-  for (const { term, score } of URGENCY_TERMS) {
-    if (rawHaystack.includes(term) && score > urgency) urgency = score;
+  for (const match of indexText.matchAll(URGENCY_RE)) {
+    const score = URGENCY_BY_TERM.get(match[0]);
+    if (score > urgency) urgency = score;
   }
   if (kind === 'notice' && urgency < 0.25) urgency = 0.25;
 
-  let freshness = 0.35;
-  const itemEpoch = item?.start ?? parseDateMs(item?.date);
-  if (kind === 'event') {
-    if (item?.past) {
-      freshness = 0;
-    } else if (item?.start != null) {
-      const daysUntil = (item.start - nowMs) / DAY_MS;
-      if (daysUntil <= 0) freshness = 1.0;
-      else if (daysUntil <= 3) freshness = 0.98;
-      else if (daysUntil <= 7) freshness = 0.88;
-      else if (daysUntil <= 14) freshness = 0.72;
-      else freshness = Math.max(0.35, 0.72 * decayFactor((daysUntil - 14) * DAY_MS, 21 * DAY_MS));
-    } else {
-      freshness = 0.45;
-    }
-  } else if (itemEpoch != null) {
-    const ageMs = Math.max(0, nowMs - itemEpoch);
-    const halfLife = urgency >= 0.65 ? 4 * DAY_MS : 10 * DAY_MS;
-    freshness = decayFactor(ageMs, halfLife);
-  }
-
-  const dedupKey = normalizeForDedup(item?.title ?? '');
-  const dedupBigrams = charBigrams(dedupKey);
+  const dedupKey = wantDedup ? normalizeForDedup(item?.title ?? '') : '';
+  const dedupBigrams = wantDedup ? charBigrams(dedupKey) : null;
 
   return {
     sourceId,
@@ -429,11 +517,12 @@ export function extractItemFeatures(item, sourceMeta = null, nowMs = Date.now())
     tokenSet,
     topics,
     urgency,
-    freshness,
-    itemEpoch,
     dedupKey,
     dedupBigrams,
-    rawHaystack
+    rawHaystack,
+    deadlineMs: rankingDate(item?.deadline),
+    publishMs: item?.publishDate ? rankingDate(item.publishDate) : null,
+    dateMs: rankingDate(item?.date)
   };
 }
 
@@ -463,12 +552,18 @@ function enrollmentLabel(item) {
   return parts.join('，');
 }
 
-/** Build a zero-click cold-start user context profile from courses, saved events, and explicit query interests. */
+/**
+ * Build a zero-click cold-start user context profile from courses, saved
+ * events, short-term intent topics and explicit query interests.
+ * `academicPressure` is `{ exams7d, openAssignments }` and only nudges the
+ * balance between study and leisure topics; it is never stored.
+ */
 export function buildUserContextProfile(context = {}) {
   const courseTitles = Array.isArray(context?.courseTitles) ? context.courseTitles : [];
   const savedTitles = Array.isArray(context?.savedTitles) ? context.savedTitles : [];
   const queryInterests = Array.isArray(context?.queryInterests) ? context.queryInterests : [];
   const pinnedInterests = Array.isArray(context?.pinnedInterests) ? context.pinnedInterests : [];
+  const intentTopics = Array.isArray(context?.intentTopics) ? context.intentTopics : [];
 
   const termWeights = new Map();
   const topicWeights = new Map();
@@ -495,6 +590,15 @@ export function buildUserContextProfile(context = {}) {
   ingest(savedTitles, 0.9);
   ingest(pinnedInterests, 1.4);
   ingest(queryInterests, 1.8);
+  // Short-term intent from unfinished todos and the coming two weeks.
+  for (const topic of new Set(intentTopics)) {
+    if (!Object.hasOwn(TOPIC_TAXONOMY, topic)) continue;
+    topicWeights.set(topic, Math.min(3, (topicWeights.get(topic) ?? 0) + 0.6));
+  }
+
+  const exams7d = Math.max(0, Number(context?.academicPressure?.exams7d) || 0);
+  const openAssignments = Math.max(0, Number(context?.academicPressure?.openAssignments) || 0);
+  const academicPressure = clamp((Math.min(4, exams7d) * 0.2) + (Math.min(6, openAssignments) * 0.05), 0, 1);
 
   return {
     termWeights,
@@ -505,7 +609,12 @@ export function buildUserContextProfile(context = {}) {
     pinnedInterests: pinnedInterests
       .map((t) => sanitizeText(String(t ?? ''), 60))
       .filter(Boolean),
-    hasCourseContext: courseTitles.length > 0 || savedTitles.length > 0
+    hasCourseContext: courseTitles.length > 0 || savedTitles.length > 0,
+    intentTopics: [...new Set(intentTopics.filter((t) => Object.hasOwn(TOPIC_TAXONOMY, t)))].slice(0, 12),
+    academicPressure,
+    // Pre-joined and lower-cased once so the per-item loop allocates nothing.
+    explicitTerms: [...queryInterests, ...pinnedInterests].map((t) => sanitizeText(String(t ?? ''), 60)).filter(Boolean)
+      .map((t) => ({ raw: t, lower: t.toLowerCase() }))
   };
 }
 
@@ -525,6 +634,10 @@ function emptyState() {
     mutedSources: [],
     mutedTopics: [],
     pinnedInterests: [],
+    manualProfile: emptyIdentityFields(),
+    accountScopedProfile: { accountKey: null, fields: emptyIdentityFields(), sources: [] },
+    autoEnabled: true,
+    youthGapBoostEnabled: true,
     weights: { ...DEFAULT_WEIGHTS },
     stats: {
       totalImpressions: 0,
@@ -533,6 +646,19 @@ function emptyState() {
       updates: 0
     }
   };
+}
+
+/** Keep the strongest entries: interaction first, then weight, then freshness. */
+function pruneStatMap(record, maxEntries) {
+  const entries = Object.entries(record);
+  if (entries.length <= maxEntries) return record;
+  const rank = ([, rec]) => {
+    const interacted = rec.positive > 0 || rec.negative > 0 ? 1 : 0;
+    const volume = rec.impressions + rec.positive + rec.negative;
+    return interacted * 1e15 + Math.min(volume, 1e6) * 1e6 + (rec.updatedAt ?? 0);
+  };
+  entries.sort((a, b) => rank(b) - rank(a) || (a[0] < b[0] ? -1 : 1));
+  return Object.fromEntries(entries.slice(0, maxEntries));
 }
 
 function pruneMapByScore(record, maxEntries, nowMs, halfLifeMs) {
@@ -546,14 +672,13 @@ function pruneMapByScore(record, maxEntries, nowMs, halfLifeMs) {
   return Object.fromEntries(entries.slice(0, maxEntries));
 }
 
+/** Feedback-bearing records outlive plain impression counters. */
 function pruneItems(itemsRecord, maxEntries) {
   const entries = Object.entries(itemsRecord);
   if (entries.length <= maxEntries) return itemsRecord;
-  entries.sort((a, b) => {
-    const prioA = (a[1].disliked ? 1e13 : 0) + (a[1].lastUpdatedAt ?? a[1].lastShownAt ?? 0);
-    const prioB = (b[1].disliked ? 1e13 : 0) + (b[1].lastUpdatedAt ?? b[1].lastShownAt ?? 0);
-    return prioB - prioA;
-  });
+  const priority = (rec) => (rec.disliked || rec.saved || rec.liked ? 2e13 : rec.opened > 0 ? 1e13 : 0)
+    + (rec.lastUpdatedAt ?? rec.lastShownAt ?? 0);
+  entries.sort((a, b) => priority(b[1]) - priority(a[1]));
   return Object.fromEntries(entries.slice(0, maxEntries));
 }
 
@@ -578,9 +703,9 @@ function normalizeLoadedState(raw) {
   const copyStatMap = (src, max) => {
     if (!src || typeof src !== 'object') return {};
     const out = {};
-    for (const [k, v] of Object.entries(src).slice(0, max)) {
-      const key = sanitizeText(k, 60);
-      if (!key || !v || typeof v !== 'object') continue;
+    for (const [k, v] of Object.entries(src)) {
+      const key = sanitizeText(k, MAX_SOURCE_ID_LEN).toLowerCase();
+      if (!key || !v || typeof v !== 'object' || !Number.isFinite(v.impressions)) continue;
       out[key] = {
         impressions: Math.max(0, Number(v.impressions) || 0),
         positive: Math.max(0, Number(v.positive) || 0),
@@ -588,13 +713,13 @@ function normalizeLoadedState(raw) {
         updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0
       };
     }
-    return out;
+    return pruneStatMap(out, max);
   };
 
   state.longTermTerms = copyTermMap(raw.longTermTerms, MAX_LONG_TERMS);
   state.shortTermTerms = copyTermMap(raw.shortTermTerms, MAX_SHORT_TERMS);
-  state.sources = copyStatMap(raw.sources, 100);
-  state.topics = copyStatMap(raw.topics, 50);
+  state.sources = copyStatMap(raw.sources, MAX_SOURCE_STATS);
+  state.topics = copyStatMap(raw.topics, MAX_TOPIC_STATS);
 
   if (raw.searchTopics && typeof raw.searchTopics === 'object') {
     for (const [id, rec] of Object.entries(raw.searchTopics).slice(0, MAX_SEARCH_TOPICS)) {
@@ -662,9 +787,14 @@ function normalizeLoadedState(raw) {
   }
 
   if (raw.items && typeof raw.items === 'object') {
-    for (const [id, rec] of Object.entries(raw.items).slice(0, MAX_ITEM_RECORDS)) {
+    const seen = new Set();
+    // Load protected records first so trimming never drops a dislike or a save.
+    const rows = Object.entries(raw.items).sort((a, b) => itemPriority(b[1]) - itemPriority(a[1]));
+    for (const [id, rec] of rows) {
       const cleanId = sanitizeText(id, 200);
-      if (!cleanId || !rec || typeof rec !== 'object') continue;
+      if (!cleanId || !rec || typeof rec !== 'object' || seen.has(cleanId)) continue;
+      seen.add(cleanId);
+      if (Object.keys(state.items).length >= MAX_ITEM_RECORDS && itemPriority(rec) === 0) continue;
       state.items[cleanId] = {
         impressions: Math.max(0, Number(rec.impressions) || 0),
         lastShownAt: Number.isFinite(rec.lastShownAt) ? rec.lastShownAt : 0,
@@ -693,9 +823,24 @@ function normalizeLoadedState(raw) {
     return out;
   };
 
-  state.mutedSources = copyStringList(raw.mutedSources, MAX_MUTED);
+  const copyMutedSources = (arr, max) => copyStringList(arr, max).map((source) => source.toLowerCase());
+  state.mutedSources = copyMutedSources(raw.mutedSources, MAX_MUTED_SOURCES);
   state.mutedTopics = copyStringList(raw.mutedTopics, MAX_MUTED);
   state.pinnedInterests = copyStringList(raw.pinnedInterests, MAX_PINNED_INTERESTS);
+  if (raw.manualProfile && typeof raw.manualProfile === 'object') {
+    state.manualProfile = normalizeIdentityFields(raw.manualProfile);
+  }
+  if (raw.accountScopedProfile && typeof raw.accountScopedProfile === 'object') {
+    const scoped = raw.accountScopedProfile;
+    const key = typeof scoped.accountKey === 'string' ? sanitizeText(scoped.accountKey, 120) || null : null;
+    state.accountScopedProfile = {
+      accountKey: key,
+      fields: normalizeIdentityFields(scoped.fields),
+      sources: copyStringList(scoped.sources, 12)
+    };
+  }
+  state.autoEnabled = raw.autoEnabled !== false;
+  state.youthGapBoostEnabled = raw.youthGapBoostEnabled !== false;
 
   if (raw.weights && typeof raw.weights === 'object') {
     for (const key of WEIGHT_KEYS) {
@@ -715,6 +860,17 @@ function normalizeLoadedState(raw) {
   }
 
   return state;
+}
+
+function itemPriority(rec) {
+  if (!rec || typeof rec !== 'object') return -1;
+  if (rec.disliked || rec.saved || rec.liked) return 3;
+  return rec.opened > 0 ? 2 : rec.impressions > 0 ? 1 : 0;
+}
+
+function cloneIdentity(fields) {
+  return { ...fields, colleges: [...fields.colleges], campusZones: [...fields.campusZones],
+    focusStages: [...fields.focusStages], youthGapModules: [...fields.youthGapModules] };
 }
 
 function memoryStore() {
@@ -741,12 +897,143 @@ export function createRecommender(options = {}) {
     state = emptyState();
   }
 
+  // Cheap invalidation handle for outer snapshot caches: bumps on every
+  // mutation that can change a ranking.
+  let stateVersion = 1;
+  let behaviorZones = [];
+  let effectiveIdentityCache = null;
+  let recentRank;
+
   function persist() {
+    stateVersion += 1;
+    effectiveIdentityCache = null;
+    recentRank = undefined;
     try {
       write(STORE_KEY, state);
     } catch {
       /* keep in-memory state working even if disk storage fails */
     }
+  }
+
+  /** Monotonic; any two snapshots taken at different versions saw different state. */
+  function version() {
+    return stateVersion;
+  }
+
+  /** Use the last verified coarse identity while signed out, never across accounts. */
+  function currentAutoIdentity() {
+    const scoped = state.accountScopedProfile;
+    const key = state.registrationAccountKey;
+    if (!state.autoEnabled || !scoped.accountKey || (key && scoped.accountKey !== key)) return null;
+    return isIdentityEmpty(scoped.fields) ? null : scoped.fields;
+  }
+
+  /**
+   * manual > auto > behaviour. Behaviour only contributes campus zones seen
+   * around the desktop (transit lookups, local items) for signed-out users.
+   */
+  function effectiveIdentity() {
+    if (effectiveIdentityCache) return effectiveIdentityCache;
+    const auto = currentAutoIdentity();
+    const merged = mergeIdentity(auto, state.manualProfile);
+    if (merged.campusZones.length === 0 && state.autoEnabled && behaviorZones.length > 0) {
+      merged.campusZones = [...behaviorZones];
+    }
+    effectiveIdentityCache = merged;
+    return merged;
+  }
+
+  function identityView() {
+    const scoped = state.accountScopedProfile;
+    const auto = currentAutoIdentity();
+    return {
+      autoEnabled: state.autoEnabled,
+      youthGapBoostEnabled: state.youthGapBoostEnabled,
+      auto: auto ? cloneIdentity(auto) : null,
+      manual: cloneIdentity(state.manualProfile),
+      effective: cloneIdentity(effectiveIdentity()),
+      autoSources: auto ? [...scoped.sources] : []
+    };
+  }
+
+  function identityAutoEnabled() {
+    return state.autoEnabled;
+  }
+
+  /** One mutation for flags and the manual override; invalidates outer caches once. */
+  function setIdentityPreferences(data = {}) {
+    let changed = false;
+    if (typeof data.autoEnabled === 'boolean' && data.autoEnabled !== state.autoEnabled) {
+      state.autoEnabled = data.autoEnabled;
+      changed = true;
+    }
+    if (typeof data.youthGapBoostEnabled === 'boolean' && data.youthGapBoostEnabled !== state.youthGapBoostEnabled) {
+      state.youthGapBoostEnabled = data.youthGapBoostEnabled;
+      changed = true;
+    }
+    if (data.resetManual === true) {
+      if (!isIdentityEmpty(state.manualProfile)) {
+        state.manualProfile = emptyIdentityFields();
+        changed = true;
+      }
+    } else if (data.manual && typeof data.manual === 'object') {
+      const next = { ...state.manualProfile };
+      const patch = normalizeIdentityFields({ ...state.manualProfile, ...data.manual });
+      for (const key of Object.keys(patch)) {
+        if (Object.hasOwn(data.manual, key)) next[key] = patch[key];
+      }
+      next.colleges = [...next.colleges];
+      next.campusZones = [...next.campusZones];
+      next.focusStages = [...next.focusStages];
+      next.youthGapModules = [...next.youthGapModules];
+      if (JSON.stringify(next) !== JSON.stringify(state.manualProfile)) {
+        state.manualProfile = next;
+        changed = true;
+      }
+    }
+    if (changed) persist();
+    return { status: changed ? 'updated' : 'unchanged', identity: identityView() };
+  }
+
+  /**
+   * Update the last verified coarse identity. An empty snapshot cannot replace
+   * it after logout, a same-account sign-in, or a failed refresh.
+   */
+  function setAccountProfile(data = {}) {
+    const key = typeof data.accountKey === 'string' ? sanitizeText(data.accountKey, 120) || null : null;
+    const previous = state.accountScopedProfile;
+    const empty = emptyIdentityFields();
+    const fields = key && data.fields && typeof data.fields === 'object' ? normalizeIdentityFields(data.fields) : empty;
+    const sources = key && Array.isArray(data.sources)
+      ? [...new Set(data.sources.map((s) => sanitizeText(String(s ?? ''), 60)).filter(Boolean))].slice(0, 12)
+      : [];
+    if (!key || key !== state.registrationAccountKey || !state.autoEnabled || isIdentityEmpty(fields)) {
+      return { status: 'unchanged', accountScoped: true };
+    }
+    const next = { accountKey: key, fields, sources };
+    if (previous.accountKey === next.accountKey && JSON.stringify(previous.fields) === JSON.stringify(fields)
+      && JSON.stringify(previous.sources) === JSON.stringify(sources)) {
+      return { status: 'unchanged', accountScoped: true };
+    }
+    state.accountScopedProfile = next;
+    persist();
+    return { status: key ? 'bound' : 'cleared', accountScoped: true };
+  }
+
+  /** In-memory only: never persisted, never an account field. */
+  function setBehaviorCampusZones(zones) {
+    const next = Array.isArray(zones)
+      ? [...new Set(zones.map((z) => String(z ?? '').trim().toLowerCase()).filter((z) => z === 'main' || z === 'gaoxin'))]
+      : [];
+    if (next.length === behaviorZones.length && next.every((z, i) => z === behaviorZones[i])) {
+      return { status: 'unchanged' };
+    }
+    behaviorZones = next;
+    if (state.autoEnabled) {
+      stateVersion += 1;
+      effectiveIdentityCache = null;
+    }
+    return { status: 'updated' };
   }
 
   function decayedTermWeight(map, term, nowMs, halfLifeMs) {
@@ -901,6 +1188,10 @@ export function createRecommender(options = {}) {
     state.registrationAccountKey = next;
     state.registrations = {};
     state.registrationCancellations = {};
+    // Signing out retains coarse labels. Signing in elsewhere must not inherit them.
+    if (next && state.accountScopedProfile.accountKey !== next) {
+      state.accountScopedProfile = { accountKey: null, fields: emptyIdentityFields(), sources: [] };
+    }
     persist();
     return { status: cleared > 0 ? 'switched' : 'bound', cleared, accountScoped: true };
   }
@@ -1133,26 +1424,57 @@ export function createRecommender(options = {}) {
     return Math.min(0.22, 0.11 * Math.sqrt(Math.log(totalImpressions + 2) / (impressions + 1)));
   }
 
-  function computeFeatureVector(item, feat, userCtx, agendaInfo, nowMs) {
+  /**
+   * Per-rank lookup tables: every decayed term weight and click rate is
+   * computed once per `rank()` call instead of once per item token.
+   */
+  function buildRankTables(nowMs) {
+    const terms = new Map();
+    const fill = (map, slot, halfLife) => {
+      for (const [term, rec] of Object.entries(map)) {
+        let entry = terms.get(term);
+        if (!entry) terms.set(term, entry = { short: 0, long: 0 });
+        entry[slot] = rec.weight * decayFactor(nowMs - (rec.updatedAt ?? nowMs), halfLife);
+      }
+    };
+    fill(state.shortTermTerms, 'short', SHORT_HALF_LIFE_MS);
+    fill(state.longTermTerms, 'long', LONG_HALF_LIFE_MS);
+    const sourceCtr = new Map();
+    for (const [source, stat] of Object.entries(state.sources)) sourceCtr.set(source, bayesianCtr(stat));
+    const topicCtr = new Map();
+    for (const [topic, stat] of Object.entries(state.topics)) topicCtr.set(topic, bayesianCtr(stat));
+    return { terms, sourceCtr, topicCtr };
+  }
+
+  function computeFeatureVector(item, feat, userCtx, agendaInfo, nowMs, tables = null) {
     let shortSum = 0;
     let longSum = 0;
     let shortHits = 0;
     let longHits = 0;
-    const matchedUserTerms = [];
-
-    for (const tok of feat.tokens) {
-      const sw = decayedTermWeight(state.shortTermTerms, tok, nowMs, SHORT_HALF_LIFE_MS);
-      const lw = decayedTermWeight(state.longTermTerms, tok, nowMs, LONG_HALF_LIFE_MS);
-      if (sw !== 0) {
-        shortSum += sw;
-        if (sw > 0.25) shortHits += 1;
-      }
-      if (lw !== 0) {
-        longSum += lw;
-        if (lw > 0.25) longHits += 1;
-      }
-      if (sw > 0.4 || lw > 0.5) {
-        matchedUserTerms.push({ term: tok, score: sw + lw });
+    // With nothing learned yet the whole token loop is skipped: a cold
+    // profile pays nothing for 4,000 × 64 lookups that all return zero.
+    const hasTerms = tables ? tables.terms.size > 0
+      : Object.keys(state.shortTermTerms).length > 0 || Object.keys(state.longTermTerms).length > 0;
+    if (hasTerms) {
+      for (const tok of feat.tokens) {
+        let sw;
+        let lw;
+        if (tables) {
+          const entry = tables.terms.get(tok);
+          sw = entry ? entry.short : 0;
+          lw = entry ? entry.long : 0;
+        } else {
+          sw = decayedTermWeight(state.shortTermTerms, tok, nowMs, SHORT_HALF_LIFE_MS);
+          lw = decayedTermWeight(state.longTermTerms, tok, nowMs, LONG_HALF_LIFE_MS);
+        }
+        if (sw !== 0) {
+          shortSum += sw;
+          if (sw > 0.25) shortHits += 1;
+        }
+        if (lw !== 0) {
+          longSum += lw;
+          if (lw > 0.25) longHits += 1;
+        }
       }
     }
 
@@ -1162,15 +1484,17 @@ export function createRecommender(options = {}) {
 
     let ctxSum = 0;
     const explicitHits = [];
-    for (const q of [...userCtx.queryInterests, ...userCtx.pinnedInterests]) {
-      if (feat.rawHaystack.includes(q.toLowerCase())) {
-        explicitHits.push(q);
+    for (const q of userCtx.explicitTerms) {
+      if (feat.rawHaystack.includes(q.lower)) {
+        explicitHits.push(q.raw);
         ctxSum += 1.5;
       }
     }
-    for (const tok of feat.tokens) {
-      const w = userCtx.termWeights.get(tok);
-      if (w) ctxSum += w * 0.55;
+    if (userCtx.termWeights.size > 0) {
+      for (const tok of feat.tokens) {
+        const w = userCtx.termWeights.get(tok);
+        if (w) ctxSum += w * 0.55;
+      }
     }
     for (const tid of feat.topics) {
       const tw = userCtx.topicWeights.get(tid);
@@ -1180,14 +1504,13 @@ export function createRecommender(options = {}) {
 
     let topicAffinity = 0.25;
     if (feat.topics.length > 0) {
-      const sum = feat.topics.reduce((acc, tid) => acc + bayesianCtr(state.topics[tid]), 0);
+      let sum = 0;
+      for (const tid of feat.topics) sum += tables ? (tables.topicCtr.get(tid) ?? 0.25) : bayesianCtr(state.topics[tid]);
       topicAffinity = sum / feat.topics.length;
     }
 
     const sourceStat = state.sources[feat.sourceId];
-    const sourceCtr = bayesianCtr(sourceStat);
-    const freshness = feat.freshness;
-    const urgency = feat.urgency;
+    const sourceCtr = tables ? (tables.sourceCtr.get(feat.sourceId) ?? 0.25) : bayesianCtr(sourceStat);
 
     let eventAction = 0.25;
     let conflicts = false;
@@ -1211,10 +1534,6 @@ export function createRecommender(options = {}) {
     const topicImp = feat.topics.length > 0
       ? Math.min(...feat.topics.map((tid) => state.topics[tid]?.impressions ?? 0))
       : 0;
-    const exploration = feat.kind === 'event' && item.past
-      ? 0
-      : ucbBonus(Math.min(srcImp, topicImp), state.stats.totalImpressions);
-
     const itemRec = state.items[item.id];
     let fatiguePenalty = 0;
     if (itemRec && itemRec.impressions >= 2 && itemRec.opened === 0 && !itemRec.liked && !itemRec.saved) {
@@ -1222,28 +1541,15 @@ export function createRecommender(options = {}) {
     }
 
     return {
-      features: {
-        shortTerm,
-        longTerm,
-        courseContext,
-        topicAffinity,
-        sourceCtr,
-        freshness,
-        urgency,
-        eventAction
-      },
+      features: { shortTerm, longTerm, courseContext, topicAffinity, sourceCtr },
       meta: {
         shortHits,
         longHits,
         explicitHits: [...new Set(explicitHits)].slice(0, 3),
-        matchedUserTerms: matchedUserTerms
-          .sort((a, b) => b.score - a.score)
-          .map((x) => x.term)
-          .slice(0, 3),
         conflicts,
-        exploration,
         fatiguePenalty,
         sourceImpressions: srcImp,
+        topicImpressions: topicImp,
         sourcePositive: sourceStat?.positive ?? 0
       }
     };
@@ -1308,18 +1614,23 @@ export function createRecommender(options = {}) {
     const getSourceMeta = typeof lookup.getSourceMeta === 'function' ? lookup.getSourceMeta : () => null;
 
     if (action === 'reset') {
+      if (event.confirm !== true) return { status: 'confirmation_required' };
+      const accountKey = state.registrationAccountKey;
       state = emptyState();
+      state.registrationAccountKey = accountKey;
+      state.autoEnabled = false;
+      behaviorZones = [];
       persist();
       return { status: 'reset', profile: getProfile() };
     }
 
     if (action === 'mute_source' || action === 'unmute_source') {
-      const source = sanitizeText(String(event.source ?? ''), 60).toLowerCase();
+      const source = sanitizeText(String(event.source ?? ''), MAX_SOURCE_ID_LEN).toLowerCase();
       if (!source) return { status: 'invalid', message: '请提供有效的来源 ID' };
       const set = new Set(state.mutedSources);
       if (action === 'mute_source') set.add(source);
       else set.delete(source);
-      state.mutedSources = [...set].slice(0, MAX_MUTED);
+      state.mutedSources = [...set].slice(0, MAX_MUTED_SOURCES);
       persist();
       return { status: action === 'mute_source' ? 'muted' : 'unmuted', source, mutedSources: [...state.mutedSources] };
     }
@@ -1444,123 +1755,358 @@ export function createRecommender(options = {}) {
     return { status: 'recorded', action, itemId };
   }
 
+  const FEATURE_CACHE_LIMIT = 5000;
+  const featureCache = new Map();
+  const EVERGREEN_RE = /办事指南|服务指南|指南|手册|流程|常见问题|faq|使用说明/i;
+
+  /**
+   * Text-derived features of an item, memoised per item signature. Only the
+   * time-independent part is cached; deadline / age scoring stays in `rank()`.
+   */
+  function cachedFeatures(item, sourceMeta, wantDedup) {
+    const fields = [item.source, item.title, item.location, item.summary, item.sourceLabel, item.date, item.publishDate, item.deadline,
+      item.kind, item.category, item.start != null, sourceMeta?.kind, sourceMeta?.category, wantDedup];
+    const topics = item.topicIds;
+    const tags = sourceMeta?.collegeTags;
+    const key = item.id;
+    let hit = featureCache.get(key);
+    if (hit && (!sameFeatureValues(fields, hit.fields) || !sameFeatureValues(topics, hit.topics) || !sameFeatureValues(tags, hit.tags))) hit = undefined;
+    if (hit) {
+      featureCache.delete(key);
+      featureCache.set(key, hit);
+      return hit.value;
+    }
+    const value = extractItemFeatures(item, sourceMeta, { wantDedup });
+    if (featureCache.has(key)) featureCache.delete(key);
+    else if (featureCache.size >= FEATURE_CACHE_LIMIT) featureCache.delete(featureCache.keys().next().value);
+    featureCache.set(key, { fields, topics: Array.isArray(topics) ? [...topics] : topics,
+      tags: Array.isArray(tags) ? [...tags] : tags, value });
+    return value;
+  }
+
+  function sameFeatureValues(a, b) {
+    if (!Array.isArray(a)) return a === b;
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function topicTotal(map, topics) {
+    if (map.size === 0) return 0;
+    let total = 0;
+    for (const topic of topics) total += map.get(topic) ?? 0;
+    return total;
+  }
+
+  function scoreCandidate({ item, feat, userCtx, agendaInfo, ctx, nowMs, tables }) {
+    const wide = ctx.wide;
+    const explicit = ctx.explicit;
+    const { features, meta } = computeFeatureVector(item, feat, userCtx, agendaInfo, nowMs, tables);
+    const weights = state.weights;
+    const effective = ctx.identity;
+
+    // ---- time: deadline, age, expiry -------------------------------------------------
+    const publishMs = feat.publishMs ?? feat.dateMs;
+    let urgency = feat.urgency;
+    let freshness = 0.35;
+    let timePenalty = 0;
+    let isExpired = false;
+    let daysToDeadline = null;
+    const interestHit = meta.shortHits > 0 || meta.longHits > 0 || meta.explicitHits.length > 0
+      || features.courseContext >= 0.3;
+    if (feat.kind === 'event') {
+      if (item.past) {
+        freshness = 0;
+      } else if (item.start != null) {
+        const daysUntil = (item.start - nowMs) / DAY_MS;
+        if (daysUntil <= 0) freshness = 1.0;
+        else if (daysUntil <= 3) freshness = 0.98;
+        else if (daysUntil <= 7) freshness = 0.88;
+        else if (daysUntil <= 14) freshness = 0.72;
+        else freshness = Math.max(0.35, 0.72 * decayFactor((daysUntil - 14) * DAY_MS, 21 * DAY_MS));
+      } else {
+        freshness = 0.45;
+      }
+    } else if (wide) {
+      const baseFreshness = publishMs != null
+        ? decayFactor(Math.max(0, ctx.today - beijingDayStart(publishMs)), (feat.urgency >= 0.65 ? 4 : 10) * DAY_MS)
+        : 0.35;
+      const time = deadlineProfile({
+        nowMs,
+        deadlineMs: feat.deadlineMs,
+        publishMs,
+        baseUrgency: feat.urgency,
+        baseFreshness,
+        evergreen: EVERGREEN_RE.test(String(item.title ?? ''))
+      });
+      urgency = time.urgency;
+      freshness = time.freshness;
+      timePenalty = time.penalty;
+      isExpired = time.isExpired;
+      daysToDeadline = time.daysToDeadline;
+      if (!isExpired && feat.deadlineMs == null && feat.kind !== 'event' && item.contentType !== 'news') {
+        // Being old is a penalty; only a dated, already-passed event is "expired".
+        const implicit = implicitExpiryPenalty({ title: item.title, publishMs, nowMs });
+        if (implicit < 0) {
+          timePenalty += implicit;
+          urgency = 0;
+          isExpired = true;
+        }
+      }
+    } else if (publishMs != null || feat.dateMs != null) {
+      const epoch = feat.dateMs ?? publishMs;
+      const ageMs = Math.max(0, nowMs - epoch);
+      freshness = decayFactor(ageMs, (feat.urgency >= 0.65 ? 4 : 10) * DAY_MS);
+    }
+
+    // ---- base score ------------------------------------------------------------------
+    // Everything except interest evidence, which is scaled separately for
+    // expired and very old notices.
+    const eventAction = eventActionOf(item, feat, agendaInfo, nowMs);
+    let baseScore = weights.topicAffinity * features.topicAffinity + weights.sourceCtr * features.sourceCtr;
+    baseScore += weights.freshness * freshness + weights.urgency * urgency + weights.eventAction * eventAction;
+
+    let interest = weights.shortTerm * features.shortTerm + weights.longTerm * features.longTerm
+      + weights.courseContext * features.courseContext;
+
+    const searchBoost = Math.min(0.12, topicTotal(ctx.searchWeights, feat.topics));
+    const registrationBoost = Math.min(0.28, topicTotal(ctx.registrationWeights, feat.topics));
+    const tuneBoost = clamp(topicTotal(ctx.tuneWeights, feat.topics), -TUNE_TOPIC_CAP, TUNE_TOPIC_CAP);
+    if (meta.explicitHits.length > 0) interest += 0.35 + Math.min(0.25, (meta.explicitHits.length - 1) * 0.12);
+    interest += searchBoost + registrationBoost + Math.max(0, tuneBoost);
+    baseScore += Math.min(0, tuneBoost);
+    if (userCtx.academicPressure > 0) {
+      const primary = feat.topics[0];
+      if (primary === 'academic_course' || feat.topics.includes('academic_course')) baseScore += 0.12 * userCtx.academicPressure;
+      else if (feat.kind === 'event' || primary === 'activity_club') baseScore -= 0.1 * userCtx.academicPressure;
+    }
+
+    // ---- v2 catalogue: tiers, audience, campus, content type -------------------------
+    let tier = 0;
+    let tierPrior = 0;
+    let tierExplore = 1;
+    let profileBonus = 0;
+    let audienceHit = false;
+    let campusHit = false;
+    if (wide && (feat.sourceId.startsWith(NOTIFAI_PREFIX) || item.sourceGroup)) {
+      tier = sourceTier(item, effective.colleges);
+      const adjust = tierAdjustment({
+        tier, item, explicit, sourcePositive: meta.sourcePositive, interestHit,
+        courseContext: features.courseContext, effectiveColleges: effective.colleges
+      });
+      tierPrior = adjust.prior;
+      tierExplore = adjust.explore;
+      const audience = audienceScore({
+        audience: item.targetAudience, identity: effective, sourceLabel: item.sourceLabel, sourceGroup: item.sourceGroup
+      });
+      const campus = campusZoneScore(`${item.title ?? ''} ${item.location ?? ''}`, effective.campusZones);
+      // Only separately earned evidence becomes a visible reason; a content-type bonus never does.
+      audienceHit = audience >= 0.1;
+      campusHit = campus > 0;
+      profileBonus += audience + campus;
+      profileBonus += contentTypeScore(item.contentType, {
+        ageDays: publishMs == null ? null : Math.round((ctx.today - beijingDayStart(publishMs)) / DAY_MS), interestHit
+      });
+      if (tierPrior > 0) interest += tierPrior;
+      else baseScore += tierPrior;
+      if (profileBonus > 0) interest += profileBonus;
+      else baseScore += profileBonus;
+    }
+    // A second-classroom activity that fills the user's weakest module is a
+    // direct, explainable win.
+    let youthGapReason = null;
+    if (state.youthGapBoostEnabled && effective.youthGapModules.length > 0 && typeof item.module === 'string') {
+      const gap = effective.youthGapModules.find((m) => sameYouthModule(m, item.module));
+      if (gap) {
+        interest += 0.25;
+        youthGapReason = `可补齐${gap[0]}育学时`;
+      }
+    }
+
+    // ---- activity / dry admin / conflicts ---------------------------------------------
+    const isActivity = item.intent === 'activity' || feat.kind === 'event' || item.source === 'youth-enrolling';
+    if (isActivity && !(feat.kind === 'event' && item.past)) {
+      baseScore += 0.12;
+      if (item.requiresRegistration && item.registered !== true && item.enrollment?.full !== true) baseScore += 0.06;
+      if (item.source === 'youth-enrolling' && item.registered === true) baseScore -= 0.08;
+    } else if (
+      DRY_ADMIN_RE.test(item.title) &&
+      !interestHit &&
+      meta.sourcePositive < 1.5
+    ) {
+      baseScore -= wide ? 0.24 : 0.14;
+    }
+    if (feat.kind === 'event' && item.past) baseScore -= 1.2;
+    else if (meta.conflicts) baseScore -= 0.45;
+    baseScore -= meta.fatiguePenalty;
+
+    // ---- exploration -----------------------------------------------------------------
+    let exploration;
+    if (isExpired || (feat.kind === 'event' && item.past)) {
+      exploration = 0;
+    } else {
+      const imp = wide ? meta.sourceImpressions : Math.min(meta.sourceImpressions, meta.topicImpressions);
+      exploration = ucbBonus(imp, state.stats.totalImpressions) * (wide ? tierExplore * ctx.catalogDamp * (freshness >= 0.45 ? 1 : 0.5) : 1);
+    }
+
+    // ---- expired: sink ----------------------------------------------------------------
+    const interestFactor = isExpired ? (explicit ? 0.7 : 0.25) : 1;
+    let rawScore = baseScore + interest * interestFactor + exploration + timePenalty;
+    if (!isExpired && wide && publishMs != null) {
+      // Old notices lose their interest premium smoothly after 30 days (floor 0.45).
+      const ageDays = Math.round((ctx.today - beijingDayStart(publishMs)) / DAY_MS);
+      if (ageDays > 30 && feat.deadlineMs == null) rawScore = baseScore + exploration + timePenalty
+        + interest * Math.max(0.45, 1 - (ageDays - 30) / 300);
+    }
+
+    const channels = [];
+    if (interestHit) channels.push('interest');
+    if (registrationBoost >= 0.05) channels.push('registered_event');
+    if (searchBoost >= 0.02) channels.push('search_interest');
+    if (tuneBoost >= 0.02) channels.push('topic_boost');
+    else if (tuneBoost <= -0.02) channels.push('topic_reduce');
+    if (userCtx.hasCourseContext && features.courseContext >= 0.32) channels.push('course_context');
+    if (urgency >= 0.65 && freshness >= 0.35 && !isExpired) channels.push('urgent');
+    if (feat.kind === 'event' && !item.past && !meta.conflicts && item.start != null) channels.push('upcoming_event');
+    if (meta.sourcePositive >= 1.5 && features.sourceCtr >= 0.35) channels.push('favorite_source');
+    if (meta.sourceImpressions === 0 && exploration >= 0.08 && !(feat.kind === 'event' && item.past) && !isExpired) {
+      channels.push('exploration');
+    }
+
+    return {
+      features: { freshness, urgency },
+      meta,
+      rawScore,
+      tier,
+      tierPrior,
+      profileBonus,
+      audienceHit,
+      campusHit,
+      isExpired,
+      daysToDeadline,
+      exploration,
+      youthGapReason,
+      signalBoosts: { search: searchBoost, registration: registrationBoost, tune: tuneBoost },
+      channels: channels.slice(0, 4),
+      alsoIn: []
+    };
+  }
+
+  function eventActionOf(item, feat, agendaInfo, nowMs) {
+    if (feat.kind !== 'event') return 0.25;
+    if (item.past) return 0;
+    if (item.start == null) return 0.3;
+    if (agendaInfo?.overlaps?.(item) === true) return 0.05;
+    const action = item.secondClassroom ? 1.0 : 0.85;
+    return item.start - nowMs <= 7 * DAY_MS ? Math.min(1.0, action + 0.12) : action;
+  }
+
+  function rankContext(options) {
+    return JSON.stringify([options.nowMs, options.dedupe !== false, options.explicitSourceFilter === true,
+      options.explicitKeywordFilter === true, options.protectSaved === true, options.interests, options.userContext]);
+  }
+
+  function sameRankItems(items, previous) {
+    if (items.length !== previous.length) return false;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i], before = previous[i];
+      if (!item || Object.keys(item).length !== before.count) return false;
+      for (const key of before.keys) {
+        if (!Object.hasOwn(item, key)) return false;
+        if (key === 'topicIds' && before.topics) {
+          const topics = item.topicIds;
+          if (!Array.isArray(topics) || topics.length !== before.topics.length) return false;
+          for (let j = 0; j < topics.length; j++) if (!Object.is(topics[j], before.topics[j])) return false;
+        } else if (!Object.is(item[key], before.values[key])) return false;
+      }
+    }
+    return true;
+  }
+
+  function rememberRankItems(items) {
+    const observed = [];
+    for (const item of items) {
+      if (!item || Object.getOwnPropertySymbols(item).length) return null;
+      const keys = Object.keys(item);
+      const topics = Array.isArray(item.topicIds) ? item.topicIds.slice() : null;
+      if (keys.some(key => item[key] !== null && typeof item[key] === 'object' && key !== 'topicIds')
+        || (topics && topics.some(value => value !== null && typeof value === 'object'))) return null;
+      observed.push({ keys, count: keys.length, topics, values: { ...item } });
+    }
+    return observed;
+  }
+
+  const copyRankResult = row => ({ ...row, ...(Array.isArray(row.topicIds) && { topicIds: row.topicIds.slice() }),
+    topics: row.topics.slice(), channels: row.channels.slice(), alsoIn: row.alsoIn.slice() });
+
   function rank(items, options = {}) {
     const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : now();
+    // Callbacks may change out of band. Cache only bounded, completely observable input.
+    const memoKey = Number.isFinite(options.nowMs) && !options.getSourceMeta && !options.agendaInfo && items.length <= FEATURE_CACHE_LIMIT
+      ? rankContext(options) : null;
+    if (memoKey != null && recentRank?.key === memoKey && recentRank.version === stateVersion && recentRank.input === items
+      && sameRankItems(items, recentRank.observed)) return recentRank.results.map(copyRankResult);
     const getSourceMeta = typeof options.getSourceMeta === 'function' ? options.getSourceMeta : () => null;
     const explicitSourceFilter = options.explicitSourceFilter === true;
     const explicitKeywordFilter = options.explicitKeywordFilter === true;
     const agendaInfo = options.agendaInfo ?? null;
     const dedupe = options.dedupe !== false;
 
+    const sourceIds = new Set();
+    for (const item of items) if (typeof item?.source === 'string') sourceIds.add(item.source.toLowerCase());
+    let wide = sourceIds.size > 25;
+    for (const id of sourceIds) if (id.startsWith(NOTIFAI_PREFIX)) wide = true;
+    if (!wide) for (const item of items) if (item?.sourceGroup) { wide = true; break; }
+
     const userCtx = buildUserContextProfile({
       courseTitles: options.userContext?.courseTitles,
       savedTitles: options.userContext?.savedTitles,
+      intentTopics: options.userContext?.intentTopics,
+      academicPressure: options.userContext?.academicPressure,
       queryInterests: options.interests,
       pinnedInterests: state.pinnedInterests
     });
 
-    const mutedSources = new Set(state.mutedSources);
-    const mutedTopics = new Set(state.mutedTopics);
-    const searchWeights = currentSearchWeights(nowMs);
-    const registrationWeights = currentRegistrationWeights(nowMs);
-    const tuneWeights = currentTuneWeights(nowMs);
-    const topicTotal = (map, topics) => topics.reduce((sum, topic) => sum + (map.get(topic) ?? 0), 0);
+    const visibility = {
+      state,
+      mutedSources: new Set(state.mutedSources),
+      mutedTopics: new Set(state.mutedTopics),
+      explicitSourceFilter,
+      explicitKeywordFilter,
+      protectSaved: options.protectSaved === true
+    };
+    const tables = buildRankTables(nowMs);
+    const ctx = {
+      wide,
+      explicit: explicitSourceFilter || explicitKeywordFilter,
+      identity: effectiveIdentity(),
+      today: beijingDayStart(nowMs),
+      catalogDamp: 1 / Math.sqrt(Math.max(1, sourceIds.size / 25)),
+      searchWeights: currentSearchWeights(nowMs),
+      registrationWeights: currentRegistrationWeights(nowMs),
+      tuneWeights: currentTuneWeights(nowMs)
+    };
+
     // Stage 1: Hard filter & feature extraction
     const candidates = [];
     for (const item of items) {
-      const rec = state.items[item.id];
-      if (rec?.disliked && !explicitKeywordFilter) continue;
-      if (!explicitSourceFilter && !explicitKeywordFilter && mutedSources.has(item.source)) continue;
-
+      if (!passesVisibility(item, visibility)) continue;
       const sourceMeta = getSourceMeta(item.source);
-      const feat = extractItemFeatures(item, sourceMeta, nowMs);
+      const feat = cachedFeatures(item, sourceMeta, dedupe);
+      if (!(visibility.protectSaved && item.bookmarked === true)
+        && !visibility.explicitSourceFilter && !visibility.explicitKeywordFilter && visibility.mutedTopics.size > 0
+        && feat.topics.some((tid) => visibility.mutedTopics.has(tid))) continue;
 
-      if (
-        !explicitSourceFilter &&
-        !explicitKeywordFilter &&
-        feat.topics.length > 0 &&
-        feat.topics.some((tid) => mutedTopics.has(tid))
-      ) {
-        continue;
-      }
-
-      const { features, meta } = computeFeatureVector(item, feat, userCtx, agendaInfo, nowMs);
-
-      let rawScore = 0;
-      for (const k of WEIGHT_KEYS) {
-        rawScore += (state.weights[k] ?? DEFAULT_WEIGHTS[k]) * (features[k] ?? 0);
-      }
-
-      const searchBoost = Math.min(0.12, topicTotal(searchWeights, feat.topics));
-      const registrationBoost = Math.min(0.28, topicTotal(registrationWeights, feat.topics));
-      const tuneBoost = clamp(topicTotal(tuneWeights, feat.topics), -TUNE_TOPIC_CAP, TUNE_TOPIC_CAP);
-      rawScore += searchBoost + registrationBoost + tuneBoost;
-
-      if (meta.explicitHits.length > 0) {
-        rawScore += 0.35 + Math.min(0.25, (meta.explicitHits.length - 1) * 0.12);
-      }
-
-      const isActivity = item.intent === 'activity' || feat.kind === 'event' || item.source === 'youth-enrolling';
-      if (isActivity && !(feat.kind === 'event' && item.past)) {
-        rawScore += 0.12;
-        if (item.requiresRegistration && item.registered !== true && item.enrollment?.full !== true) {
-          rawScore += 0.06;
-        }
-        if (item.source === 'youth-enrolling' && item.registered === true) {
-          rawScore -= 0.08;
-        }
-      } else if (
-        DRY_ADMIN_RE.test(item.title) &&
-        meta.shortHits === 0 &&
-        meta.longHits === 0 &&
-        meta.explicitHits.length === 0 &&
-        meta.sourcePositive < 1.5
-      ) {
-        rawScore -= 0.14;
-      }
-
-      if (feat.kind === 'event' && item.past) {
-        rawScore -= 1.2;
-      } else if (meta.conflicts) {
-        rawScore -= 0.45;
-      }
-
-      rawScore -= meta.fatiguePenalty;
-      rawScore += meta.exploration;
-
-      const channels = [];
-      if (meta.explicitHits.length > 0 || meta.shortHits > 0 || meta.longHits > 0) channels.push('interest');
-      if (registrationBoost >= 0.05) channels.push('registered_event');
-      if (searchBoost >= 0.02) channels.push('search_interest');
-      if (tuneBoost >= 0.02) channels.push('topic_boost');
-      else if (tuneBoost <= -0.02) channels.push('topic_reduce');
-      if (userCtx.hasCourseContext && features.courseContext >= 0.32) channels.push('course_context');
-      if (feat.urgency >= 0.65 && feat.freshness >= 0.35) channels.push('urgent');
-      if (feat.kind === 'event' && !item.past && !meta.conflicts && item.start != null) channels.push('upcoming_event');
-      if (meta.sourcePositive >= 1.5 && features.sourceCtr >= 0.35) channels.push('favorite_source');
-      if (meta.sourceImpressions === 0 && meta.exploration >= 0.08 && !(feat.kind === 'event' && item.past)) {
-        channels.push('exploration');
-      }
-
-      candidates.push({
-        item,
-        sourceMeta,
-        feat,
-        features,
-        meta,
-        rawScore,
-        signalBoosts: { search: searchBoost, registration: registrationBoost, tune: tuneBoost },
-        channels: channels.slice(0, 4),
-        alsoIn: []
-      });
+      const scored = scoreCandidate({ item, feat, userCtx, agendaInfo, ctx, nowMs, tables });
+      candidates.push({ item, sourceMeta, feat, ...scored });
     }
-
     candidates.sort((a, b) => {
       if (b.rawScore !== a.rawScore) return b.rawScore - a.rawScore;
-      const timeA = a.feat.itemEpoch ?? 0;
-      const timeB = b.feat.itemEpoch ?? 0;
+      const epochOf = (c) => c.item.start ?? c.feat.dateMs ?? c.feat.publishMs ?? 0;
+      const timeA = epochOf(a);
+      const timeB = epochOf(b);
       if (timeA !== timeB) return timeB - timeA;
-      return a.item.title.localeCompare(b.item.title, 'zh-CN');
+      return TITLE_COLLATOR.compare(a.item.title, b.item.title);
     });
 
     // Stage 2: Cross-source near-duplicate clustering
@@ -1571,8 +2117,6 @@ export function createRecommender(options = {}) {
       const undated = new Map();
       const allDates = new Map();
       const span = 7 * DAY_MS;
-      // Rare grams first. A Jaccard match at 0.75 must share a token in
-      // both prefixes of length |grams| - ceil(0.75 * |grams|) + 1.
       const counts = new Map();
       for (const { feat } of candidates) for (const gram of feat.dedupBigrams) counts.set(gram, (counts.get(gram) ?? 0) + 1);
       const index = (lookup, grams, id) => {
@@ -1583,21 +2127,23 @@ export function createRecommender(options = {}) {
         }
       };
       for (const cand of candidates) {
-        const { dedupKey, dedupBigrams: grams, itemEpoch, sourceId } = cand.feat;
+        const { dedupKey, dedupBigrams: grams, sourceId } = cand.feat;
+        const itemEpoch = cand.item.start ?? cand.feat.dateMs ?? cand.feat.publishMs ?? null;
         const week = itemEpoch == null ? null : Math.floor(itemEpoch / span);
         const prefix = [...grams].sort((a, b) => counts.get(a) - counts.get(b) || (a < b ? -1 : a > b ? 1 : 0))
           .slice(0, grams.size - Math.ceil(0.75 * grams.size) + 1);
         let match = Infinity;
         if (dedupKey.length >= 6) {
           const checked = new Set();
-          const tables = week === null ? [allDates] : [undated, buckets.get(week - 1), buckets.get(week), buckets.get(week + 1)];
-          for (const table of tables) if (table) {
+          const tablesForWeek = week === null ? [allDates] : [undated, buckets.get(week - 1), buckets.get(week), buckets.get(week + 1)];
+          for (const table of tablesForWeek) if (table) {
             for (const gram of prefix) for (const id of table.get(gram) ?? []) {
               if (id >= match || checked.has(id)) continue;
               checked.add(id);
               const feat = deduped[id].feat;
               if (feat.sourceId === sourceId) continue;
-              if (itemEpoch != null && feat.itemEpoch != null && Math.abs(itemEpoch - feat.itemEpoch) > span) continue;
+              const otherEpoch = feat.dateMs ?? feat.publishMs;
+              if (itemEpoch != null && otherEpoch != null && Math.abs(itemEpoch - otherEpoch) > span) continue;
               if (jaccardSet(grams, feat.dedupBigrams) >= 0.75) match = id;
             }
           }
@@ -1620,70 +2166,44 @@ export function createRecommender(options = {}) {
       }
     }
 
-    // Stage 3: MMR + Sliding-Window Diversity Re-ranking
-    const selected = [];
-    const remaining = [...deduped];
-    const lambda = 0.78;
-    const mmrWindow = Math.min(remaining.length, 60);
-    const similarities = [];
-    for (let i = 0; i < remaining.length; i++) remaining[i].rankIndex = i;
-
-    while (remaining.length > 0 && selected.length < mmrWindow) {
-      let bestIdx = 0;
-      let bestMmr = -Infinity;
-      const prev = selected[selected.length - 1];
-      const sourceCounts = new Map();
-      for (let i = Math.max(0, selected.length - 6); i < selected.length; i++) {
-        const id = selected[i].feat.sourceId;
-        sourceCounts.set(id, (sourceCounts.get(id) ?? 0) + 1);
-      }
-      let latest;
-      if (prev) {
-        const slot = (selected.length - 1) % 6;
-        latest = similarities[slot] ??= new Float64Array(deduped.length);
-      }
-
-      for (let i = 0; i < remaining.length; i += 1) {
-        const cand = remaining[i];
-        const isPast = cand.feat.kind === 'event' && cand.item.past;
-        let maxSim = 0;
-        if (latest) latest[cand.rankIndex] = jaccardSet(cand.feat.tokenSet, prev.feat.tokenSet);
-        for (const scores of similarities) maxSim = Math.max(maxSim, scores[cand.rankIndex]);
-
-        let streakPenalty = 0;
-        if (!isPast) {
-          if (prev && prev.feat.sourceId === cand.feat.sourceId) {
-            streakPenalty += 0.18;
-          }
-          const sameSourceCount = sourceCounts.get(cand.feat.sourceId) ?? 0;
-          if (sameSourceCount >= 2) {
-            streakPenalty += 0.22 * (sameSourceCount - 1);
-          }
-          const primaryTopic = cand.feat.topics[0];
-          if (primaryTopic && prev && prev.feat.topics[0] === primaryTopic) {
-            streakPenalty += 0.08;
-          }
-        }
-
-        const mmrScore = lambda * cand.rawScore - (1 - lambda) * maxSim - streakPenalty;
-        if (mmrScore > bestMmr) {
-          bestMmr = mmrScore;
-          bestIdx = i;
-        }
-      }
-
-      selected.push(remaining.splice(bestIdx, 1)[0]);
+    // Stage 3: MMR with exact branch-and-bound pruning (identical result to the
+    // full scan because `remaining` is sorted by raw score descending).
+    // Diversity must never lift a non-student source into the top of an
+    // unfiltered feed: Tier 4 keeps its raw-score position and only joins
+    // the diversity window when nothing student-facing is left.
+    let windowPool = deduped;
+    let deferred = [];
+    if (wide && !ctx.explicit) {
+      windowPool = deduped.filter((c) => c.tier !== 4);
+      deferred = deduped.filter((c) => c.tier === 4);
+      if (windowPool.length < 8) windowPool = deduped;
+    }
+    const { selected: order } = selectMmr(windowPool, {
+      lambda: 0.78,
+      window: Math.min(deduped.length, 60),
+      recurPenalty: wide
+    });
+    const selected = order.map((index) => windowPool[index]);
+    if (deferred.length > 0 && windowPool !== deduped) {
+      // Deferred items re-enter in raw-score order after the window, merged by
+      // score so a strongly relevant Tier 4 notice is still reachable.
+      const window = Math.min(selected.length, 60);
+      const head = selected.slice(0, window);
+      const tail = [...selected.slice(window), ...deferred].sort((a, b) => b.rawScore - a.rawScore);
+      selected.length = 0;
+      selected.push(...head, ...tail);
     }
 
-    if (remaining.length > 0) selected.push(...remaining);
-
-    // Guarantee at least 1 exploration item inside top-8 when available and non-past
+    // Guarantee at least 1 exploration item inside top-8 when available and non-past.
+    // In the wide catalogue the slot is reserved for fresh, live, student-facing sources.
     if (selected.length >= 6 && state.stats.totalImpressions >= 4) {
       const hasExplorationInTop = selected.slice(0, 8).some((c) => c.channels.includes('exploration'));
       if (!hasExplorationInTop) {
-        const expIdx = selected.findIndex(
-          (c, idx) => idx >= 8 && c.channels.includes('exploration') && !(c.feat.kind === 'event' && c.item.past)
-        );
+        const eighth = selected[7]?.rawScore ?? 0;
+        const expIdx = selected.findIndex((c, idx) => idx >= 8 && c.channels.includes('exploration')
+          && !(c.feat.kind === 'event' && c.item.past)
+          && (!wide || (!c.isExpired && c.features.freshness >= 0.45 && (c.tier === 1 || c.tier === 2)
+            && eighth - c.rawScore <= 0.35)));
         if (expIdx !== -1) {
           const [expItem] = selected.splice(expIdx, 1);
           selected.splice(Math.min(5, selected.length), 0, expItem);
@@ -1691,29 +2211,80 @@ export function createRecommender(options = {}) {
       }
     }
 
-    // Stage 4: Attach explainable reasons and normalized scores (0..100)
+    // Stage 4: Explainable reasons and normalized scores (0..100). The floor
+    // keeps a few very negative notices from squeezing everything else together.
     const maxRaw = selected.reduce((m, c) => Math.max(m, c.rawScore), 0.1);
     const minRaw = selected.reduce((m, c) => Math.min(m, c.rawScore), 0);
-    const span = Math.max(0.25, maxRaw - minRaw);
+    const effectiveMin = Math.max(minRaw, -0.45);
+    const span = Math.max(0.25, maxRaw - effectiveMin);
+    const score = entry => Math.round(clamp(((entry.rawScore - effectiveMin) / span) * 100, 0, 100));
 
-    return selected.map((entry) => {
-      const normalizedScore = Math.round(clamp(((entry.rawScore - minRaw) / span) * 100, 0, 100));
+    const results = selected.map((entry) => {
+      const normalizedScore = score(entry);
       const reason = buildExplainableReason(entry, agendaInfo, nowMs);
       return {
         ...entry.item,
         reason,
         score: normalizedScore,
-        topics: entry.feat.topics,
+        topics: entry.feat.topics.slice(),
         channels: entry.channels,
-        alsoIn: entry.alsoIn
+        alsoIn: entry.alsoIn,
+        ...(entry.daysToDeadline != null && entry.daysToDeadline < 0 && { expired: true })
       };
     });
+    if (memoKey != null) {
+      const observed = rememberRankItems(items);
+      if (observed) recentRank = { key: memoKey, input: items, observed, version: stateVersion, results: results.map(copyRankResult) };
+    }
+    return results;
+  }
+
+  /**
+   * Visibility shared by recommendations and time / deadline sorting.
+   * Only the live `bookmarked` flag of a saved view protects an item, so a
+   * dislike or mute after un-bookmarking takes effect immediately.
+   */
+  function passesVisibility(item, view) {
+    if (view.protectSaved && item.bookmarked === true) return true;
+    if (view.state.items[item.id]?.disliked && !view.explicitKeywordFilter) return false;
+    if (!view.explicitSourceFilter && !view.explicitKeywordFilter && view.mutedSources.has(item.source)) return false;
+    return true;
+  }
+
+  function filterVisible(items, options = {}) {
+    const view = {
+      state,
+      mutedSources: new Set(state.mutedSources),
+      mutedTopics: new Set(state.mutedTopics),
+      explicitSourceFilter: options.explicitSourceFilter === true,
+      explicitKeywordFilter: options.explicitKeywordFilter === true,
+      protectSaved: options.protectSaved === true
+    };
+    const getSourceMeta = typeof options.getSourceMeta === 'function' ? options.getSourceMeta : () => null;
+    const out = [];
+    for (const item of items) {
+      if (!passesVisibility(item, view)) continue;
+      if (!(view.protectSaved && item.bookmarked === true) && !view.explicitSourceFilter && !view.explicitKeywordFilter && view.mutedTopics.size > 0) {
+        const feat = cachedFeatures(item, getSourceMeta(item.source), false);
+        if (feat.topics.some((tid) => view.mutedTopics.has(tid))) continue;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  function isVisible(item, options = {}) {
+    return filterVisible([item], options).length === 1;
   }
 
   function buildExplainableReason(entry, agendaInfo, nowMs) {
-    const { item, feat, meta, sourceMeta, channels, signalBoosts } = entry;
+    const { item, feat, meta, sourceMeta, channels, signalBoosts, isExpired, daysToDeadline, audienceHit, campusHit } = entry;
     const reasons = [];
-    const topicNames = [...new Set(feat.topics.map(topicLabel))].slice(0, 2);
+    const topicNames = feat.topics.length ? feat.topics.slice(0, 2).map(topicLabel) : [];
+    if (isExpired) reasons.push('已过截止');
+    const matched = audienceHit ? (campusHit ? ['院系/年级', '常驻校区'] : ['院系/年级']) : campusHit ? ['常驻校区'] : [];
+    if (matched.length > 0) reasons.push(`匹配${matched.join(' · ')}`);
+    if (entry.youthGapReason) reasons.push(entry.youthGapReason);
 
     if (meta.explicitHits.length > 0) {
       reasons.push(`兴趣匹配：${meta.explicitHits.join('、')}`);
@@ -1736,7 +2307,11 @@ export function createRecommender(options = {}) {
       reasons.push(`你希望多推：${topicNames.join('、')}`);
     }
 
-    if (feat.urgency >= 0.7 && feat.kind !== 'event') {
+    // A notice past its deadline is never presented as urgent.
+    // An explicit date always wins: a notice due today is never described only as "important".
+    if (!isExpired && daysToDeadline != null && daysToDeadline <= 14) {
+      reasons.push(daysToDeadline === 0 ? '今日截止' : daysToDeadline <= 3 ? '近期截止' : '即将截止');
+    } else if (!isExpired && entry.features.urgency >= 0.7 && feat.kind !== 'event') {
       reasons.push('近期重要通知');
     }
     if (item.source === 'youth-enrolling') {
@@ -1756,11 +2331,11 @@ export function createRecommender(options = {}) {
       reasons.push(item.start > nowMs ? '未开始' : '进行中');
       if (item.secondClassroom) reasons.push('计入二课');
       if (agendaInfo?.overlaps?.(item)) {
-        reasons.push('与已导入日程冲突');
+        reasons.push('与本机日程冲突');
       } else if (agendaInfo?.covered?.(item)) {
-        reasons.push('与已导入日程不冲突');
+        reasons.push('与本机日程不冲突');
       } else {
-        reasons.push('本地日程未完整覆盖该时段，是否冲突待核对');
+        reasons.push('本机日程未完整覆盖该时段，是否冲突待核对');
       }
     } else {
       reasons.push(item.date ? '具体时间待公布' : '时间待公布');
@@ -1884,7 +2459,8 @@ export function createRecommender(options = {}) {
       mutedTopics: [...state.mutedTopics],
       dislikedCount,
       weights: { ...state.weights },
-      stats: { ...state.stats }
+      stats: { ...state.stats },
+      identity: identityView()
     };
   }
 
@@ -1897,6 +2473,13 @@ export function createRecommender(options = {}) {
     syncRegistrationSnapshot,
     cancelRegistration,
     tuneTopic,
-    undoTopicAdjustment
+    undoTopicAdjustment,
+    version,
+    filterVisible,
+    isVisible,
+    identityAutoEnabled,
+    setIdentityPreferences,
+    setAccountProfile,
+    setBehaviorCampusZones
   };
 }

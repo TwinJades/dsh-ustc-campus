@@ -335,7 +335,7 @@ test('feed filters by source and keyword without losing the full candidate set',
     ]
   });
   const conflictedCoding = conflicted.items.find((item) => item.title.includes('Coding Agent'));
-  assert.match(conflictedCoding.reason, /与已导入日程冲突/);
+  assert.match(conflictedCoding.reason, /与本机日程冲突/);
   assert.equal(conflicted.items.length, all.items.length);
 
   feed.close();

@@ -864,15 +864,41 @@ function FeedProfileDialog({
     }
   };
 
-  const handleReset = async () => {
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
+
+  // Opening this confirmation is local only; the clearing RPC is sent by 清除 below.
+  const handleResetRequest = () => {
+    setConfirmError('');
+    setConfirmResetOpen(true);
+  };
+
+  const handleResetConfirm = async () => {
     setBusy(true);
+    setConfirmError('');
     try {
-      const res = await campusApi('feed-feedback', { action: 'reset' });
+      const res = await campusApi('feed-feedback', { action: 'reset', confirm: true });
       setProfile(res?.profile ?? null);
       setTags([]);
       onUpdateInterests?.([]);
       onProfileChanged?.();
-      onShowSnackbar?.({ message: '已重置本地推荐偏好画像' });
+      setConfirmResetOpen(false);
+      onShowSnackbar?.({ message: '已清除本地推荐偏好画像与识别到的身份' });
+    } catch (err) {
+      setConfirmError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResumeAutoIdentity = async () => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await campusApi('feed-profile-identity', { autoEnabled: true });
+      setProfile(res?.profile ?? null);
+      onProfileChanged?.();
+      onShowSnackbar?.({ message: '已恢复自动识别身份' });
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -891,9 +917,9 @@ function FeedProfileDialog({
             variant="text"
             disabled={busy}
             style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}
-            onClick={() => void handleReset()}
+            onClick={handleResetRequest}
           >
-            重置画像
+            清除画像
           </MdButton>
           <MdButton variant="tonal" onClick={onClose}>完成</MdButton>
         </>
@@ -1004,6 +1030,45 @@ function FeedProfileDialog({
           ) : null}
         </div>
       ) : null}
+      {profile && !busy && profile.identity?.autoEnabled === false ? (
+        <MdStatusBanner
+          tone="info"
+          action={(
+            <MdButton variant="text" size="sm" onClick={() => void handleResumeAutoIdentity()}>
+              恢复自动识别
+            </MdButton>
+          )}
+        >
+          已停止自动识别身份，推荐仅按固定兴趣词与手动填写的身份排序。
+        </MdStatusBanner>
+      ) : null}
+
+      {/* Opening this confirmation is local only; the clearing RPC is sent by 清除 below. */}
+      <MdDialog
+        open={confirmResetOpen}
+        onClose={() => { if (!busy) setConfirmResetOpen(false); }}
+        closedBy={busy ? 'none' : 'any'}
+        size="sm"
+        title="清除画像与身份？"
+        footer={(
+          <>
+            <MdButton buttonRef={button => button?.setAttribute('autofocus', '')} variant="text" disabled={busy} onClick={() => setConfirmResetOpen(false)}>
+              取消
+            </MdButton>
+            <MdButton variant="filled" disabled={busy} style={{ background: 'var(--md-sys-color-error)' }} onClick={() => void handleResetConfirm()}>
+              清除
+            </MdButton>
+          </>
+        )}
+      >
+        <p style={{ margin: 0 }}>
+          将清除本机的学习信号、固定兴趣词、屏蔽来源与话题，以及手动填写和自动识别到的身份（年级、学院、校区等）。
+        </p>
+        <p className="uc-muted" style={{ margin: 0 }}>
+          清除后不再自动识别身份，可在本窗口中恢复。此操作无法撤销。
+        </p>
+        {confirmError ? <MdStatusBanner tone="error">{confirmError}</MdStatusBanner> : null}
+      </MdDialog>
     </MdDialog>
   );
 }
