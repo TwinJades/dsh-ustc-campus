@@ -8,18 +8,18 @@
 
 | 改什么 | 从哪里读 | 定向测试 |
 | --- | --- | --- |
-| 宿主槽位、侧栏、工作台导航、主题、共用组件 | [client.mjs](../src/client.mjs) 注册主区、侧栏和工具卡；[CampusApp.jsx](../src/client/CampusApp.jsx) 组装页面；[api.mjs](../src/client/api.mjs) 管主题偏好，[material.mjs](../src/material.mjs) 管样式，[ui.jsx](../src/client/ui.jsx) 管共用组件 | `client-v2.test.mjs`（先构建）、`theme.test.mjs` |
+| 宿主槽位、侧栏、工作台导航、主题、共用组件 | [client.mjs](../src/client.mjs) 注册主区、侧栏和工具卡；[CampusApp.jsx](../src/client/CampusApp.jsx) 组装页面；[api.mjs](../src/client/api.mjs) 管主题偏好，[material.mjs](../src/material.mjs) 管样式，[ui.jsx](../src/client/ui.jsx) 管共用组件；[PluginInfoDrawer.jsx](../src/client/PluginInfoDrawer.jsx) 管顶栏信息与更新抽屉，[FeedProfileDialog.jsx](../src/client/FeedProfileDialog.jsx) 管共用兴趣画像与脱敏身份弹窗 | `client-v2.test.mjs`（先构建）、`theme.test.mjs` |
 | 周历叠课、重叠时段、截止点 | [AgendaView.jsx](../src/client/AgendaView.jsx) 渲染，[week-layout.mjs](../src/week-layout.mjs) 计算布局；自动同步的数据由 [account-data.mjs](../src/account-data.mjs) 汇集 | `week-layout.test.mjs`、`owner-cache.test.mjs` |
 | ICS 导入、本地待办／便笺、隐藏与恢复 | [AgendaView.jsx](../src/client/AgendaView.jsx) → [state.mjs](../src/state.mjs) → [calendar.mjs](../src/calendar.mjs) / [local-items.mjs](../src/local-items.mjs) | `calendar.test.mjs`、`state.test.mjs`、`local-items.test.mjs`；影响对话时加 `mcp.test.mjs` |
 | 未登录演示 | [demo-agenda.mjs](../src/demo-agenda.mjs) 按所看的北京时间周生成合成条目，[host.mjs](../src/host.mjs) 决定能否导入或显示。仅存导入开关，不写入本地事项或个人快照 | `demo-agenda.test.mjs`、`week-layout.test.mjs` |
-| 资讯页、校务页、对话卡片、打开复查链接 | [FeedView.jsx](../src/client/FeedView.jsx)、[ServicesView.jsx](../src/client/ServicesView.jsx)、[ToolCards.jsx](../src/client/ToolCards.jsx)、[DeepLinkDialogs.jsx](../src/client/DeepLinkDialogs.jsx)、[result-links.mjs](../src/result-links.mjs) | `client-v2.test.mjs`（先构建）；按下面的业务入口补测 |
+| 资讯页、NotifAI 页、校务页、对话卡片、打开复查链接 | [FeedView.jsx](../src/client/FeedView.jsx)、[NotifAiView.jsx](../src/client/NotifAiView.jsx)、[NotifAiDetailDialog.jsx](../src/client/NotifAiDetailDialog.jsx)、[SafeMarkdown.jsx](../src/client/SafeMarkdown.jsx)、[ServicesView.jsx](../src/client/ServicesView.jsx)、[ToolCards.jsx](../src/client/ToolCards.jsx)、[DeepLinkDialogs.jsx](../src/client/DeepLinkDialogs.jsx)、[result-links.mjs](../src/result-links.mjs) | `client-v2.test.mjs`（先构建）；按下面的业务入口补测 |
 
 ## 账号与数据
 
 - **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 Windows 凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
 - **Blackboard 会话**：学校账号仍有效时，`school.mjs` 独立恢复 Blackboard，并通过 `school-status.blackboard` 区分处理中、等待验证和已失效。`bb-login` 只由桌面打开验证窗口；独立窗口必须重新核实教务账号归属，才把 Blackboard 的会话交回当前学校浏览器。不会重放已经开始的作业提交。
 - **个人快照与后台同步**：[account-data.mjs](../src/account-data.mjs) 和 [snapshot-cache.mjs](../src/snapshot-cache.mjs) 管个人缓存。退出或换号时，Host 撤销旧账号的在途任务和确认，再清理个人缓存；测试须覆盖旧请求晚到时不能把数据写回来。对应 `owner-cache.test.mjs`。
-- **校园身份画像**：[campus-identity.mjs](../src/campus-identity.mjs) 只保留白名单学籍字段，结合校务快照推导常用园区和五育缺口。退出学校账号清理个人校务快照，但保留已提取的粗粒度画像；另一学校账号不会继承。工作台的「重置画像」须二次确认，清空后暂停自动识别。
+- **校园身份画像**：[campus-identity.mjs](../src/campus-identity.mjs) 只保留白名单学籍字段，结合校务快照推导常用园区和五育缺口。退出学校账号清理个人校务快照，但保留已提取的粗粒度画像；另一学校账号不会继承。工作台的「清除画像」须二次确认，清空后暂停自动识别。
 - **本地日程和公开缓存**：[state.mjs](../src/state.mjs) 管导入日历、用户事项、收藏和资讯偏好；班车使用 [campus-transit.mjs](../src/campus-transit.mjs) 的独立公开缓存。不要把本地用户事项或公开班车缓存划入退出学校账号时清理的个人快照。对应 `state.test.mjs`、`local-items.test.mjs`、`owner-cache.test.mjs` 和 `campus-transit.test.mjs`。
 
 ### 桌面 API 约定
@@ -67,7 +67,7 @@
 | Blackboard | [bb.mjs](../src/bb.mjs) 读课程、作业和提交状态；[bb-actions.mjs](../src/bb-actions.mjs) 管提交；[bb-todos.mjs](../src/bb-todos.mjs) 管本地勾销状态 | `bb.test.mjs`、`owner-cache.test.mjs`；周历截止点加 `week-layout.test.mjs` |
 | 青春科大 | [YouthActivities.jsx](../src/client/YouthActivities.jsx) 管列表与学时，[YouthDetailDialog.jsx](../src/client/YouthDetailDialog.jsx) 管场次和确认；[youth.mjs](../src/youth.mjs) 读取校方数据，[youth-actions.mjs](../src/youth-actions.mjs) 管报名或取消；[account-data.mjs](../src/account-data.mjs) 同步资讯和周历 | `youth.test.mjs`、`mcp.test.mjs`；同步加 `owner-cache.test.mjs`、`automatic-activities.test.mjs` |
 | 西区／高新图书馆 | 西区 [library-spaces.mjs](../src/library-spaces.mjs) 查空间，[library-booking.mjs](../src/library-booking.mjs) 管预约；高新 [hs-library.mjs](../src/hs-library.mjs) 管查询、预约与取消 | `library-spaces.test.mjs`、`library-booking.test.mjs`、`hs-library.test.mjs`；预约同步加 `owner-cache.test.mjs` |
-| 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 排序，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
+| 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 与 [ranking-v2.mjs](../src/ranking-v2.mjs)、[ranking-profile.mjs](../src/ranking-profile.mjs) 排序并维护画像，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`campus-identity.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
 | NotifAI 公开通知 | [notifai.mjs](../src/notifai.mjs) 存本机 SQLite、搜索与转换待办；[notifai-upstream.mjs](../src/notifai-upstream.mjs) 只读取公开接口；`campus_public_search(scope: 'notifai')` 走既有 IPC，不复用旧资讯源 | `notifai.test.mjs`、`mcp.test.mjs`、`owner-cache.test.mjs` |
 | 插件版本与更新 | [updater.mjs](../src/updater.mjs) 查询 GitHub Release、下载并核验包，交宿主安装 | `updater.test.mjs`、`owner-cache.test.mjs` |
 | 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
