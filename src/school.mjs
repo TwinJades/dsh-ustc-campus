@@ -1632,6 +1632,15 @@ export function createSchool({
     if (closed || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting || !previous || !owner || record.state !== 'connected') {
       throw currentAccessError();
     }
+    // Reserving the interactive login cancels silent recovery. Let any
+    // already-started recovery settle before taking over its state.
+    const recovery = previous.bbRecovery;
+    if (recovery) {
+      const state = await recovery;
+      if (closed || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting
+        || live !== previous || record?.accountKey !== owner || record.state !== 'connected') throw currentAccessError();
+      if (manualBlackboard || state === 'connected') return status();
+    }
     const session = { phase: previous.blackboard?.state === 'mfa' ? 'mfa' : 'pending', page: null, browser: null, stopped: false };
     manualBlackboard = session;
     const active = () => !closed && !loggingOut && !changingAccount && !session.stopped && live === previous && record?.accountKey === owner;
@@ -1641,8 +1650,6 @@ export function createSchool({
         session.browser = await blackboardLauncher();
         if (!active()) return;
         const { context } = session.browser;
-        if (previous.bbRecovery) await previous.bbRecovery;
-        if (!active()) return;
         session.page = await blackboardPage(context, requestMs);
         const end = now() + loginMs;
         while (active() && now() < end && !session.page.isClosed()) {
@@ -2355,6 +2362,7 @@ export function createSchool({
           return result;
         } catch (error) {
           if (error?.code !== 'authentication_required') throw error;
+          if (manualBlackboard) throw blackboardAuthError(manualBlackboard.phase);
           if (!recover) {
             liveRef.blackboard ??= { state: 'expired', at: -Infinity };
             if (liveRef.blackboard.state === 'connected') liveRef.blackboard = { state: 'expired', at: -Infinity };

@@ -1951,6 +1951,7 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   const gate = Promise.withResolvers();
   const started = Promise.withResolvers();
   let authenticated = false, pages = 0, reads = 0, writes = 0;
+  let manualWindows = 0;
   const page = fakeCasPage({ casUrl: bbTestCas, afterSubmit: async current => {
     started.resolve();
     await gate.promise;
@@ -1960,7 +1961,8 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   page.route = async () => {};
   const context = fakeContext({ request: mockRequest() });
   context.newPage = async () => { pages++; return page; };
-  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1 });
+  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1,
+    blackboardLauncher: async () => { manualWindows++; throw new Error('No manual window is needed'); } });
   t.after(() => { gate.resolve(); return school.close(); });
   await school.summary();
   await assert.rejects(school.withSchoolContext(() => { writes++; throw bbExpired(); }, { blackboard: true }), { code: 'BB_SESSION_EXPIRED' });
@@ -1973,8 +1975,11 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   assert.equal(school.status().state, 'connected');
   assert.equal(school.status().blackboard.state, 'pending');
   assert.equal(await school.withSchoolContext(() => 'EAMS', { refreshCas: false }), 'EAMS');
+  const manual = school.openBlackboardLogin();
   gate.resolve();
   assert.deepEqual(await result, ['courses', 'courses']);
+  assert.deepEqual((await manual).blackboard, { state: 'connected', message: null, interactive: false });
+  assert.equal(manualWindows, 0);
   assert.equal(reads, 4);
   assert.equal(pages, 1);
   assert.equal(page.clicks, 1);
@@ -1983,6 +1988,49 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   assert.equal(start.origin, 'https://passport.ustc.edu.cn');
   assert.equal(start.searchParams.get('service'), bbTestService);
   assert.equal(school.status().blackboard.state, 'connected');
+});
+
+test('a manual Blackboard click during silent recovery carries MFA into the verification window', { timeout: 2500 }, async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000099', password: 'synthetic-secret' });
+  const submitted = Promise.withResolvers();
+  const challenge = Promise.withResolvers();
+  const recovery = fakeCasPage({ casUrl: bbTestCas, afterSubmit: async current => {
+    submitted.resolve();
+    await challenge.promise;
+    current.setBody('请输入验证码');
+  } });
+  recovery.route = async () => {};
+  const context = fakeContext({ request: mockRequest() });
+  context.newPage = async () => recovery;
+  const page = fakePage({ gotoUrl: bbTestCas });
+  page.route = async () => {};
+  const windowContext = fakeContext({ page });
+  windowContext.newPage = async () => page;
+  let windows = 0;
+  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1,
+    blackboardLauncher: async () => {
+      windows++;
+      return { context: windowContext, close: () => windowContext.close() };
+    } });
+  t.after(() => { challenge.resolve(); return school.close(); });
+  await school.summary();
+  const recover = assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+  await submitted.promise;
+  const opened = Promise.all([school.openBlackboardLogin(), school.openBlackboardLogin()]);
+  assert.equal(school.status().blackboard.state, 'pending');
+  assert.equal(await school.withSchoolContext(() => 'EAMS', { refreshCas: false }), 'EAMS');
+  challenge.resolve();
+  const [first, second] = await opened;
+  await recover;
+  assert.equal(windows, 1);
+  for (const status of [first, second, school.status()]) {
+    assert.equal(status.state, 'connected');
+    assert.equal(status.blackboard.state, 'mfa');
+    assert.equal(status.blackboard.interactive, true);
+  }
+  await assert.rejects(school.withSchoolContext(() => assert.fail('no BB read during MFA'), bbAccess), { code: 'BB_MFA_REQUIRED' });
 });
 
 test('Blackboard MFA stays separate and manual recovery imports only same-owner Blackboard cookies', { timeout: 3000 }, async t => {
