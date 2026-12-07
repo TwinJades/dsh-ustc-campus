@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ensureCampusStyles } from '../material.mjs';
 import {
-  CAMPUS_REPOSITORY_URL,
   campusApi,
   getNavOrder,
   getResolvedTheme,
-  getThemePreference,
   getThemePalette,
+  getThemePreference,
   saveNavOrder,
+  SNACKBAR_DURATION_MS,
   subscribeCampusResult,
   subscribeTheme,
   takePendingCampusResult
@@ -18,10 +18,12 @@ import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
 import { FeedView } from './FeedView.jsx';
 import {
   CalendarIcon,
-  GitHubIcon,
   NewspaperIcon,
+  NotifAiIcon,
   ServicesIcon
 } from './icons.jsx';
+import { NotifAiView } from './NotifAiView.jsx';
+import { PluginInfoDrawer } from './PluginInfoDrawer.jsx';
 import { AccountStatusPill, SchoolAccountDialog } from './SchoolAccountDialog.jsx';
 import { ServicesView } from './ServicesView.jsx';
 import { MdSnackbar } from './ui.jsx';
@@ -30,12 +32,14 @@ import { WorkbenchNav } from './WorkbenchNav.jsx';
 const NAV_ITEMS = {
   agenda: { label: '日程', subtitle: '北京时间 · 周历与待办', icon: CalendarIcon },
   feed: { label: '资讯', subtitle: '25 官方源 · 二课与推荐', icon: NewspaperIcon },
-  services: { label: '校务', subtitle: '班车 · 成绩考试 · 直达', icon: ServicesIcon }
+  services: { label: '校务', subtitle: '班车 · 成绩考试 · 直达', icon: ServicesIcon },
+  notifai: { label: 'NotifAI', subtitle: '全校公开通知 · 摘要与截止', icon: NotifAiIcon }
 };
 
 export function CampusApp() {
   const [navOrder, setNavOrder] = useState(getNavOrder);
-  const [activeTab, setActiveTab] = useState(() => navOrder[0]);
+  const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'agenda');
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'agenda']));
   const [themePreference, setThemePreference] = useState(() => getThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
   const [palette, setPalette] = useState(getThemePalette);
@@ -48,10 +52,13 @@ export function CampusApp() {
   const [bbDialogState, setBbDialogState] = useState({ open: false, bbId: null });
   const [libDialogState, setLibDialogState] = useState({ open: false, planId: null });
 
-  // Snackbar
+  // Snackbar & polling refs
   const [snackbar, setSnackbar] = useState(null);
   const snackTimerRef = useRef(null);
   const watchTimerRef = useRef(null);
+  const watchInFlightRef = useRef(false);
+  const lastStatusReasonRef = useRef(null);
+  const statusSeqRef = useRef(0);
 
   useEffect(() => {
     ensureCampusStyles();
@@ -62,13 +69,34 @@ export function CampusApp() {
     });
   }, []);
 
+  const selectTab = useCallback((tabId) => {
+    setActiveTab(tabId);
+    setVisitedTabs((prev) => {
+      if (prev.has(tabId)) return prev;
+      const next = new Set(prev);
+      next.add(tabId);
+      return next;
+    });
+  }, []);
+
+  const openSchoolDialog = useCallback(() => setSchoolDialogOpen(true), []);
+  const handleFocusHandled = useCallback(() => setFocusTarget(null), []);
+
+  const dismissSnackbar = useCallback(() => {
+    if (snackTimerRef.current) {
+      clearTimeout(snackTimerRef.current);
+      snackTimerRef.current = null;
+    }
+    setSnackbar(null);
+  }, []);
+
   const showSnackbar = useCallback((next) => {
     if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
     setSnackbar(next);
     snackTimerRef.current = setTimeout(() => {
       setSnackbar(null);
       snackTimerRef.current = null;
-    }, 4500);
+    }, SNACKBAR_DURATION_MS);
   }, []);
 
   useEffect(() => () => {
@@ -81,36 +109,44 @@ export function CampusApp() {
       clearInterval(watchTimerRef.current);
       watchTimerRef.current = null;
     }
+    watchInFlightRef.current = false;
   }, []);
 
   const startWatchingPending = useCallback(() => {
     if (watchTimerRef.current) return;
     watchTimerRef.current = setInterval(async () => {
+      if (watchInFlightRef.current) return;
+      watchInFlightRef.current = true;
       try {
         const status = await campusApi('school-status');
-        setSchoolStatus((prev) => {
-          if (status.state === 'pending' && status.reason === 'mfa' && prev?.reason !== 'mfa') {
-            showSnackbar({ message: '学校需要本人验证，请从任务栏打开学校浏览器完成验证。' });
-          }
-          return status;
-        });
-        if (status.state !== 'pending') {
+        const prevReason = lastStatusReasonRef.current;
+        lastStatusReasonRef.current = status?.reason ?? null;
+        setSchoolStatus(status);
+        if (status?.state === 'pending' && status.reason === 'mfa' && prevReason !== 'mfa') {
+          showSnackbar({ message: '学校需要本人验证，请从任务栏打开学校浏览器完成验证。' });
+        }
+        if (status?.state !== 'pending' && !status?.blackboard?.interactive) {
           stopWatchingPending();
-          if (status.state === 'connected') {
+          if (status?.state === 'connected') {
             setAccountVersion((v) => v + 1);
           }
         }
       } catch {
         /* retry next tick */
+      } finally {
+        watchInFlightRef.current = false;
       }
     }, 2000);
   }, [showSnackbar, stopWatchingPending]);
 
   const syncSchoolStatus = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
     try {
       const status = await campusApi('school-status');
+      if (seq !== statusSeqRef.current) return;
+      lastStatusReasonRef.current = status?.reason ?? null;
       setSchoolStatus(status);
-      if (status.state === 'pending') startWatchingPending();
+      if (status?.state === 'pending' || status?.blackboard?.interactive) startWatchingPending();
     } catch {
       /* ignore status refresh failure */
     }
@@ -118,10 +154,14 @@ export function CampusApp() {
 
   useEffect(() => {
     void syncSchoolStatus();
-  }, [activeTab, syncSchoolStatus]);
+  }, [activeTab, schoolDialogOpen, syncSchoolStatus]);
 
   const handleOpenResult = useCallback((target) => {
     if (!target) return;
+    if (target.schoolLogin) {
+      openSchoolDialog();
+      return;
+    }
     if (target.bbId) {
       setBbDialogState({ open: true, bbId: target.bbId });
       return;
@@ -130,9 +170,9 @@ export function CampusApp() {
       setLibDialogState({ open: true, planId: target.planId });
       return;
     }
-    setActiveTab('agenda');
+    selectTab('agenda');
     setFocusTarget({ ...target, _nonce: Date.now() });
-  }, []);
+  }, [openSchoolDialog, selectTab]);
 
   useEffect(() => {
     const unsub = subscribeCampusResult(handleOpenResult);
@@ -141,12 +181,21 @@ export function CampusApp() {
     return unsub;
   }, [handleOpenResult]);
 
-  const currentNav = NAV_ITEMS[activeTab];
+  const handleSchoolStateHint = useCallback((state) => {
+    if (state && state !== schoolStatus?.state) void syncSchoolStatus();
+  }, [schoolStatus?.state, syncSchoolStatus]);
+
+  const currentNav = NAV_ITEMS[activeTab] ?? NAV_ITEMS.agenda;
 
   return (
     <div className="uc-workbench" data-uc-theme={resolvedTheme} data-uc-palette={palette}>
-      <WorkbenchNav order={navOrder} items={NAV_ITEMS} active={activeTab} onSelect={setActiveTab}
-        onReorder={order => setNavOrder(saveNavOrder(order))} />
+      <WorkbenchNav
+        order={navOrder}
+        items={NAV_ITEMS}
+        active={activeTab}
+        onSelect={selectTab}
+        onReorder={(order) => setNavOrder(saveNavOrder(order))}
+      />
 
       {/* Main Content Area */}
       <div className="uc-main-column">
@@ -157,51 +206,61 @@ export function CampusApp() {
           </div>
 
           <div className="uc-top-bar-actions">
-            <a className="uc-icon-btn" href={CAMPUS_REPOSITORY_URL} target="_blank" rel="noopener noreferrer"
-              aria-label="打开项目 GitHub 仓库（新窗口）" title="项目 GitHub 仓库">
-              <GitHubIcon />
-            </a>
+            <PluginInfoDrawer onShowSnackbar={showSnackbar} />
             <AppearanceSettings preference={themePreference} palette={palette} />
-
             <AccountStatusPill
               schoolStatus={schoolStatus}
-              onClick={() => setSchoolDialogOpen(true)}
+              onClick={openSchoolDialog}
             />
           </div>
         </header>
 
         <main className="uc-scroll-area">
-          {activeTab === 'agenda' ? (
-            <AgendaView
-              active={activeTab === 'agenda'}
-              accountVersion={accountVersion}
-              schoolStatus={schoolStatus}
-              onOpenSchoolDialog={() => setSchoolDialogOpen(true)}
-              onWatchPending={startWatchingPending}
-              onSchoolStateHint={(state) => {
-                if (state && state !== schoolStatus?.state) void syncSchoolStatus();
-              }}
-              onShowSnackbar={showSnackbar}
-              focusTarget={focusTarget}
-              onFocusHandled={() => setFocusTarget(null)}
-            />
+          {visitedTabs.has('agenda') ? (
+            <div className="uc-tab-pane" hidden={activeTab !== 'agenda'}>
+              <AgendaView
+                active={activeTab === 'agenda'}
+                accountVersion={accountVersion}
+                schoolStatus={schoolStatus}
+                onOpenSchoolDialog={openSchoolDialog}
+                onWatchPending={startWatchingPending}
+                onSchoolStateHint={handleSchoolStateHint}
+                onShowSnackbar={showSnackbar}
+                focusTarget={focusTarget}
+                onFocusHandled={handleFocusHandled}
+              />
+            </div>
           ) : null}
 
-          {activeTab === 'feed' ? (
-            <FeedView
-              active={activeTab === 'feed'}
-              accountVersion={accountVersion}
-              onShowSnackbar={showSnackbar}
-            />
+          {visitedTabs.has('feed') ? (
+            <div className="uc-tab-pane" hidden={activeTab !== 'feed'}>
+              <FeedView
+                active={activeTab === 'feed'}
+                accountVersion={accountVersion}
+                onShowSnackbar={showSnackbar}
+              />
+            </div>
           ) : null}
 
-          {activeTab === 'services' ? (
-            <ServicesView
-              active={activeTab === 'services'}
-              accountVersion={accountVersion}
-              schoolStatus={schoolStatus}
-              onOpenSchoolDialog={() => setSchoolDialogOpen(true)}
-            />
+          {visitedTabs.has('services') ? (
+            <div className="uc-tab-pane" hidden={activeTab !== 'services'}>
+              <ServicesView
+                active={activeTab === 'services'}
+                accountVersion={accountVersion}
+                schoolStatus={schoolStatus}
+                onOpenSchoolDialog={openSchoolDialog}
+              />
+            </div>
+          ) : null}
+
+          {visitedTabs.has('notifai') ? (
+            <div className="uc-tab-pane" hidden={activeTab !== 'notifai'}>
+              <NotifAiView
+                active={activeTab === 'notifai'}
+                accountVersion={accountVersion}
+                onShowSnackbar={showSnackbar}
+              />
+            </div>
           ) : null}
         </main>
       </div>
@@ -212,8 +271,9 @@ export function CampusApp() {
         onClose={() => setSchoolDialogOpen(false)}
         schoolStatus={schoolStatus}
         onStatusUpdate={(next) => {
+          lastStatusReasonRef.current = next?.reason ?? null;
           setSchoolStatus(next);
-          if (next?.state !== 'pending') stopWatchingPending();
+          if (next?.state !== 'pending' && !next?.blackboard?.interactive) stopWatchingPending();
         }}
         onAccountChanged={() => setAccountVersion((v) => v + 1)}
         onWatchPending={startWatchingPending}
@@ -232,7 +292,7 @@ export function CampusApp() {
       />
 
       {/* Global Snackbar */}
-      <MdSnackbar snackbar={snackbar} onDismiss={() => setSnackbar(null)} />
+      <MdSnackbar snackbar={snackbar} onDismiss={dismissSnackbar} />
     </div>
   );
 }

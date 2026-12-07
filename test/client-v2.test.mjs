@@ -269,3 +269,672 @@ test('date & url helpers format Asia/Shanghai dates and sanitize external URLs',
   assert.equal(safeExternalUrl('javascript:alert(1)'), null);
   assert.equal(safeExternalUrl('https://user:pass@example.com/'), null);
 });
+
+function createHookRunner() {
+  let hooks = {};
+  let cursor = 0;
+  let effects = [];
+  const react = {
+    Fragment: 'Fragment',
+    Component: class Component { constructor(p) { this.props = p; } },
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    jsx: (type, props) => ({ type, props: props ?? {}, children: [].concat(props?.children ?? []) }),
+    jsxs: (type, props) => ({ type, props: props ?? {}, children: [].concat(props?.children ?? []) }),
+    useState: (init) => {
+      const i = cursor++;
+      if (!(i in hooks)) hooks[i] = { value: typeof init === 'function' ? init() : init };
+      const cell = hooks[i];
+      return [cell.value, (next) => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
+    },
+    useEffect: (fn) => { effects.push(fn); return () => {}; },
+    useLayoutEffect: (fn) => { effects.push(fn); return () => {}; },
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (init) => {
+      const i = cursor++;
+      if (!(i in hooks)) hooks[i] = { current: init };
+      return hooks[i];
+    },
+    useId: () => 'id'
+  };
+  const find = (node, predicate, found = []) => {
+    if (Array.isArray(node)) { node.forEach((c) => find(c, predicate, found)); return found; }
+    if (!node || typeof node !== 'object') return found;
+    if (predicate(node)) found.push(node);
+    find(node.children, predicate, found);
+    find(node.props?.footer, predicate, found);
+    find(node.props?.action, predicate, found);
+    find(node.props?.badge, predicate, found);
+    return found;
+  };
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (!node || typeof node !== 'object') return '';
+    return [
+      textOf(node.children),
+      textOf(node.props?.footer),
+      textOf(node.props?.action),
+      textOf(node.props?.badge),
+      typeof node.props?.content === 'string' ? node.props.content : ''
+    ].join('');
+  };
+  return {
+    react,
+    mount: (Comp, props) => { hooks = {}; cursor = 0; effects = []; return Comp(props); },
+    render: (Comp, props) => { cursor = 0; effects = []; return Comp(props); },
+    flushEffects: async () => {
+      const queue = effects.splice(0);
+      for (const fn of queue) await fn();
+    },
+    find,
+    textOf,
+    settle: () => new Promise((resolve) => setTimeout(resolve, 0))
+  };
+}
+
+async function bundleClientModule(entryRel, extraExport = '') {
+  const full = join(ROOT, entryRel);
+  const contents = extraExport ? `${readFileSync(full, 'utf8')}\n${extraExport}` : readFileSync(full, 'utf8');
+  const { outputFiles: [out] } = await build({
+    stdin: { contents, loader: 'jsx', resolveDir: dirname(full) },
+    write: false,
+    bundle: true,
+    format: 'cjs',
+    external: ['react'],
+    jsx: 'automatic',
+    logLevel: 'silent'
+  });
+  return out.text;
+}
+
+function runBundled(code, react, globals = {}) {
+  const mod = { exports: {} };
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    AbortController,
+    AbortSignal,
+    URL,
+    Element: class Element {},
+    window: globals.window ?? {},
+    document: globals.document ?? {},
+    ...globals
+  };
+  vm.runInNewContext(`(function(module, exports, require) {${code}})`, sandbox)(
+    mod,
+    mod.exports,
+    (id) => {
+      if (id === 'react' || id === 'react/jsx-runtime') return react;
+      throw new Error(`Unexpected require: ${id}`);
+    }
+  );
+  return mod.exports;
+}
+
+test('material.mjs overrides MD3 primary tokens across all 8 palettes and removes dead classes', () => {
+  for (const id of ['cobalt', 'paper', 'celadon', 'forest', 'matcha', 'clay', 'ink', 'slate']) {
+    const start = material.indexOf(`[data-uc-palette="${id}"]`);
+    assert.ok(start >= 0, `palette ${id} rule must exist`);
+    const slice = material.slice(start, start + 1400);
+    assert.ok(slice.includes('--md-sys-color-primary:'), `${id} must override --md-sys-color-primary`);
+    assert.ok(slice.includes('--md-sys-color-primary-container:'), `${id} must override --md-sys-color-primary-container`);
+    assert.ok(slice.includes('--md-sys-color-secondary-container:'), `${id} must override --md-sys-color-secondary-container`);
+  }
+  assert.ok(material.includes('.uc-snackbar-host[popover]'), 'snackbar popover top-layer styles must exist');
+  assert.ok(material.includes('::-webkit-search-cancel-button'), 'native search cancel button must be hidden');
+  assert.ok(material.includes('overflow-y: auto'), 'nav rail must allow vertical scroll');
+  assert.ok(material.includes('data-stacked="true"'), 'stacked modal dialogs must suppress double backdrop');
+  for (const dead of ['.uc-btn--danger-tonal', '.uc-icon-btn--filled', '.uc-surface-card--elevated', '.uc-divider']) {
+    assert.equal(material.includes(dead), false, `dead CSS class ${dead} must be removed`);
+  }
+});
+
+test('SafeMarkdown renders structured markdown without dangerouslySetInnerHTML and blocks unsafe URLs', async () => {
+  const src = readFileSync(join(ROOT, 'src/client/SafeMarkdown.jsx'), 'utf8');
+  assert.equal(src.includes('dangerouslySetInnerHTML'), false, 'SafeMarkdown must not use dangerouslySetInnerHTML');
+
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/SafeMarkdown.jsx');
+  const { SafeMarkdown } = runBundled(code, runner.react);
+  const tree = SafeMarkdown({
+    content: [
+      '# 一级标题',
+      '',
+      '普通 **加粗** 与 *斜体* 和 `code` 以及 <script>alert(1)</script>',
+      '',
+      '- [安全链接](https://jw.ustc.edu.cn/)',
+      '- [危险链接](javascript:alert(1))',
+      '',
+      '> 引用段落',
+      '',
+      '| 列A | 列B |',
+      '| --- | --- |',
+      '| 1 | 2 |'
+    ].join('\n')
+  });
+
+  const scripts = runner.find(tree, (n) => n.type === 'script');
+  assert.equal(scripts.length, 0);
+  const links = runner.find(tree, (n) => n.type === 'a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].props.href, 'https://jw.ustc.edu.cn/');
+  const tables = runner.find(tree, (n) => n.type === 'table');
+  assert.equal(tables.length, 1);
+  assert.ok(runner.textOf(tree).includes('<script>alert(1)</script>'), 'raw HTML must render as escaped text');
+});
+
+test('NotifAiDetailDialog handles cached content, on-demand fetch, and upstreamMissing without content', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/NotifAiDetailDialog.jsx');
+  const calls = [];
+  const fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        value: {
+          item: {
+            id: body.data.id,
+            title: '选课通知',
+            source: '教务处',
+            contentLoaded: true,
+            cleanContent: '## 正文\n请按时选课。',
+            attachments: [{ name: '附件.pdf', url: 'https://www.teach.ustc.edu.cn/a.pdf' }]
+          },
+          fromCache: false,
+          upstreamError: null
+        }
+      })
+    };
+  };
+  const { NotifAiDetailDialog } = runBundled(code, runner.react, { fetch });
+
+  // 1. On-demand fetch when contentLoaded === false
+  let tree = runner.mount(NotifAiDetailDialog, {
+    open: true,
+    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, upstreamMissing: false },
+    onClose() {}
+  });
+  await runner.flushEffects();
+  await runner.settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].op, 'notifai-detail');
+  tree = runner.render(NotifAiDetailDialog, {
+    open: true,
+    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, upstreamMissing: false },
+    onClose() {}
+  });
+  assert.ok(runner.textOf(tree).includes('请按时选课。'));
+  assert.ok(runner.textOf(tree).includes('附件.pdf'));
+
+  // 2. upstreamMissing && !contentLoaded
+  calls.length = 0;
+  tree = runner.mount(NotifAiDetailDialog, {
+    open: true,
+    notice: { id: 'n2', title: '已下线通知', source: '教务处', contentLoaded: false, upstreamMissing: true },
+    onClose() {}
+  });
+  await runner.flushEffects();
+  assert.equal(calls.length, 0);
+  assert.ok(runner.textOf(tree).includes('原通知已从上游下线，本机未缓存正文'));
+});
+
+test('NotifAiView patches bookmarks preserving score/reason, sends open feedback, distinguishes offline empty state, and omits empty contentType', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/NotifAiView.jsx');
+  const calls = [];
+  const sampleItem = {
+    id: 'n100',
+    title: '2026 秋季选课指南',
+    sourceId: 'teach',
+    source: '教务处',
+    sourceGroup: '校级部门',
+    categories: ['course_selection'],
+    contentType: 'notice',
+    publishDate: '2026-12-07',
+    deadline: '2026-12-20',
+    aiSummary: '选课即将开始',
+    targetAudience: '全体本科生',
+    originUrl: 'https://www.teach.ustc.edu.cn/100',
+    attachments: [],
+    contentLoaded: false,
+    bookmarked: false,
+    todoItemId: null,
+    upstreamMissing: false,
+    expired: false,
+    score: 0.92,
+    reason: '匹配本科选课 · 近期截止'
+  };
+  let mockMode = 'normal';
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    calls.push({ op, data });
+    if (op === 'notifai-list') {
+      if (mockMode === 'empty_error') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            value: {
+              items: [],
+              total: 0,
+              page: 1,
+              pageSize: 20,
+              totalPages: 0,
+              hasMore: false,
+              sources: [],
+              categories: [],
+              sync: { state: 'error', lastSyncAt: null, cachedCount: 0, bookmarkedCount: 0, upcomingDeadlines7d: 0, retentionDays: 180, upstreamError: '连接超时' }
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            items: [sampleItem],
+            total: 1,
+            page: 1,
+            pageSize: 20,
+            totalPages: 1,
+            hasMore: false,
+            sources: [{ id: 'teach', name: '教务处', group: '校级部门', count: 1 }],
+            categories: [{ key: 'course_selection', name: '选课', count: 1 }],
+            sync: { state: 'ok', lastSyncAt: Date.now(), cachedCount: 1, bookmarkedCount: 0, upcomingDeadlines7d: 1, retentionDays: 180, upstreamError: null }
+          }
+        })
+      };
+    }
+    if (op === 'notifai-sync') {
+      if (mockMode === 'empty_error') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            value: {
+              sync: { state: 'error', lastSyncAt: null, cachedCount: 0, bookmarkedCount: 0, upstreamError: '连接超时' },
+              syncedNew: 0,
+              pruned: 0
+            }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ value: { sync: { state: 'ok', lastSyncAt: Date.now(), cachedCount: 1, bookmarkedCount: 0 }, syncedNew: 0, pruned: 0 } }) };
+    }
+    if (op === 'notifai-bookmark') {
+      return { ok: true, status: 200, json: async () => ({ value: { id: data.id, bookmarked: true, bookmarkedCount: 1, item: { ...sampleItem, bookmarked: true } } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ value: { ok: true } }) };
+  };
+  const { NotifAiView } = runBundled(code, runner.react, { fetch });
+  const baseProps = { active: true, accountVersion: 0, onShowSnackbar() {} };
+
+  let tree = runner.mount(NotifAiView, baseProps);
+  await runner.flushEffects();
+  await runner.settle();
+  const listCall = calls.find((c) => c.op === 'notifai-list');
+  assert.equal(Object.hasOwn(listCall.data, 'contentType'), false, 'unselected contentType must be omitted');
+
+  tree = runner.render(NotifAiView, baseProps);
+  assert.ok(runner.textOf(tree).includes('匹配本科选课 · 近期截止'));
+  assert.equal(runner.textOf(tree).includes('1 / 0'), false, 'must never render 1 / 0 pagination');
+
+  // Open detail fires open feedback
+  const readBtn = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '阅读正文')[0];
+  readBtn.props.onClick();
+  await runner.settle();
+  assert.ok(calls.some((c) => c.op === 'notifai-feedback' && c.data.action === 'open' && c.data.id === 'n100'));
+
+  // Bookmark patches bookmarked without losing score/reason
+  const bmBtn = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '收藏')[0];
+  bmBtn.props.onClick();
+  await runner.settle();
+  tree = runner.render(NotifAiView, baseProps);
+  assert.ok(runner.textOf(tree).includes('匹配本科选课 · 近期截止'), 'reason must be preserved after bookmark patch');
+  assert.ok(runner.textOf(tree).includes('已收藏'));
+
+  // Cold-start error (cachedCount === 0)
+  mockMode = 'empty_error';
+  tree = runner.mount(NotifAiView, baseProps);
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(NotifAiView, baseProps);
+  assert.ok(runner.textOf(tree).includes('暂时无法连接 NotifAI，请检查网络后重试'));
+  assert.equal(runner.textOf(tree).includes('暂用本机缓存'), false);
+});
+
+test('FeedProfileDialog supports campus identity overrides without youthGapModules, shows Chinese sourceLabels, and requires confirmation before reset', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/FeedView.jsx', 'export { FeedProfileDialog };');
+  const calls = [];
+  let autoEnabled = true;
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    calls.push({ op, data });
+    if (op === 'feed-profile-identity' && typeof data.autoEnabled === 'boolean') autoEnabled = data.autoEnabled;
+    if (op === 'feed-feedback' && data.action === 'reset' && data.confirm === true) autoEnabled = false;
+    const profile = {
+      pinnedInterests: [],
+      mutedSources: ['notifai:teach'],
+      sourceLabels: { 'notifai:teach': 'NotifAI · 教务处' },
+      identity: {
+        autoEnabled,
+        youthGapBoostEnabled: true,
+        auto: autoEnabled ? { degreeLevel: 'undergrad', gradeYear: 2024, colleges: ['少年班学院'], major: null, hasMinor: false, campusZones: ['gaoxin'], focusStages: [], youthGapModules: ['美育'] } : null,
+        manual: { degreeLevel: null, gradeYear: null, colleges: [], major: null, hasMinor: false, campusZones: [], focusStages: [] },
+        effective: { degreeLevel: 'undergrad', gradeYear: 2024, colleges: ['少年班学院'], major: null, hasMinor: false, campusZones: ['gaoxin'], focusStages: [], youthGapModules: ['美育'] },
+        autoSources: ['教务学籍信息']
+      }
+    };
+    return { ok: true, status: 200, json: async () => ({ value: op === 'feed-profile' ? profile : { profile } }) };
+  };
+  const { FeedProfileDialog } = runBundled(code, runner.react, { fetch });
+  const base = { open: true, localInterests: [], onClose() {}, onProfileChanged() {}, onShowSnackbar() {} };
+
+  let tree = runner.mount(FeedProfileDialog, base);
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(FeedProfileDialog, base);
+  assert.ok(runner.textOf(tree).includes('NotifAI · 教务处'), 'muted source must show Chinese label');
+  assert.equal(runner.textOf(tree).includes('notifai:teach'), false, 'raw notifai:teach slug must not be exposed');
+  assert.equal(runner.find(tree, (n) => runner.textOf(n) === '恢复自动识别').length, 0);
+
+  // Manual zone click sends strict manual payload without youthGapModules
+  const gaoxinChip = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '高新园区')[0];
+  gaoxinChip.props.onClick();
+  await runner.settle();
+  const idCall = calls.find((c) => c.op === 'feed-profile-identity');
+  assert.deepEqual(idCall.data.manual, { campusZones: ['gaoxin'] });
+  assert.equal(Object.hasOwn(idCall.data.manual, 'youthGapModules'), false);
+
+  // Reset confirmation flow
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '清除画像')[0].props.onClick();
+  assert.equal(calls.filter((c) => c.op === 'feed-feedback').length, 0, 'opening confirmation sends no RPC');
+  tree = runner.render(FeedProfileDialog, base);
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '取消')[0].props.onClick();
+  assert.equal(calls.filter((c) => c.op === 'feed-feedback').length, 0, 'cancel sends no RPC');
+
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '清除画像')[0].props.onClick();
+  tree = runner.render(FeedProfileDialog, base);
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '清除')[0].props.onClick();
+  await runner.settle();
+  assert.deepEqual(calls.filter((c) => c.op === 'feed-feedback'), [{ op: 'feed-feedback', data: { action: 'reset', confirm: true } }]);
+
+  tree = runner.render(FeedProfileDialog, base);
+  assert.equal(runner.find(tree, (n) => runner.textOf(n) === '恢复自动识别').length, 1);
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '恢复自动识别')[0].props.onClick();
+  await runner.settle();
+  assert.deepEqual(calls.at(-1), { op: 'feed-profile-identity', data: { autoEnabled: true } });
+});
+
+test('PluginInfoDrawer handles silent check badge, replacing disconnect polling, updated_hot reload, and fallback_manual', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  let reloaded = 0;
+  let infoPolls = 0;
+  const calls = [];
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    calls.push({ op, data });
+    if (op === 'plugin-info') {
+      infoPolls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            name: 'dsh-ustc-campus',
+            version: infoPolls >= 2 ? '0.3.9' : '0.3.8',
+            repositoryUrl: 'https://github.com/TwinJades/dsh-ustc-campus',
+            releasesUrl: 'https://github.com/TwinJades/dsh-ustc-campus/releases',
+            canSelfUpdate: true,
+            updateJob: infoPolls >= 2 ? { state: 'updated_hot', toVersion: '0.3.9' } : null
+          }
+        })
+      };
+    }
+    if (op === 'plugin-check-update') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            currentVersion: '0.3.8',
+            latestVersion: '0.3.9',
+            hasUpdate: true,
+            tgzAvailable: true,
+            releaseUrl: 'https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.3.9'
+          }
+        })
+      };
+    }
+    if (op === 'plugin-apply-update') {
+      const err = new TypeError('Failed to fetch');
+      throw err;
+    }
+    return { ok: true, status: 200, json: async () => ({ value: {} }) };
+  };
+
+  let scheduledReload = null;
+  const customSetTimeout = (fn, ms) => {
+    if (ms === 1000) {
+      scheduledReload = fn;
+      return 1;
+    }
+    return setTimeout(fn, 0);
+  };
+
+  const { PluginInfoDrawer } = runBundled(code, runner.react, {
+    fetch,
+    setTimeout: customSetTimeout,
+    window: {
+      location: { reload: () => { reloaded++; } },
+      addEventListener() {},
+      removeEventListener() {}
+    }
+  });
+
+  let tree = runner.mount(PluginInfoDrawer, { onShowSnackbar() {} });
+  await runner.flushEffects();
+  await runner.settle();
+  assert.ok(calls.some((c) => c.op === 'plugin-info' && Object.keys(c.data).length === 0), 'plugin-info must pass empty {}');
+  assert.ok(calls.some((c) => c.op === 'plugin-check-update' && c.data.force === false));
+
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  assert.equal(runner.find(tree, (n) => n.props?.className === 'uc-icon-badge-dot').length, 1, 'update badge dot must show');
+
+  const applyBtn = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '立即更新')[0];
+  await applyBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(infoPolls >= 2, 'disconnect during apply must poll plugin-info until updated_hot');
+  scheduledReload?.();
+  assert.equal(reloaded, 1, 'updated_hot must trigger window.location.reload()');
+});
+
+test('PluginInfoDrawer renders restart_required, fallback_manual copy path, and tgzAvailable false', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  let mode = 'restart_required';
+  const copied = [];
+  const fetch = async (_url, init) => {
+    const { op } = JSON.parse(init.body);
+    if (op === 'plugin-info') {
+      return { ok: true, status: 200, json: async () => ({ value: { name: 'dsh-ustc-campus', version: '0.3.8', repositoryUrl: 'https://github.com/TwinJades/dsh-ustc-campus', releasesUrl: 'https://github.com/TwinJades/dsh-ustc-campus/releases', canSelfUpdate: true } }) };
+    }
+    if (op === 'plugin-check-update') {
+      return { ok: true, status: 200, json: async () => ({ value: { currentVersion: '0.3.8', latestVersion: '0.3.9', hasUpdate: true, tgzAvailable: mode !== 'no_tgz', releaseUrl: 'https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.3.9' } }) };
+    }
+    if (op === 'plugin-apply-update') {
+      if (mode === 'restart_required') {
+        return { ok: true, status: 200, json: async () => ({ value: { state: 'restart_required', toVersion: '0.3.9', restartRequired: true, message: '请重启' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ value: { state: 'fallback_manual', toVersion: '0.3.9', localTgzPath: 'C:\\tmp\\dsh-ustc-campus-0.3.9.tgz', message: '请手动安装' } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ value: {} }) };
+  };
+  const { PluginInfoDrawer } = runBundled(code, runner.react, {
+    fetch,
+    navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } }
+  });
+
+  // 1. restart_required
+  let tree = runner.mount(PluginInfoDrawer, { onShowSnackbar() {} });
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '立即更新')[0].props.onClick();
+  await runner.settle();
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  assert.ok(runner.textOf(tree).includes('新版 v0.3.9 已自动安装完成，重启 DSH 后生效'));
+
+  // 2. fallback_manual with copy path
+  mode = 'fallback_manual';
+  tree = runner.mount(PluginInfoDrawer, { onShowSnackbar() {} });
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '立即更新')[0].props.onClick();
+  await runner.settle();
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  assert.ok(runner.textOf(tree).includes('C:\\tmp\\dsh-ustc-campus-0.3.9.tgz'));
+  await runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '一键复制路径')[0].props.onClick();
+  assert.deepEqual(copied, ['C:\\tmp\\dsh-ustc-campus-0.3.9.tgz']);
+
+  // 3. tgzAvailable === false hides apply button and warns
+  mode = 'no_tgz';
+  tree = runner.mount(PluginInfoDrawer, { onShowSnackbar() {} });
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(PluginInfoDrawer, { onShowSnackbar() {} });
+  assert.equal(runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '立即更新').length, 0);
+  assert.ok(runner.textOf(tree).includes('暂未检测到'));
+});
+
+test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, and preserves blackboard & schoolLogin hooks', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/CampusApp.jsx');
+  const fetch = async (_url, init) => {
+    const { op } = JSON.parse(init.body);
+    if (op === 'school-status') {
+      return { ok: true, status: 200, json: async () => ({ value: { state: 'connected', blackboard: { state: 'mfa', interactive: true, message: '需验证' } } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ value: {} }) };
+  };
+  const intervals = [];
+  let disposed = false;
+  const { CampusApp } = runBundled(code, runner.react, {
+    fetch,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: { head: null, addEventListener() {}, removeEventListener() {} },
+    setInterval: (fn, ms) => {
+      if (disposed) return 0;
+      const h = setInterval(fn, ms);
+      intervals.push(h);
+      return h;
+    }
+  });
+
+  try {
+    let tree = runner.mount(CampusApp, {});
+    const nav = runner.find(tree, (n) => n.props?.items && n.props?.onSelect)[0];
+    assert.ok(nav.props.items.notifai, 'NAV_ITEMS must include notifai');
+    assert.equal(nav.props.items.notifai.label, 'NotifAI');
+
+    // Switch to notifai, then agenda: both panes stay mounted with hidden toggling
+    nav.props.onSelect('notifai');
+    tree = runner.render(CampusApp, {});
+    let panes = runner.find(tree, (n) => n.props?.className === 'uc-tab-pane');
+    assert.equal(panes.length, 2);
+    assert.equal(panes[0].props.hidden, true);
+    assert.equal(panes[1].props.hidden, false);
+
+    // blackboard.interactive starts watch interval after syncSchoolStatus resolves
+    await runner.flushEffects();
+    await runner.settle();
+    assert.ok(intervals.length >= 1, 'blackboard.interactive must start pending watch interval');
+    const campusSrc = readFileSync(join(ROOT, 'src/client/CampusApp.jsx'), 'utf8');
+    assert.ok(campusSrc.includes('target.schoolLogin'));
+    assert.ok(campusSrc.includes('status?.blackboard?.interactive'));
+  } finally {
+    disposed = true;
+    for (const h of intervals) clearInterval(h);
+  }
+});
+
+test('ui primitives (MdSnackbar, MdDialog, MdMenu) & existing views satisfy audit contracts', async () => {
+  const runner = createHookRunner();
+  const uiCode = await bundleClientModule('src/client/ui.jsx');
+  const { MdSnackbar, MdDialog, MdMenu, MdStatusBanner } = runBundled(uiCode, runner.react);
+
+  const errBanner = MdStatusBanner({ tone: 'error', children: '失败' });
+  assert.equal(errBanner.props.role, 'alert');
+
+  const emptySnack = MdSnackbar({ snackbar: null, onDismiss() {} });
+  assert.equal(emptySnack.props.popover, 'manual');
+  assert.equal(emptySnack.props['aria-live'], 'polite');
+
+  let closeCount = 0;
+  const lockedDialog = MdDialog({ open: true, closedBy: 'none', title: '确认', onClose: () => { closeCount++; }, children: 'hi' });
+  assert.equal(runner.find(lockedDialog, (n) => n.props?.label === '关闭').length, 0, 'closedBy="none" must hide close X');
+  assert.equal(closeCount, 0);
+
+  const menuTree = runner.mount(MdMenu, {
+    trigger: (p) => runner.react.jsx('button', p),
+    items: [{ key: 'c1', label: '选项', checked: true }]
+  });
+  menuTree.children[0].props.onClick();
+  const openMenu = runner.render(MdMenu, {
+    trigger: (p) => runner.react.jsx('button', p),
+    items: [{ key: 'c1', label: '选项', checked: true }]
+  });
+  const menuEl = runner.find(openMenu, (n) => n.props?.role === 'menu')[0];
+  assert.equal(menuEl.props['aria-label'], undefined, 'aria-labelledby must not conflict with aria-label');
+  const cbItem = runner.find(openMenu, (n) => n.props?.role === 'menuitemcheckbox')[0];
+  assert.equal(cbItem.props['aria-checked'], true);
+
+  // §4.5 static invariants
+  const deepSrc = readFileSync(join(ROOT, 'src/client/DeepLinkDialogs.jsx'), 'utf8');
+  assert.equal(deepSrc.includes('查询该日本人的官方预约'), false);
+  assert.ok(deepSrc.includes('查询当日我的官方预约'));
+  const schoolSrc = readFileSync(join(ROOT, 'src/client/SchoolAccountDialog.jsx'), 'utf8');
+  assert.ok(schoolSrc.includes('SOURCE_URL'));
+  assert.equal(schoolSrc.includes('https://jw.ustc.edu.cn/for-std/course-table'), false);
+
+  // ShuttleToolCard multi-route chronological sort
+  const tcCode = await bundleClientModule('src/client/ToolCards.jsx');
+  const { ShuttleToolCard } = runBundled(tcCode, runner.react, {
+    localStorage: { getItem: () => null }
+  });
+  const now = new Date();
+  const laterMin = Math.min(23 * 60 + 50, now.getHours() * 60 + now.getMinutes() + 40);
+  const earlierMin = Math.min(23 * 60 + 40, now.getHours() * 60 + now.getMinutes() + 10);
+  const fmt = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  if (earlierMin < laterMin) {
+    const today = shIsoDate(Date.now());
+    const card = runner.mount(ShuttleToolCard, {
+      phase: 'result',
+      toolName: 'mcp__ustc_campus__campus_shuttle',
+      block: {
+        result: {
+          date: today,
+          fromCampus: '东区',
+          toCampus: '高新园区',
+          routes: [
+            { stops: ['东区', '高新'], departures: [{ time: fmt(laterMin) }] },
+            { stops: ['东区', '中区', '高新'], departures: [{ time: fmt(earlierMin) }] }
+          ]
+        }
+      }
+    });
+    assert.ok(runner.textOf(card).includes(`下一班 ${fmt(earlierMin)}`), 'ShuttleToolCard must sort departures across all routes');
+  }
+});

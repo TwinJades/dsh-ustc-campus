@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useState } from 'react';
-import { campusApi } from './api.mjs';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { campusApi, SOURCE_URL } from './api.mjs';
 import { AccountIcon, RefreshIcon } from './icons.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 
@@ -64,48 +64,71 @@ export function SchoolAccountDialog({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const [credMessage, setCredMessage] = useState('');
-  const [statusMessage, setStatusMessage] = useState('');
+  const [credError, setCredError] = useState('');
+  const [statusBanner, setStatusBanner] = useState(null); // { tone, text }
   const [editing, setEditing] = useState(false);
+  const [confirmAction, setConfirmAction] = useState(null); // null | 'forget' | 'logout'
   const formId = useId();
+  const credCtrlRef = useRef(null);
 
   const meta = describeSchoolStatus(schoolStatus);
+  const blackboard = schoolStatus?.blackboard;
 
-  const loadCredStatus = async () => {
+  const loadCredStatus = useCallback(async (signal) => {
     try {
-      const res = await campusApi('school-credential-status');
-      setCredStatus(res);
+      const res = await campusApi('school-credential-status', {}, signal);
+      if (!signal?.aborted) setCredStatus(res);
       return res;
     } catch (err) {
-      setCredMessage(err.message);
+      if (!signal?.aborted) setCredError(err.message);
       return null;
     }
-  };
+  }, []);
 
   useEffect(() => {
+    credCtrlRef.current?.abort();
     if (!open) {
       setEditing(false);
       setUsername('');
       setPassword('');
-      setStatusMessage('');
-      setCredMessage('');
-      return;
+      setStatusBanner(null);
+      setCredError('');
+      setConfirmAction(null);
+      return undefined;
     }
     setCredStatus(null);
-    void loadCredStatus();
-  }, [open]);
+    const controller = new AbortController();
+    credCtrlRef.current = controller;
+    void loadCredStatus(controller.signal);
+    return () => controller.abort();
+  }, [open, loadCredStatus]);
 
   const signIn = async (manual) => {
     setBusy(true);
-    setStatusMessage('正在连接学校…');
+    setStatusBanner({ tone: 'info', text: '正在连接学校…' });
     try {
       const next = await campusApi('school-login', { manual });
       onStatusUpdate?.(next);
-      setStatusMessage('');
+      setStatusBanner(null);
       if (next.state === 'pending') onWatchPending?.();
       if (next.state === 'connected') onAccountChanged?.();
     } catch (err) {
-      setStatusMessage(err.message);
+      setStatusBanner({ tone: 'error', text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connectBlackboard = async () => {
+    setBusy(true);
+    setStatusBanner({ tone: 'info', text: '正在打开 Blackboard 学校登录窗口…' });
+    try {
+      const next = await campusApi('bb-login');
+      onStatusUpdate?.(next);
+      setStatusBanner(null);
+      if (next.blackboard?.interactive) onWatchPending?.();
+    } catch (err) {
+      setStatusBanner({ tone: 'error', text: err.message });
     } finally {
       setBusy(false);
     }
@@ -113,14 +136,14 @@ export function SchoolAccountDialog({
 
   const recheckSummary = async () => {
     setBusy(true);
-    setStatusMessage('正在核对教务课表…');
+    setStatusBanner({ tone: 'info', text: '正在核对教务课表…' });
     try {
       const next = await campusApi('school-summary');
       onStatusUpdate?.(next);
-      setStatusMessage('');
+      setStatusBanner(null);
       onAccountChanged?.();
     } catch (err) {
-      setStatusMessage(err.message);
+      setStatusBanner({ tone: 'error', text: err.message });
     } finally {
       setBusy(false);
     }
@@ -129,21 +152,23 @@ export function SchoolAccountDialog({
   const handleSaveCredentials = async (event) => {
     event.preventDefault();
     const payload = { username, password };
-    setUsername('');
-    setPassword('');
     setBusy(true);
-    setCredMessage('');
+    setCredError('');
     try {
       const res = await campusApi('school-credentials-save', payload);
       setCredStatus(res);
+      if (res.enabled || res.saved) {
+        setUsername('');
+        setPassword('');
+      }
       if (res.enabled) {
         setEditing(false);
         await signIn(false);
       } else if (res.available && !res.requiresLogout) {
-        setCredMessage('没有保存凭据，请检查学号和密码后再试。');
+        setCredError('没有保存凭据，请检查学号和密码后再试。');
       }
     } catch (err) {
-      setCredMessage(err.message);
+      setCredError(err.message);
     } finally {
       setBusy(false);
     }
@@ -151,12 +176,13 @@ export function SchoolAccountDialog({
 
   const handleForgetCredentials = async () => {
     setBusy(true);
-    setCredMessage('');
+    setCredError('');
     try {
       const res = await campusApi('school-credentials-forget');
       setCredStatus(res);
+      setConfirmAction(null);
     } catch (err) {
-      setCredMessage(err.message);
+      setCredError(err.message);
     } finally {
       setBusy(false);
     }
@@ -164,32 +190,28 @@ export function SchoolAccountDialog({
 
   const handleLogout = async () => {
     setBusy(true);
-    setStatusMessage('');
+    setStatusBanner(null);
     try {
       const res = await campusApi('school-logout');
       onStatusUpdate?.(res);
-      setStatusMessage(
+      setConfirmAction(null);
+      setStatusBanner(
         res.credentialsRemoved && res.cookiesCleared
-          ? '已清除本机保存的凭据和学校登录 Cookie。'
-          : '登录已停用，但凭据或 Cookie 未完全清理，请先重试退出再卸载。'
+          ? { tone: 'success', text: '已清除本机保存的凭据和学校登录 Cookie。' }
+          : { tone: 'warning', text: '登录已停用，但凭据或 Cookie 未完全清理，请先重试退出再卸载。' }
       );
       await loadCredStatus();
       onAccountChanged?.();
     } catch (err) {
-      setStatusMessage(err.message);
+      setStatusBanner({ tone: 'error', text: err.message });
     } finally {
       setBusy(false);
     }
   };
 
-  const detailLine = [
-    schoolStatus?.message,
-    schoolStatus?.state === 'connected' && Number.isInteger(schoolStatus?.count)
-      ? `当前学期 ${schoolStatus.count} 个已选教学班`
-      : null
-  ].filter(Boolean).join(' · ');
+  const detailLine = schoolStatus?.message ?? '';
 
-  const credNote = credMessage || (credStatus
+  const credNote = credStatus
     ? credStatus.requiresLogout
       ? '要更换保存的学号，请先退出登录。'
       : !credStatus.available
@@ -199,16 +221,17 @@ export function SchoolAccountDialog({
           : credStatus.saved
             ? '已保存，自动登录已暂停。'
             : '尚未保存凭据。'
-    : '正在读取凭据状态…');
+    : '正在读取凭据状态…';
   const showForm = credStatus?.available && !credStatus.requiresLogout && (!credStatus.saved || editing);
   const canLogOut = ['connected', 'expired', 'pending'].includes(schoolStatus?.state) || credStatus?.requiresLogout;
 
   return (
     <MdDialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
       title="学号登录"
-      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
+      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
         学校浏览器平时在后台静默运行，仅遇到二次验证或手动登录时才弹出学校窗口。密码仅保存在本机 Windows 凭据管理器。
@@ -228,7 +251,7 @@ export function SchoolAccountDialog({
           <MdButton
             variant="text"
             size="sm"
-            icon={<RefreshIcon size={15} />}
+            icon={<RefreshIcon size={15} className={busy ? 'uc-icon-spin' : ''} />}
             disabled={busy}
             onClick={recheckSummary}
           >
@@ -240,12 +263,24 @@ export function SchoolAccountDialog({
             {detailLine}
           </div>
         ) : null}
-        {statusMessage ? <MdStatusBanner tone="info">{statusMessage}</MdStatusBanner> : null}
+        {statusBanner ? <MdStatusBanner tone={statusBanner.tone}>{statusBanner.text}</MdStatusBanner> : null}
 
         {meta.needsMfa ? (
           <MdButton variant="filled" disabled={busy} onClick={() => signIn(true)}>
             打开学校验证窗口
           </MdButton>
+        ) : null}
+        {schoolStatus?.state === 'connected' ? (
+          <>
+            <div role="status" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+              {blackboard?.state === 'connected' ? 'Blackboard 已连接。' : blackboard?.message}
+            </div>
+            {blackboard?.state !== 'connected' ? (
+              <MdButton variant="outlined" disabled={busy} onClick={connectBlackboard}>
+                {blackboard?.state === 'mfa' ? '打开 Blackboard 验证窗口' : '连接 Blackboard'}
+              </MdButton>
+            ) : null}
+          </>
         ) : null}
       </div>
 
@@ -253,12 +288,14 @@ export function SchoolAccountDialog({
       <div className="uc-surface-card uc-surface-card--outlined uc-account-section">
         <div className="uc-account-row uc-account-row--spread">
           <strong>自动登录</strong>
-          <SafeLink href="https://jw.ustc.edu.cn/for-std/course-table">官方课表页</SafeLink>
+          <SafeLink href={SOURCE_URL}>官方课表页</SafeLink>
         </div>
 
         <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', color: 'var(--md-sys-color-on-surface-variant)' }}>
           {credNote}
         </div>
+
+        {credError ? <MdStatusBanner tone="error">{credError}</MdStatusBanner> : null}
 
         {showForm ? (
           <form id={formId} method="post" onSubmit={handleSaveCredentials} className="uc-account-fields">
@@ -273,6 +310,7 @@ export function SchoolAccountDialog({
                 autoCapitalize="none"
                 autoCorrect="off"
                 maxLength={160}
+                disabled={busy}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
               />
@@ -286,6 +324,7 @@ export function SchoolAccountDialog({
                 autoComplete="current-password"
                 required
                 maxLength={512}
+                disabled={busy}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
@@ -321,17 +360,42 @@ export function SchoolAccountDialog({
       </div>
 
       {credStatus?.saved || canLogOut ? (
-        <div className="uc-account-row uc-account-management" aria-label="凭据和会话管理" role="group">
-          {credStatus?.saved ? (
-            <MdButton variant="text" disabled={busy} onClick={handleForgetCredentials}>
-              删除已保存凭据
-            </MdButton>
-          ) : null}
-          {canLogOut ? (
-            <MdButton variant="text" className="uc-account-danger" disabled={busy} onClick={handleLogout}>
-              退出登录
-            </MdButton>
-          ) : null}
+        <div className="uc-account-section uc-account-management" aria-label="凭据和会话管理" role="group">
+          {confirmAction ? (
+            <div className="uc-surface-card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <span style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+                {confirmAction === 'forget'
+                  ? '确定删除本机 Windows 凭据管理器中保存的学号与密码？'
+                  : '确定退出当前学校账号并清除登录会话？'}
+              </span>
+              <div className="uc-account-row">
+                <MdButton variant="text" size="sm" disabled={busy} onClick={() => setConfirmAction(null)}>
+                  取消
+                </MdButton>
+                <MdButton
+                  variant="danger"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void (confirmAction === 'forget' ? handleForgetCredentials() : handleLogout())}
+                >
+                  {confirmAction === 'forget' ? '确认删除凭据' : '确认退出登录'}
+                </MdButton>
+              </div>
+            </div>
+          ) : (
+            <div className="uc-account-row">
+              {credStatus?.saved ? (
+                <MdButton variant="text" disabled={busy} onClick={() => setConfirmAction('forget')}>
+                  删除已保存凭据
+                </MdButton>
+              ) : null}
+              {canLogOut ? (
+                <MdButton variant="text" className="uc-account-danger" disabled={busy} onClick={() => setConfirmAction('logout')}>
+                  退出登录
+                </MdButton>
+              ) : null}
+            </div>
+          )}
         </div>
       ) : null}
     </MdDialog>

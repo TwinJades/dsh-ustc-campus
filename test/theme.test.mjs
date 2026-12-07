@@ -122,10 +122,10 @@ test('explicit appearance selections persist independently and update both surfa
 test('reopening navigation restores the default page order, without losing valid tabs from stale preferences', () => {
   const env = installThemeEnv({ stored: { 'ustc-campus.navigation': '["services","old","services"]' } });
   try {
-    assert.deepEqual(getNavOrder(), ['services', 'agenda', 'feed']);
+    assert.deepEqual(getNavOrder(), ['services', 'agenda', 'feed', 'notifai']);
     saveNavOrder(['feed', 'services', 'agenda']);
     const reopened = installThemeEnv({ stored: Object.fromEntries(env.storage.values) });
-    try { assert.deepEqual(getNavOrder(), ['feed', 'services', 'agenda']); }
+    try { assert.deepEqual(getNavOrder(), ['feed', 'services', 'agenda', 'notifai']); }
     finally { reopened.cleanup(); }
   } finally { env.cleanup(); }
 });

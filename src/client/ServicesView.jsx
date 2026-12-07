@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDaysIso,
   campusApi,
@@ -13,7 +13,6 @@ import {
   CalendarIcon,
   ChevronRightIcon,
   ExternalLinkIcon,
-  GradeIcon,
   RefreshIcon,
   SwapIcon
 } from './icons.jsx';
@@ -141,18 +140,33 @@ function ShuttleSection({ active }) {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [nowMin, setNowMin] = useState(() => shCurrentMinutes());
+  const [selectedDep, setSelectedDep] = useState(null);
+
+  const shuttleSeqRef = useRef(0);
+  const shuttleCtrlRef = useRef(null);
 
   useEffect(() => {
     const t = setInterval(() => setNowMin(shCurrentMinutes()), 30_000);
     return () => clearInterval(t);
   }, []);
 
+  useEffect(() => () => {
+    shuttleCtrlRef.current?.abort();
+  }, []);
+
   const queryShuttle = useCallback(async () => {
+    const seq = ++shuttleSeqRef.current;
+    shuttleCtrlRef.current?.abort();
+    setSelectedDep(null);
     if (fromCampus === toCampus) {
+      shuttleCtrlRef.current = null;
+      setLoading(false);
       setData(null);
       setErrorMsg('起点和终点不能是同一校区');
       return;
     }
+    const controller = new AbortController();
+    shuttleCtrlRef.current = controller;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -161,12 +175,14 @@ function ShuttleSection({ active }) {
         toCampus,
         date,
         ...(manualScheduleType ? { scheduleType: manualScheduleType } : {})
-      });
+      }, controller.signal);
+      if (controller.signal.aborted || seq !== shuttleSeqRef.current) return;
       setData(res);
     } catch (err) {
+      if (controller.signal.aborted || seq !== shuttleSeqRef.current) return;
       setErrorMsg(err.message);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === shuttleSeqRef.current) setLoading(false);
     }
   }, [fromCampus, toCampus, date, manualScheduleType]);
 
@@ -205,9 +221,9 @@ function ShuttleSection({ active }) {
     setToCampus(fromCampus);
   };
 
-  const showMiddleNote = Boolean(data?.transferNotice && data?.state === 'ok');
+  const transferNotice = data?.state === 'ok' && data?.transferNotice ? data.transferNotice : '';
   const showStaleNote = Boolean(data?.stale && data?.error);
-  const showFooter = showMiddleNote || showStaleNote || Boolean(data?.isVacationMonth);
+  const showFooter = Boolean(transferNotice) || showStaleNote || Boolean(data?.isVacationMonth);
 
   return (
     <section className="uc-surface-card" aria-label="校园班车速查">
@@ -219,7 +235,7 @@ function ShuttleSection({ active }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {data?.source?.url ? <SafeLink href={data.source.url}>官方时刻表</SafeLink> : null}
           <MdIconButton label="刷新班车时刻" disabled={loading} onClick={() => void queryShuttle()}>
-            <RefreshIcon size={17} />
+            <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
           </MdIconButton>
         </div>
       </div>
@@ -262,10 +278,10 @@ function ShuttleSection({ active }) {
               type="button"
               className="uc-shuttle-switch-btn"
               disabled={loading}
-              title={activeScheduleType === 'holiday' ? '切换为工作日时刻表' : '切换为节假日时刻表'}
+              title={activeScheduleType === 'holiday' ? '手动切换为工作日时刻表' : '手动切换为节假日时刻表'}
               onClick={handleToggleSchedule}
             >
-              切换
+              {activeScheduleType === 'holiday' ? '切至工作日表' : '切至节假日表'}
             </button>
           </div>
         </div>
@@ -286,6 +302,7 @@ function ShuttleSection({ active }) {
             {nextDeparture ? (
               <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', marginTop: 2 }}>
                 {nextDeparture.route}
+                {nextDeparture.publicBus ? ' · 公交/接驳车' : ''}
                 {nextDeparture.note ? ` · ${nextDeparture.note}` : ''}
               </div>
             ) : null}
@@ -310,50 +327,84 @@ function ShuttleSection({ active }) {
 
       {data?.state === 'ok' && data.routes?.length ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {data.routes.map((route) => (
-            <div key={route.id} className="uc-surface-card--outlined uc-surface-card" style={{ padding: 14 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
-                <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>
-                  {route.stops.join(' → ')}
-                </strong>
-                <div className="uc-chip-row">
-                  {route.destinationIsIntermediate ? <MdBadge tone="neutral">经停到达</MdBadge> : null}
-                  {route.originIsPassThrough ? <MdBadge tone="warning">始发站发车时刻</MdBadge> : null}
-                  <MdBadge tone="secondary" className="uc-tabular">{route.departures.length} 班</MdBadge>
+          {data.routes.map((route) => {
+            const hasPublicBus = route.departures.some((d) => d.publicBus);
+            const hasStopInfo = route.departures.some((d) => d.stopTimes || d.note || d.publicBus);
+            return (
+              <div key={route.id} className="uc-surface-card--outlined uc-surface-card" style={{ padding: 14 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+                  <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>
+                    {route.stops.join(' → ')}
+                  </strong>
+                  <div className="uc-chip-row">
+                    {route.destinationIsIntermediate ? <MdBadge tone="neutral">经停到达</MdBadge> : null}
+                    {route.originIsPassThrough ? <MdBadge tone="warning">始发站发车时刻</MdBadge> : null}
+                    {hasPublicBus ? <MdBadge tone="secondary"># 公交/接驳车</MdBadge> : null}
+                    <MdBadge tone="secondary" className="uc-tabular">{route.departures.length} 班</MdBadge>
+                  </div>
                 </div>
+                <div className="uc-time-pills">
+                  {route.departures.map((dep, idx) => {
+                    const depKey = `${route.id}:${dep.time}:${idx}`;
+                    const isPast = isToday && dep.minutes < nowMin;
+                    const isNext = nextDeparture && dep.time === nextDeparture.time && route.stops.join(' → ') === nextDeparture.route;
+                    const isSelected = selectedDep?.key === depKey;
+                    const pillClass = [
+                      'uc-time-pill uc-tabular',
+                      isPast ? 'uc-time-pill--past' : '',
+                      isNext ? 'uc-time-pill--next' : ''
+                    ].filter(Boolean).join(' ');
+                    const titleParts = [
+                      dep.publicBus ? '# 公交/接驳车' : null,
+                      dep.note,
+                      dep.stopTimes ? Object.entries(dep.stopTimes).map(([k, v]) => `${k} ${v}`).join(' · ') : null
+                    ].filter(Boolean);
+                    return (
+                      <button
+                        key={depKey}
+                        type="button"
+                        className={pillClass}
+                        style={{ border: isSelected ? '1px solid var(--md-sys-color-primary)' : undefined, cursor: hasStopInfo ? 'pointer' : 'default' }}
+                        title={titleParts.join(' | ')}
+                        aria-pressed={hasStopInfo ? isSelected : undefined}
+                        onClick={() => {
+                          if (!hasStopInfo) return;
+                          setSelectedDep((prev) => (prev?.key === depKey ? null : { key: depKey, routeId: route.id, dep }));
+                        }}
+                      >
+                        {dep.time}
+                        {dep.publicBus ? ' · 公交' : ''}
+                        {dep.saturdayOnly ? ' (仅周六)' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedDep && selectedDep.routeId === route.id ? (
+                  <div className="uc-muted uc-tabular" style={{ marginTop: 8, fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+                    {[
+                      `${selectedDep.dep.time} 班次`,
+                      selectedDep.dep.publicBus ? '公交/接驳车' : '校内班车',
+                      selectedDep.dep.note,
+                      selectedDep.dep.stopTimes
+                        ? `经停：${Object.entries(selectedDep.dep.stopTimes).map(([k, v]) => `${k} ${v}`).join(' · ')}`
+                        : null
+                    ].filter(Boolean).join(' · ')}
+                  </div>
+                ) : hasStopInfo ? (
+                  <div className="uc-muted" style={{ marginTop: 6, fontSize: 'var(--md-sys-typescale-label-small-size)' }}>
+                    点击车次可查看经停时刻与备注
+                  </div>
+                ) : null}
               </div>
-              <div className="uc-time-pills">
-                {route.departures.map((dep, idx) => {
-                  const isPast = isToday && dep.minutes < nowMin;
-                  const isNext = nextDeparture && dep.time === nextDeparture.time && route.stops.join(' → ') === nextDeparture.route;
-                  const pillClass = [
-                    'uc-time-pill uc-tabular',
-                    isPast ? 'uc-time-pill--past' : '',
-                    isNext ? 'uc-time-pill--next' : ''
-                  ].filter(Boolean).join(' ');
-                  const titleParts = [
-                    dep.publicBus ? '# 公交/接驳车' : null,
-                    dep.note,
-                    dep.stopTimes ? Object.entries(dep.stopTimes).map(([k, v]) => `${k} ${v}`).join(' · ') : null
-                  ].filter(Boolean);
-                  return (
-                    <span key={`${dep.time}-${idx}`} className={pillClass} title={titleParts.join(' | ')}>
-                      {dep.time}
-                      {dep.publicBus ? '#' : ''}
-                      {dep.saturdayOnly ? ' (仅周六)' : ''}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
       {showFooter ? (
         <div className="uc-shuttle-footer">
           <span className="uc-shuttle-note uc-muted">
-            {[showMiddleNote ? '中区按就近东/西区站点显示' : '', showStaleNote ? '暂用上次缓存' : '']
+            {[transferNotice, showStaleNote ? '暂用上次缓存' : '']
               .filter(Boolean)
               .join(' · ')}
           </span>
@@ -376,15 +427,28 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
   const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
+  const seqRef = useRef(0);
+  const ctrlRef = useRef(null);
+  const termsAccountRef = useRef(accountVersion);
 
-  const loadTermsAndGrades = useCallback(async (selSem = semesterId, selType = trainTypeId) => {
+  useEffect(() => () => {
+    ctrlRef.current?.abort();
+  }, []);
+
+  const loadTermsAndGrades = useCallback(async (selSem = semesterId, selType = trainTypeId, { forceTerms = false } = {}) => {
+    const seq = ++seqRef.current;
+    ctrlRef.current?.abort();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     setLoading(true);
     setErrorMsg('');
     setNotConnected(false);
     try {
-      let currentTerms = termsData;
+      let currentTerms = (!forceTerms && termsAccountRef.current === accountVersion) ? termsData : null;
       if (!currentTerms) {
-        currentTerms = await campusApi('grade-terms');
+        currentTerms = await campusApi('grade-terms', {}, controller.signal);
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        termsAccountRef.current = accountVersion;
         setTermsData(currentTerms);
       }
       const effectiveType = selType || (currentTerms?.defaultTrainTypeId != null ? String(currentTerms.defaultTrainTypeId) : '');
@@ -394,31 +458,45 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
         semesterId: Number(selSem) || 0,
         ...(effectiveType ? { trainTypeId: Number(effectiveType) } : {}),
         includeDetails: true
-      });
+      }, controller.signal);
+      if (controller.signal.aborted || seq !== seqRef.current) return;
       setGradeData(res);
     } catch (err) {
+      if (controller.signal.aborted || seq !== seqRef.current) return;
       if (/登录学校账号|未连接|已失效|SCHOOL_NOT_CONNECTED/.test(err.message)) {
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);
       }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
-  }, [termsData, semesterId, trainTypeId]);
+  }, [accountVersion, termsData, semesterId, trainTypeId]);
 
   useEffect(() => {
+    ctrlRef.current?.abort();
     setTermsData(null);
     setGradeData(null);
+    setSemesterId('0');
+    setTrainTypeId('');
   }, [accountVersion]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      ctrlRef.current?.abort();
+      return undefined;
+    }
     if (!isConnected) {
       setNotConnected(true);
-      return;
+      return undefined;
     }
-    void loadTermsAndGrades();
+    const switchedAccount = termsAccountRef.current !== accountVersion;
+    void loadTermsAndGrades(
+      switchedAccount ? '0' : semesterId,
+      switchedAccount ? '' : trainTypeId,
+      { forceTerms: switchedAccount }
+    );
+    return () => ctrlRef.current?.abort();
   }, [open, isConnected, accountVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleFilterChange = (nextSem, nextType) => {
@@ -476,13 +554,13 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
             ) : null}
 
             <SafeLink href="https://jw.ustc.edu.cn/for-std/grade/sheet">教务成绩单</SafeLink>
-            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades()}>
-              <RefreshIcon size={17} />
+            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades(semesterId, trainTypeId, { forceTerms: true })}>
+              <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
             </MdIconButton>
           </div>
 
           {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
-          {loading && !gradeData ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
+          {loading ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
           {gradeData?.overview ? (
             <div className="uc-kpi-grid">
@@ -549,8 +627,18 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
   const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
+  const seqRef = useRef(0);
+  const ctrlRef = useRef(null);
+
+  useEffect(() => () => {
+    ctrlRef.current?.abort();
+  }, []);
 
   const loadExams = useCallback(async () => {
+    const seq = ++seqRef.current;
+    ctrlRef.current?.abort();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     const today = shIsoDate();
     setLoading(true);
     setErrorMsg('');
@@ -559,20 +647,23 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
       const res = await campusApi('school-exams', {
         from: today,
         through: addDaysIso(today, 180)
-      });
+      }, controller.signal);
+      if (controller.signal.aborted || seq !== seqRef.current) return;
       setExamsData(res);
     } catch (err) {
+      if (controller.signal.aborted || seq !== seqRef.current) return;
       if (/登录学校账号|未连接|已失效|SCHOOL_NOT_CONNECTED/.test(err.message)) {
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);
       }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    ctrlRef.current?.abort();
     setExamsData(null);
   }, [accountVersion]);
 
@@ -596,7 +687,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
           <SafeLink href="https://jw.ustc.edu.cn/for-std/exam-arrange">教务考试页</SafeLink>
           {isConnected ? (
             <MdIconButton label="刷新考试安排" disabled={loading} onClick={() => void loadExams()}>
-              <RefreshIcon size={17} />
+              <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
             </MdIconButton>
           ) : null}
         </div>
@@ -615,7 +706,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
       ) : (
         <div className="uc-exams-body">
           {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
-          {loading && !examsData ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
+          {loading ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
           {examsData?.warnings?.length ? (
             examsData.warnings.map((w, i) => (

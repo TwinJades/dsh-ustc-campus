@@ -42,12 +42,12 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const openLocalLink = (event) => {
+      if (event.type === 'auxclick' && event.button !== 1) return;
       const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null;
       const result = anchor && parseLocalResultLink(anchor.href);
       if (!result) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (event.type === 'auxclick' && event.button !== 1) return;
       dispatchCampusResult(result);
     };
     document.addEventListener('click', openLocalLink, true);

@@ -296,3 +296,30 @@ export function SparkleIcon({ size = 16 }) {
     </Svg>
   );
 }
+
+export function NotifAiIcon({ size = 20 }) {
+  return (
+    <Svg size={size}>
+      <path d="M6 8a6 6 0 0 1 12 0c0 4.5 2 6.5 2 6.5H4s2-2 2-6.5" />
+      <path d="M10.3 18.5a1.94 1.94 0 0 0 3.4 0" />
+    </Svg>
+  );
+}
+
+export function CopyIcon({ size = 16 }) {
+  return (
+    <Svg size={size}>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </Svg>
+  );
+}
+
+export function DownloadIcon({ size = 16 }) {
+  return (
+    <Svg size={size}>
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M7 10l5 5 5-5M12 15V3" />
+    </Svg>
+  );
+}

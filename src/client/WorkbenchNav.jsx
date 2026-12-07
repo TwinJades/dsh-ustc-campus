@@ -9,6 +9,20 @@ export function WorkbenchNav({ order, items, active, onSelect, onReorder }) {
   const hintId = useId();
   const [preview, setPreview] = useState(null);
   const [announcement, setAnnouncement] = useState('');
+  const [compact, setCompact] = useState(false);
+
+  React.useEffect?.(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setCompact(mq.matches);
+    sync();
+    if (mq.addEventListener) mq.addEventListener('change', sync);
+    else mq.addListener?.(sync);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener('change', sync);
+      else mq.removeListener?.(sync);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!refocus.current) return;
@@ -17,16 +31,18 @@ export function WorkbenchNav({ order, items, active, onSelect, onReorder }) {
   }, [order]);
 
   function row() {
+    if (!list.current || typeof getComputedStyle !== 'function') return compact;
     return getComputedStyle(list.current).flexDirection === 'row';
   }
 
   function move(id, to) {
+    const item = items[id];
     const from = order.indexOf(id);
-    if (to === from || to < 0 || to >= order.length) return;
+    if (!item || to === from || to < 0 || to >= order.length) return;
     const next = order.filter(value => value !== id);
     next.splice(to, 0, id);
     onReorder(next);
-    setAnnouncement(`${items[id].label}已移到第 ${to + 1} 位。`);
+    setAnnouncement(`${item.label}已移到第 ${to + 1} 位。`);
   }
 
   function pointerStart(event, id) {
@@ -34,13 +50,13 @@ export function WorkbenchNav({ order, items, active, onSelect, onReorder }) {
     draggedPointer.current = null;
     const horizontal = row();
     const coordinate = horizontal ? event.clientX : event.clientY;
-    const centers = Array.from(list.current.children, button => {
+    const centers = Array.from(list.current?.children ?? [], button => {
       const rect = button.getBoundingClientRect();
       return horizontal ? rect.x + rect.width / 2 : rect.y + rect.height / 2;
     });
     const from = order.indexOf(id);
     drag.current = { id, pointer: event.pointerId, coordinate, horizontal, from, to: from, centers };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
   }
 
   function pointerMove(event) {
@@ -63,8 +79,15 @@ export function WorkbenchNav({ order, items, active, onSelect, onReorder }) {
     drag.current = null;
     setPreview(null);
     if (!current.moved && !current.canceled) return;
-    // A release under pointer capture can still dispatch a click on the button.
-    draggedPointer.current = current.pointer;
+    // A release under pointer capture can still dispatch a click on the button;
+    // reset on the next tick so a canceled release outside the button never swallows the next normal click.
+    const pointerId = current.pointer;
+    draggedPointer.current = pointerId;
+    if (typeof setTimeout === 'function') {
+      setTimeout(() => {
+        if (draggedPointer.current === pointerId) draggedPointer.current = null;
+      }, 0);
+    }
     if (commit && !current.canceled) {
       if (current.to !== current.from && document.activeElement === event.currentTarget) refocus.current = event.currentTarget;
       move(current.id, current.to);
@@ -93,20 +116,25 @@ export function WorkbenchNav({ order, items, active, onSelect, onReorder }) {
     move(id, next);
   }
 
+  const shortcutHint = compact ? 'Alt + 左右方向键' : 'Alt + 上下方向键';
+  const ariaShortcuts = compact ? 'Alt+ArrowLeft Alt+ArrowRight' : 'Alt+ArrowUp Alt+ArrowDown';
+
   return (
     <nav className="uc-nav-rail" aria-label="校园工作台导航">
       <div className="uc-brand-mark" aria-hidden="true"><CampusCapIcon size={22} /></div>
-      <span id={hintId} className="uc-a11y-only">可拖动排序，或按 Alt 加方向键移动；第一项为默认页。</span>
+      <span id={hintId} className="uc-a11y-only">可拖动排序，或按 {shortcutHint} 移动；第一项为默认页。</span>
       <div ref={list} className="uc-nav-items">
         {order.map((id, index) => {
-          const { label, icon: Icon } = items[id];
+          const item = items[id];
+          if (!item) return null;
+          const { label, icon: Icon } = item;
           const drop = preview?.to === index && index !== preview.from;
           return (
             <button key={id} type="button" className="uc-nav-item"
               aria-current={id === active ? 'page' : undefined}
               aria-describedby={hintId}
-              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
-              title={`${label} · 拖动或按 Alt + 方向键排序`}
+              aria-keyshortcuts={ariaShortcuts}
+              title={`${label} · 拖动或按 ${shortcutHint} 排序`}
               data-dragging={preview?.from === index || undefined}
               data-drop={drop ? (index < preview.from ? 'before' : 'after') : undefined}
               onPointerDown={event => pointerStart(event, id)}

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { safeExternalUrl } from './api.mjs';
 import { CheckIcon, CloseIcon, ExternalLinkIcon, InfoIcon } from './icons.jsx';
 
@@ -32,6 +32,7 @@ export function MdIconButton({
   label,
   children,
   className = '',
+  buttonRef,
   ...props
 }) {
   const classes = [
@@ -41,6 +42,7 @@ export function MdIconButton({
   ].filter(Boolean).join(' ');
   return (
     <button
+      ref={buttonRef}
       type={type}
       className={classes}
       aria-label={label}
@@ -99,7 +101,7 @@ export function MdBadge({ tone = 'neutral', children, className = '' }) {
 
 export function MdStatusBanner({ tone = 'info', icon = null, action = null, children }) {
   return (
-    <div className={`uc-banner uc-banner--${tone}`} role="status">
+    <div className={`uc-banner uc-banner--${tone}`} role={tone === 'error' ? 'alert' : 'status'}>
       <div className="uc-banner-body">
         {icon ?? <InfoIcon size={16} />}
         <span>{children}</span>
@@ -109,9 +111,9 @@ export function MdStatusBanner({ tone = 'info', icon = null, action = null, chil
   );
 }
 
-export function SafeLink({ href, children, className = 'uc-link', showIcon = true, onClick }) {
+export function SafeLink({ href, children, className = 'uc-link', showIcon = true, onClick, ...props }) {
   const safe = safeExternalUrl(href);
-  if (!safe) return <span className={className}>{children}</span>;
+  if (!safe) return <span className={className} {...props}>{children}</span>;
   return (
     <a
       href={safe}
@@ -119,6 +121,7 @@ export function SafeLink({ href, children, className = 'uc-link', showIcon = tru
       rel="noopener noreferrer"
       className={className}
       onClick={onClick}
+      {...props}
     >
       <span>{children}</span>
       {showIcon ? <ExternalLinkIcon size={14} /> : null}
@@ -138,28 +141,65 @@ export function MdDialog({
   const dialogRef = useRef(null);
   const titleId = useId();
   const pressedOutsideRef = useRef(false);
+  const programmaticCloseRef = useRef(false);
+  const [rendered, setRendered] = useState(Boolean(open));
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return undefined;
+    }
+    if (!rendered) return undefined;
+    const timer = setTimeout(() => setRendered(false), 220);
+    return () => clearTimeout(timer);
+  }, [open, rendered]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog) return;
+    if (!dialog) return undefined;
     if (open) {
       if (!dialog.open) {
+        const hasOtherOpen = typeof document !== 'undefined'
+          && Array.from(document.querySelectorAll?.('dialog.uc-dialog[open]') ?? []).some((el) => el !== dialog);
+        if (hasOtherOpen) dialog.setAttribute?.('data-stacked', 'true');
+        else dialog.removeAttribute?.('data-stacked');
         try {
-          dialog.showModal();
+          dialog.showModal?.();
         } catch {
           /* ignore if already open or detached */
         }
       }
-    } else if (dialog.open) {
-      dialog.close();
+      const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+      const handle = raf(() => {
+        const target = dialog.querySelector?.('.uc-dialog-body [autofocus], .uc-dialog-footer [autofocus]')
+          ?? dialog.querySelector?.('.uc-dialog-body input:not([disabled]), .uc-dialog-body select:not([disabled]), .uc-dialog-body textarea:not([disabled])');
+        if (target && typeof target.focus === 'function') {
+          target.focus({ preventScroll: true });
+        }
+      });
+      return () => {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(handle);
+        else clearTimeout(handle);
+      };
     }
+    if (dialog.open) {
+      programmaticCloseRef.current = true;
+      dialog.close?.();
+    }
+    dialog.removeAttribute?.('data-stacked');
+    return undefined;
   }, [open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog) return;
+    if (!dialog) return undefined;
     const handleClose = () => {
       dialog.returnValue = '';
+      dialog.removeAttribute?.('data-stacked');
+      if (programmaticCloseRef.current) {
+        programmaticCloseRef.current = false;
+        return;
+      }
       onClose?.();
     };
     const handleCancel = (event) => {
@@ -167,8 +207,8 @@ export function MdDialog({
         event.preventDefault();
       }
     };
-    dialog.addEventListener('close', handleClose);
-    dialog.addEventListener('cancel', handleCancel);
+    dialog.addEventListener?.('close', handleClose);
+    dialog.addEventListener?.('cancel', handleCancel);
 
     // Fallback light-dismiss for browsers without native dialog closedby="any"
     const needsLightDismissFallback =
@@ -187,16 +227,16 @@ export function MdDialog({
       pressedOutsideRef.current = false;
     };
     if (needsLightDismissFallback) {
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('pointerup', onPointerUp);
+      dialog.addEventListener?.('pointerdown', onPointerDown);
+      dialog.addEventListener?.('pointerup', onPointerUp);
     }
 
     return () => {
-      dialog.removeEventListener('close', handleClose);
-      dialog.removeEventListener('cancel', handleCancel);
+      dialog.removeEventListener?.('close', handleClose);
+      dialog.removeEventListener?.('cancel', handleCancel);
       if (needsLightDismissFallback) {
-        dialog.removeEventListener('pointerdown', onPointerDown);
-        dialog.removeEventListener('pointerup', onPointerUp);
+        dialog.removeEventListener?.('pointerdown', onPointerDown);
+        dialog.removeEventListener?.('pointerup', onPointerUp);
       }
     };
   }, [onClose, closedBy]);
@@ -210,14 +250,16 @@ export function MdDialog({
     >
       <div className="uc-dialog-header">
         <h2 id={titleId} className="uc-dialog-title">{title}</h2>
-        <MdIconButton label="关闭" onClick={() => onClose?.()}>
-          <CloseIcon size={18} />
-        </MdIconButton>
+        {closedBy !== 'none' ? (
+          <MdIconButton label="关闭" onClick={() => onClose?.()}>
+            <CloseIcon size={18} />
+          </MdIconButton>
+        ) : null}
       </div>
       <div className="uc-dialog-body">
-        {open ? children : null}
+        {rendered ? children : null}
       </div>
-      {open && footer ? <div className="uc-dialog-footer">{footer}</div> : null}
+      {rendered && footer ? <div className="uc-dialog-footer">{footer}</div> : null}
     </dialog>
   );
 }
@@ -226,16 +268,27 @@ export function MdMenu({
   trigger,
   align = 'end',
   items,
-  label = '更多操作'
+  label
 }) {
   const [open, setOpen] = useState(false);
+  const [flipBlock, setFlipBlock] = useState(false);
+  const [flipInline, setFlipInline] = useState(false);
   const anchorRef = useRef(null);
   const menuRef = useRef(null);
   const triggerId = useId();
   const menuId = useId();
 
+  const restoreTriggerFocus = useCallback(() => {
+    const btn = anchorRef.current?.querySelector?.('button');
+    btn?.focus?.();
+  }, []);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setFlipBlock(false);
+      setFlipInline(false);
+      return undefined;
+    }
     const onPointerDown = (e) => {
       if (anchorRef.current && !anchorRef.current.contains(e.target)) {
         setOpen(false);
@@ -245,8 +298,7 @@ export function MdMenu({
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
-        const btn = anchorRef.current?.querySelector('button');
-        btn?.focus();
+        restoreTriggerFocus();
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -255,9 +307,28 @@ export function MdMenu({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, restoreTriggerFocus]);
+
+  useLayoutEffect(() => {
+    if (!open || !menuRef.current) return;
+    const menuEl = menuRef.current;
+    const firstItem = menuEl.querySelector?.('button:not(:disabled), a[href]');
+    firstItem?.focus?.({ preventScroll: true });
+    if (typeof window !== 'undefined' && typeof menuEl.getBoundingClientRect === 'function') {
+      const rect = menuEl.getBoundingClientRect();
+      if (rect.bottom > window.innerHeight - 8) setFlipBlock(true);
+      if (align === 'end' && rect.left < 8) setFlipInline(true);
+      else if (align === 'start' && rect.right > window.innerWidth - 8) setFlipInline(true);
+    }
+  }, [open, align]);
 
   const handleMenuKeyDown = (e) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      setOpen(false);
+      restoreTriggerFocus();
+      return;
+    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
     const buttons = Array.from(menuRef.current?.querySelectorAll('button:not(:disabled), a[href]') ?? []);
     if (!buttons.length) return;
@@ -271,6 +342,8 @@ export function MdMenu({
     buttons[next]?.focus();
   };
 
+  const resolvedStart = align === 'start' ? !flipInline : flipInline;
+
   return (
     <div className="uc-menu-anchor" ref={anchorRef}>
       {trigger({
@@ -278,16 +351,26 @@ export function MdMenu({
         'aria-haspopup': 'menu',
         'aria-expanded': open,
         'aria-controls': open ? menuId : undefined,
-        onClick: () => setOpen((v) => !v)
+        onClick: () => setOpen((v) => !v),
+        onKeyDown: (e) => {
+          if (e.key === 'ArrowDown' && !open) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }
       })}
       {open ? (
         <div
           id={menuId}
           ref={menuRef}
           role="menu"
-          aria-labelledby={triggerId}
-          aria-label={label}
-          className={`uc-menu-surface ${align === 'start' ? 'uc-menu-surface--start' : ''}`.trim()}
+          aria-labelledby={triggerId || undefined}
+          aria-label={!triggerId ? label : undefined}
+          className={[
+            'uc-menu-surface',
+            resolvedStart ? 'uc-menu-surface--start' : '',
+            flipBlock ? 'uc-menu-surface--top' : ''
+          ].filter(Boolean).join(' ')}
           onKeyDown={handleMenuKeyDown}
         >
           {items.map((item, idx) => {
@@ -311,11 +394,13 @@ export function MdMenu({
                 </a>
               );
             }
+            const isCheckbox = item.checked !== undefined;
             return (
               <button
                 key={item.key ?? item.label}
                 type="button"
-                role="menuitem"
+                role={isCheckbox ? 'menuitemcheckbox' : 'menuitem'}
+                aria-checked={isCheckbox ? Boolean(item.checked) : undefined}
                 disabled={item.disabled}
                 className="uc-menu-item"
                 onClick={() => {
@@ -323,7 +408,7 @@ export function MdMenu({
                   item.onSelect?.();
                 }}
               >
-                {item.checked !== undefined ? (
+                {isCheckbox ? (
                   <span style={{ width: 16, display: 'inline-grid', placeItems: 'center' }}>
                     {item.checked ? <CheckIcon size={15} /> : null}
                   </span>
@@ -339,31 +424,60 @@ export function MdMenu({
 }
 
 export function MdSnackbar({ snackbar, onDismiss }) {
-  if (!snackbar) return null;
+  const hostRef = useRef(null);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    if (snackbar) {
+      el.setAttribute?.('data-open', 'true');
+      try {
+        if (!el.matches?.(':popover-open')) el.showPopover?.();
+      } catch {
+        /* fallback uses fixed positioning & data-open */
+      }
+    } else {
+      el.removeAttribute?.('data-open');
+      try {
+        if (el.matches?.(':popover-open')) el.hidePopover?.();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [snackbar]);
+
   return (
-    <div className="uc-snackbar-host" role="status" aria-live="polite">
-      <div className="uc-snackbar">
-        <span>{snackbar.message}</span>
-        {snackbar.actionLabel ? (
-          <button
-            type="button"
-            className="uc-snackbar-action"
-            onClick={() => {
-              snackbar.onAction?.();
-              onDismiss?.();
-            }}
+    <div
+      ref={hostRef}
+      className="uc-snackbar-host"
+      role="status"
+      aria-live="polite"
+      {...({ popover: 'manual' })}
+    >
+      {snackbar ? (
+        <div className="uc-snackbar">
+          <span>{snackbar.message}</span>
+          {snackbar.actionLabel ? (
+            <button
+              type="button"
+              className="uc-snackbar-action"
+              onClick={() => {
+                snackbar.onAction?.();
+                onDismiss?.();
+              }}
+            >
+              {snackbar.actionLabel}
+            </button>
+          ) : null}
+          <MdIconButton
+            label="关闭提示"
+            onClick={onDismiss}
+            style={{ color: 'inherit', width: 28, height: 28 }}
           >
-            {snackbar.actionLabel}
-          </button>
-        ) : null}
-        <MdIconButton
-          label="关闭提示"
-          onClick={onDismiss}
-          style={{ color: 'inherit', width: 28, height: 28 }}
-        >
-          <CloseIcon size={15} />
-        </MdIconButton>
-      </div>
+            <CloseIcon size={15} />
+          </MdIconButton>
+        </div>
+      ) : null}
     </div>
   );
 }
