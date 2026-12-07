@@ -10,3 +10,4 @@
 
 - README 保留功能展示、安装入口和六张图（三行两列）；展示数据用合成样例或先脱敏。临时产物放本次专用 `.work/` 子目录，验收后清理。
 - 本机更新不等于推送、建 Release 或发 npm；发布只在明确要求时进行。发布包和 Release 不附校验文件。npm 发布配置见 [工作流](../.github/workflows/publish-npm.yml)。
+- 多人协作的认领与署名按 [贡献记录](contributors.md) 执行。
