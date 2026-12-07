@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   campusApi,
   DAY_MS,
-  INTERESTS_STORAGE_KEY,
+  readStoredInterests,
   safeExternalUrl,
   shClock,
   shIsoDate,
   SNACKBAR_DURATION_MS,
   subscribeAgendaRefresh,
-  triggerAgendaRefresh
+  triggerAgendaRefresh,
+  writeStoredInterests
 } from './api.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
 import {
@@ -64,23 +65,6 @@ const CONTENT_TYPE_LABELS = Object.freeze({
 });
 
 const SOURCE_GROUP_ORDER = ['校级部门', '二级学院', '其他'];
-
-function readStoredInterests() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(INTERESTS_STORAGE_KEY) || '[]');
-    return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string' && x.trim()) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeStoredInterests(next) {
-  try {
-    localStorage.setItem(INTERESTS_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    /* ignore storage failures */
-  }
-}
 
 function deadlineBadgeText(deadline, expired) {
   if (!deadline) return null;
@@ -382,6 +366,8 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
   const listSeqRef = useRef(0);
   const listCtrlRef = useRef(null);
   const syncCtrlRef = useRef(null);
+  const pendingSearchRecordRef = useRef(false);
+  const [searchNonce, setSearchNonce] = useState(0);
 
   const buildQuery = useCallback((overrides = {}) => {
     const query = {
@@ -408,10 +394,12 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
     listCtrlRef.current?.abort();
     const controller = new AbortController();
     listCtrlRef.current = controller;
+    const recordSearch = overrides.recordSearch ?? pendingSearchRecordRef.current;
+    pendingSearchRecordRef.current = false;
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await campusApi('notifai-list', buildQuery(overrides), controller.signal);
+      const data = await campusApi('notifai-list', buildQuery({ ...overrides, recordSearch }), controller.signal);
       if (controller.signal.aborted || seq !== listSeqRef.current) return;
       setListData(data);
       if (Number.isInteger(data?.page) && data.page >= 1 && data.page !== (overrides.page ?? page)) {
@@ -464,8 +452,8 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
   }, []);
 
   useEffect(() => {
-    void loadList({ recordSearch: false });
-  }, [loadList, accountVersion]);
+    void loadList();
+  }, [loadList, accountVersion, searchNonce]);
 
   useEffect(() => {
     void runSync(false);
@@ -485,9 +473,12 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
   const handleSearchSubmit = (e) => {
     e.preventDefault();
     const cleaned = keywordInput.trim();
+    pendingSearchRecordRef.current = Boolean(cleaned);
     setKeyword(cleaned);
     setPage(1);
-    void loadList({ keyword: cleaned, page: 1, recordSearch: Boolean(cleaned) });
+    if (cleaned === keyword && page === 1) {
+      setSearchNonce((n) => n + 1);
+    }
   };
 
   const handleClearSearch = () => {

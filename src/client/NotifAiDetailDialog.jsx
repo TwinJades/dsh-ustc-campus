@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { campusApi, safeExternalUrl } from './api.mjs';
 import { BookmarkIcon, DownloadIcon, RefreshIcon, TaskCheckIcon } from './icons.jsx';
 import { SafeMarkdown } from './SafeMarkdown.jsx';
@@ -23,27 +23,49 @@ export function NotifAiDetailDialog({
   const [loading, setLoading] = useState(false);
   const [upstreamError, setUpstreamError] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
+  const loadedIdRef = useRef(null);
+  const noticeId = notice?.id ?? null;
 
   useEffect(() => {
-    if (!open || !notice?.id) {
+    if (!open || !notice) {
       setDetail(null);
       setLoading(false);
       setUpstreamError('');
-      return undefined;
+      setReloadNonce(0);
+      loadedIdRef.current = null;
+      return;
     }
-    setDetail(notice);
+    if (loadedIdRef.current && loadedIdRef.current !== notice.id) {
+      loadedIdRef.current = null;
+      setReloadNonce(0);
+    }
+    setDetail((prev) => (prev?.id === notice.id
+      ? {
+        ...prev,
+        ...notice,
+        contentLoaded: Boolean(prev.contentLoaded || notice.contentLoaded),
+        cleanContent: notice.cleanContent ?? prev.cleanContent
+      }
+      : notice));
+  }, [open, notice]);
+
+  useEffect(() => {
+    if (!open || !noticeId) return undefined;
     setUpstreamError('');
-    if (notice.contentLoaded || notice.upstreamMissing) {
+    if (notice?.upstreamMissing || (reloadNonce === 0 && (notice?.contentLoaded || loadedIdRef.current === noticeId))) {
       setLoading(false);
       return undefined;
     }
 
     const controller = new AbortController();
     setLoading(true);
-    campusApi('notifai-detail', { id: notice.id, ...(reloadNonce > 0 ? { refresh: true } : {}) }, controller.signal)
+    campusApi('notifai-detail', { id: noticeId, ...(reloadNonce > 0 ? { refresh: true } : {}) }, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        if (res?.item) setDetail(res.item);
+        if (res?.item) {
+          if (res.item.contentLoaded) loadedIdRef.current = noticeId;
+          setDetail(res.item);
+        }
         if (res?.upstreamError) setUpstreamError(res.upstreamError);
       })
       .catch((err) => {
@@ -55,7 +77,7 @@ export function NotifAiDetailDialog({
       });
 
     return () => controller.abort();
-  }, [open, notice, reloadNonce]);
+  }, [open, noticeId, notice?.contentLoaded, notice?.upstreamMissing, reloadNonce]);
 
   const item = detail ?? notice;
   const officialHref = safeExternalUrl(item?.originUrl);

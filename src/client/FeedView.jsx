@@ -2,11 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   campusApi,
   FEED_CATEGORY_LABELS,
-  INTERESTS_STORAGE_KEY,
+  readStoredInterests,
   shClock,
   shIsoDate,
   SNACKBAR_DURATION_MS,
-  triggerAgendaRefresh
+  triggerAgendaRefresh,
+  writeStoredInterests
 } from './api.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
 import {
@@ -105,23 +106,6 @@ function buildPageNumbers(current, total) {
     result.push(sorted[i]);
   }
   return result;
-}
-
-function readStoredInterests() {
-  try {
-    const raw = localStorage.getItem(INTERESTS_STORAGE_KEY) ?? '';
-    return raw.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-function writeStoredInterests(list) {
-  try {
-    localStorage.setItem(INTERESTS_STORAGE_KEY, list.join('，'));
-  } catch {
-    /* storage unavailable */
-  }
 }
 
 export function FeedView({ active, accountVersion, onShowSnackbar }) {

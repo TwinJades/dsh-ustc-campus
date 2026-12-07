@@ -9,10 +9,13 @@ import { build } from 'esbuild';
 import { material } from '../src/material.mjs';
 import {
   formatWeekRange,
+  INTERESTS_STORAGE_KEY,
   isWeekendIso,
   mondayOf,
+  readStoredInterests,
   safeExternalUrl,
-  shIsoDate
+  shIsoDate,
+  writeStoredInterests
 } from '../src/client/api.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -268,6 +271,23 @@ test('date & url helpers format Asia/Shanghai dates and sanitize external URLs',
   assert.equal(safeExternalUrl('https://jw.ustc.edu.cn/for-std/course-table'), 'https://jw.ustc.edu.cn/for-std/course-table');
   assert.equal(safeExternalUrl('javascript:alert(1)'), null);
   assert.equal(safeExternalUrl('https://user:pass@example.com/'), null);
+
+  const mem = new Map();
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); }
+  };
+  try {
+    mem.set(INTERESTS_STORAGE_KEY, 'Linux，人工智能、物理');
+    assert.deepEqual(readStoredInterests(), ['Linux', '人工智能', '物理']);
+    writeStoredInterests(['大模型', ' 量子 ']);
+    assert.equal(mem.get(INTERESTS_STORAGE_KEY), JSON.stringify(['大模型', '量子']));
+    assert.deepEqual(readStoredInterests(), ['大模型', '量子']);
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
 });
 
 function createHookRunner() {
@@ -472,6 +492,22 @@ test('NotifAiDetailDialog handles cached content, on-demand fetch, and upstreamM
   });
   assert.ok(runner.textOf(tree).includes('请按时选课。'));
   assert.ok(runner.textOf(tree).includes('附件.pdf'));
+
+  // 1b. Updating bookmark prop on same notice preserves loaded cleanContent without refetching
+  tree = runner.render(NotifAiDetailDialog, {
+    open: true,
+    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, bookmarked: true, upstreamMissing: false },
+    onClose() {}
+  });
+  await runner.flushEffects();
+  tree = runner.render(NotifAiDetailDialog, {
+    open: true,
+    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, bookmarked: true, upstreamMissing: false },
+    onClose() {}
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(runner.textOf(tree).includes('请按时选课。'));
+  assert.ok(runner.textOf(tree).includes('已收藏'));
 
   // 2. upstreamMissing && !contentLoaded
   calls.length = 0;

@@ -37,6 +37,38 @@ export function saveNavOrder(order) {
 }
 export const INTERESTS_STORAGE_KEY = 'ustc-campus.interests';
 
+/**
+ * Read saved interest tags from localStorage, accepting both JSON arrays and
+ * legacy comma-delimited strings so FeedView and NotifAiView stay compatible.
+ */
+export function readStoredInterests() {
+  try {
+    const raw = localStorage.getItem(INTERESTS_STORAGE_KEY);
+    if (!raw) return [];
+    if (raw.trimStart().startsWith('[')) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
+      }
+    }
+    return raw.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** Persist interest tags as a normalized JSON array shared by FeedView and NotifAiView. */
+export function writeStoredInterests(list) {
+  try {
+    const next = Array.isArray(list)
+      ? list.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean)
+      : [];
+    localStorage.setItem(INTERESTS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export const KIND_LABELS = Object.freeze({
   course: '课程',
   exam: '考试',
