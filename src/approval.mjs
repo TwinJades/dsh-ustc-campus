@@ -13,7 +13,9 @@ export function conversationApproval(ctx, exec) {
     const {agent}=exec;
     const service=ctx.get('userQuestions');
     if(!agent || !service) return 'unavailable';
-    const readOnly=()=>ctx.get('sandboxPolicy')?.resolve({session:agent.session})?.mode==='read-only';
+    // DSH's workspace mode is not the user's decision on one school action.
+    const requiresWritableWorkspace = operation !== 'youth_enroll' && operation !== 'youth_cancel';
+    const readOnly=()=>requiresWritableWorkspace && ctx.get('sandboxPolicy')?.resolve({session:agent.session})?.mode==='read-only';
     if(readOnly()) return 'read_only';
     const lifetime=AbortSignal.any([signal,AbortSignal.timeout(90_000)]);
     if(lifetime.aborted) return 'unavailable';

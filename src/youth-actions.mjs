@@ -5,12 +5,22 @@
  * contract as `library-booking.mjs`:
  *   1. `prepareEnroll` / `prepareCancel` verify upstream eligibility and freeze
  *      a single plan with a SHA-256 digest bound to the preparing context.
- *   2. `confirm` displays the frozen details in the main conversation via
- *      `approve(operation, details, signal)` and sends at most ONE POST.
+ *   2. `confirm` either displays the frozen details in the main conversation via
+ *      `approve(operation, details, signal)` (chat channel) or requires the
+ *      *desktop* channel to echo the frozen `digest` it rendered (desktop
+ *      channel). Both send at most ONE POST.
  *   3. After POST, read-only verification checks both `scParticipateItem/list`
  *      and `scItem/queryById` (retrying only the read-only check when the
  *      upstream async queue is still settling).
  *   4. `status` is strictly read-only and never re-sends a POST.
+ *
+ * Every plan is bound to the channel that prepared it. A plan prepared for the
+ * desktop UI can only be confirmed from the desktop route with the digest the
+ * screen rendered; a chat draft cannot be confirmed from the renderer and a
+ * desktop draft cannot be confirmed from the conversation. While a plan for the
+ * same action, item and channel is still pending (ready, executing or
+ * uncertain), preparing that action again returns the existing plan instead of
+ * creating a second one that could issue another upstream POST.
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -36,6 +46,8 @@ const MAX_PLANS = 32;
 const DEFAULT_VERIFY_ATTEMPTS = 2;
 const DEFAULT_VERIFY_DELAY_MS = 300;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHANNELS = new Set(['chat', 'desktop']);
+const UNSETTLED_STATES = new Set(['ready', 'executing', 'uncertain']);
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -166,6 +178,8 @@ export function createYouthActions({
       state: plan.state,
       planId: plan.planId,
       action: plan.content.action,
+      channel: plan.channel,
+      digest: plan.digest,
       requestSent: plan.requestSent,
       accepted: plan.accepted,
       ...(plan.verifiedAt != null ? { verifiedAt: plan.verifiedAt } : {}),
@@ -181,6 +195,18 @@ export function createYouthActions({
       untrustedContent: true,
       ...extra
     };
+  }
+
+  // While an earlier plan for the same action, item and channel is ready,
+  // executing or still uncertain, preparing the same action again must reuse
+  // it: a second plan could otherwise send a second upstream POST for a
+  // request the first one may already have accepted.
+  function findUnsettled(action, itemId, channel) {
+    for (const plan of plans.values()) {
+      if (plan.content.action === action && plan.content.itemId === itemId
+        && plan.channel === channel && UNSETTLED_STATES.has(plan.state)) return plan;
+    }
+    return null;
   }
 
   async function runWithContext(fn) {
@@ -232,13 +258,18 @@ export function createYouthActions({
     return { ok: true };
   }
 
-  async function prepareEnroll({ itemId } = {}) {
+  async function prepareEnroll({ itemId, channel = 'chat' } = {}) {
     pruneExpired();
     const epoch = generation;
     const id = cleanId(itemId);
     if (!id) {
       return { state: 'invalid', message: '请提供有效的二课活动 ID。', untrustedContent: true };
     }
+    if (!CHANNELS.has(channel)) {
+      return { state: 'invalid', message: '未知的二课操作来源。', untrustedContent: true };
+    }
+    const pending = findUnsettled('enroll', id, channel);
+    if (pending) return view(pending);
 
     const res = await runWithContext(async (context) => {
       const opts = { now, requestTimeoutMs };
@@ -273,32 +304,45 @@ export function createYouthActions({
     if (!content.title) {
       return { state: 'failure', message: '活动标题缺失，无法准备报名计划。', untrustedContent: true };
     }
+    const latest = findUnsettled('enroll', id, channel);
+    if (latest) return view(latest);
+    const plan = createPlan(content, res.context, channel);
+    plan.message = '二课报名计划已准备，尚未提交。请核对活动信息后确认提交。';
+    plans.set(plan.planId, plan);
+    return view(plan);
+  }
+
+  function createPlan(content, owner, channel) {
     const t = clockMs();
-    const plan = {
+    return {
       planId: randomUUID(),
       state: 'ready',
       content,
       digest: digestOf(content),
-      owner: res.context,
+      channel,
+      owner,
       requestSent: false,
       accepted: null,
       preparedAt: new Date(t).toISOString(),
       expiresAt: t + PLAN_TTL_MS,
       busy: false,
       reason: null,
-      message: '二课报名计划已准备，尚未提交。请在本对话确认后执行报名。'
+      message: ''
     };
-    plans.set(plan.planId, plan);
-    return view(plan);
   }
 
-  async function prepareCancel({ itemId } = {}) {
+  async function prepareCancel({ itemId, channel = 'chat' } = {}) {
     pruneExpired();
     const epoch = generation;
     const id = cleanId(itemId);
     if (!id) {
       return { state: 'invalid', message: '请提供有效的二课活动 ID。', untrustedContent: true };
     }
+    if (!CHANNELS.has(channel)) {
+      return { state: 'invalid', message: '未知的二课操作来源。', untrustedContent: true };
+    }
+    const pending = findUnsettled('cancel', id, channel);
+    if (pending) return view(pending);
 
     const res = await runWithContext(async (context) => {
       const opts = { now, requestTimeoutMs };
@@ -336,21 +380,10 @@ export function createYouthActions({
     }
 
     const content = summarizePlanContent('cancel', id, res.detail);
-    const t = clockMs();
-    const plan = {
-      planId: randomUUID(),
-      state: 'ready',
-      content,
-      digest: digestOf(content),
-      owner: res.context,
-      requestSent: false,
-      accepted: null,
-      preparedAt: new Date(t).toISOString(),
-      expiresAt: t + PLAN_TTL_MS,
-      busy: false,
-      reason: null,
-      message: '二课取消报名计划已准备，尚未提交。请在本对话确认后执行取消。'
-    };
+    const latest = findUnsettled('cancel', id, channel);
+    if (latest) return view(latest);
+    const plan = createPlan(content, res.context, channel);
+    plan.message = '二课取消报名计划已准备，尚未提交。请核对活动信息后确认提交。';
     plans.set(plan.planId, plan);
     return view(plan);
   }
@@ -368,7 +401,7 @@ export function createYouthActions({
     return { kind: 'uncertain' };
   }
 
-  async function confirm({ planId } = {}, approve, signal) {
+  async function confirm({ planId, digest, channel } = {}, approve, signal) {
     pruneExpired();
     if (typeof planId !== 'string' || !UUID_PATTERN.test(planId)) {
       return { state: 'invalid', message: '请提供有效的二课操作计划编号。', untrustedContent: true };
@@ -377,8 +410,14 @@ export function createYouthActions({
     if (!plan) {
       return { state: 'not_found', planId, message: '找不到此二课操作计划，或计划已过期，请重新准备。', untrustedContent: true };
     }
+    const target = channel === undefined ? 'chat' : channel;
+    if (target !== plan.channel) {
+      return { state: 'channel_mismatch', planId, action: plan.content.action, requestSent: plan.requestSent,
+        message: '此二课操作计划不属于当前确认页面，没有提交。请在准备它的页面重新准备并确认。', untrustedContent: true };
+    }
     if (plan.busy) {
-      return { state: 'busy', planId, message: '此二课请求正在处理中，请等待当前操作结束。', untrustedContent: true };
+      return { state: 'busy', planId, action: plan.content.action, requestSent: plan.requestSent,
+        message: '此二课请求正在处理中，请等待当前操作结束。', untrustedContent: true };
     }
     if (plan.state !== 'ready') {
       return view(plan);
@@ -388,14 +427,28 @@ export function createYouthActions({
       plan.message = '二课操作计划已过期，请重新准备。';
       return view(plan);
     }
-    if (typeof approve !== 'function') {
+    if (target === 'desktop') {
+      // The renderer proves it displayed this exact frozen plan by echoing its
+      // digest; a conversation draft or a different plan can never match it.
+      if (typeof digest !== 'string' || digest !== plan.digest) {
+        return { state: 'authorization_required', planId, action: plan.content.action, requestSent: false,
+          message: '确认内容与准备的二课计划不一致，没有提交。', untrustedContent: true };
+      }
+    } else if (typeof approve !== 'function') {
       return { state: 'authorization_required', planId, message: '需要在对话中明确确认后才能提交。', untrustedContent: true };
     }
 
+    for (const other of plans.values()) {
+      if (other !== plan && other.content.itemId === plan.content.itemId
+        && (other.busy || other.state === 'executing' || other.state === 'uncertain')) {
+        return { state: 'state_changed', planId, action: plan.content.action, requestSent: false,
+          message: '该活动已有另一笔操作处理中或待核实。请先在发起操作的页面核对结果。', untrustedContent: true };
+      }
+    }
     plan.busy = true;
     try {
-      const opKey = plan.content.action === 'enroll' ? 'youth_enroll' : 'youth_cancel';
-      const decision = await approve(opKey, formatApprovalDetails(plan), signal);
+      const decision = target === 'desktop' ? 'approved'
+        : await approve(plan.content.action === 'enroll' ? 'youth_enroll' : 'youth_cancel', formatApprovalDetails(plan), signal);
       if (signal?.aborted) {
         return { state: 'expired', planId, requestSent: false, message: '确认已失效，没有提交。', untrustedContent: true };
       }

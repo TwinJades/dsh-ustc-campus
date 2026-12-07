@@ -1,4 +1,4 @@
-.work/
+/temp/
 node_modules/
 dist/
 delivery/

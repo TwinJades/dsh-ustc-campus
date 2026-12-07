@@ -30,6 +30,7 @@
  */
 
 import { createCipheriv } from 'node:crypto';
+import { load } from 'cheerio';
 import { shanghaiEpoch } from './public-fetch.mjs';
 import { mapLimited } from './concurrency.mjs';
 
@@ -41,6 +42,7 @@ const API_BASE = `${YOUTH_ORIGIN}/login/wisdom-group-learning-bg/`;
 const CAS_ENTRY_URL = 'https://passport.ustc.edu.cn/login';
 const CAS_HOSTS = new Set(['passport.ustc.edu.cn', 'id.ustc.edu.cn']);
 const YOUTH_HOST = 'young.ustc.edu.cn';
+const ACTIVITY_IMAGE_PATH = /^\/login\/group\d+\/M\d{2}\/(?:[\da-f]{2}\/){2}[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|gif|avif)$/i;
 const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
 const MAX_REDIRECT_HOPS = 8;
 const MAX_BODY_CHARS = 2_000_000;
@@ -49,6 +51,7 @@ const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 20;
 const MAX_DETAIL_CHECKS = 24;
 const DETAIL_TIMEOUT_MS = 2_000;
+const MAX_DESCRIPTION_CHARS = 16_000;
 const DEFAULT_MAX_TOTAL = 2_000;
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_TICKET_CHARS = 512;
@@ -108,6 +111,31 @@ function cleanText(value, max) {
   const last = cut.charCodeAt(cut.length - 1);
   if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
   return cut.trim();
+}
+
+function activityDescription(raw) {
+  for (const value of [raw.conceive, raw.itemIntro, raw.remark]) {
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const $ = load(value, {}, false);
+    $('script, style, template, noscript, iframe, object, svg, [hidden]').remove();
+    $('br').replaceWith('\n');
+    $('p, div, section, article, h1, h2, h3, h4, h5, h6, blockquote, li, tr').before('\n').after('\n');
+    $('td, th').after(' ');
+    const text = $.root().text().split(/\r?\n/).map(line => cleanText(line, MAX_BODY_CHARS)).filter(Boolean).join('\n');
+    if (text) return { summary: text.slice(0, MAX_DESCRIPTION_CHARS).replace(/[\uD800-\uDBFF]$/, ''), ...(text.length > MAX_DESCRIPTION_CHARS && { summaryTruncated: true }) };
+  }
+  return { summary: null };
+}
+
+function activityImageUrl(value) {
+  if (typeof value !== 'string' || value.length > 512 || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim(), `${YOUTH_ORIGIN}/login/`);
+    if (url.origin === YOUTH_ORIGIN && !url.username && !url.password && !url.search && !url.hash && ACTIVITY_IMAGE_PATH.test(url.pathname)) {
+      return url.href;
+    }
+  } catch { /* Missing or invalid image reference. */ }
+  return null;
 }
 
 function cleanId(value) {
@@ -873,7 +901,7 @@ function deriveCheckInInfo(record) {
       ? `需要现场${signInRequired && signOutRequired ? '签到与签退' : signInRequired ? '签到' : '签退'}；请本人前往活动现场并在青春科大官方「已参与项目」页面完成。`
       : '请按活动说明参加并在青春科大官方页面核对考勤与学时状态。';
   return {
-    participationMode: isOnline ? 'online' : 'offline',
+    participationMode: isOnline ? 'online' : String(record?.form) === '0' ? 'offline' : null,
     signInRequired,
     signOutRequired,
     checkInNote
@@ -1062,9 +1090,17 @@ export async function getYouthActivityDetail({
   return {
     state: 'ok',
     ...base,
-    summary: cleanText(raw.conceive ?? raw.itemIntro ?? raw.remark, 600) || null,
+    ...activityDescription(raw),
+    imageUrl: activityImageUrl(raw.pic),
     ...cancelPolicy,
     ...checkIn,
+    activityForm: cleanText(raw.formName, 80) || null,
+    activityLevel: cleanText(raw.itemLevelName, 80) || null,
+    tags: cleanText(raw.lableNames, 300) || null,
+    sponsor: cleanText(raw.sponsorNames, 200) || null,
+    externalSponsor: cleanText(raw.ewSponsor, 200) || null,
+    coOrganizer: cleanText(raw.organizerNames, 200) || null,
+    registrationAudience: ({ '0': '全校师生', '1': '指定范围', '2': '组织方内部' })[String(raw.applyRange)] ?? null,
     ...(base.isSeries ? { children } : {}),
     untrustedContent: true
   };

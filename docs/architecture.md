@@ -32,7 +32,7 @@
 ## 对话工具与确认
 
 1. [mcp.mjs](../src/mcp.mjs) 注册 stdio 工具；[mcp-host.mjs](../src/mcp-host.mjs) 通过本地 IPC 将明确列出的操作交给 Host。MCP 子进程的公开数据目录与 Host 分开，不访问学校浏览器或 Windows 凭据。不要把登录凭据、Cookie 或原始上游响应送进工具结果。
-2. 查询和本地日程修改直接执行；西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起 DSH 主对话确认。**Blackboard 有两条路径**：用户明确指定完整本机路径时走 `bb_submit_assignment`；手动选附件时先准备、在校园页核对并冻结附件，再用 `campus_submit_bb` 确认提交。
+2. 对话中的西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起主对话确认。校园页二课入口复用同一套资格校验与结果核对，但在自己的确认界面提交，不接收对话草稿。**Blackboard 有两条路径**：用户明确指定完整本机路径时走 `bb_submit_assignment`；手动选附件时先准备、在校园页核对并冻结附件，再用 `campus_submit_bb` 确认提交。
 3. 写入结果应区分已核实、待核实和未提交；保留官方复查入口或可定位的本地深链。待核实时查状态，不自动重发写请求。校方写入、核实和本地同步是不同步骤。
 4. 改工具名、参数、结果或注册条件时，沿 `mcp.mjs` → `mcp-host.mjs` → `host.mjs` 查调用链；有原生确认的再查 `tools.mjs`，有对话卡的再查 `client.mjs` 和 `ToolCards.jsx`。用 `mcp.test.mjs` 验证 stdio 行为，再按业务补测；改卡片时加 `client-v2.test.mjs` 和实际桌面验收。
 
@@ -57,8 +57,10 @@
 | --- | --- | --- |
 | 教务课表、考试、成绩、培养方案 | [school.mjs](../src/school.mjs)、[exams.mjs](../src/exams.mjs)、[grades.mjs](../src/grades.mjs)、[training-plan.mjs](../src/training-plan.mjs)。培养方案由 [TrainingPlanDialog.jsx](../src/client/TrainingPlanDialog.jsx) 调 Host，不注册 MCP 工具 | `school.test.mjs`、`exams.test.mjs`、`grades.test.mjs`、`training-plan.test.mjs`；同步变化加 `owner-cache.test.mjs` |
 | Blackboard | [bb.mjs](../src/bb.mjs) 读课程、作业和提交状态；[bb-actions.mjs](../src/bb-actions.mjs) 管提交；[bb-todos.mjs](../src/bb-todos.mjs) 管本地勾销状态 | `bb.test.mjs`、`owner-cache.test.mjs`；周历截止点加 `week-layout.test.mjs` |
-| 青春科大 | [youth.mjs](../src/youth.mjs) 读活动、人数和学时，[youth-actions.mjs](../src/youth-actions.mjs) 管报名和取消；资讯及周历同步经过 [account-data.mjs](../src/account-data.mjs) | `youth.test.mjs`；同步加 `owner-cache.test.mjs`、`automatic-activities.test.mjs` |
+| 青春科大 | [YouthActivities.jsx](../src/client/YouthActivities.jsx) 管列表与学时，[YouthDetailDialog.jsx](../src/client/YouthDetailDialog.jsx) 管场次和确认；[youth.mjs](../src/youth.mjs) 读取校方数据，[youth-actions.mjs](../src/youth-actions.mjs) 管报名或取消；[account-data.mjs](../src/account-data.mjs) 同步资讯和周历 | `youth.test.mjs`、`mcp.test.mjs`；同步加 `owner-cache.test.mjs`、`automatic-activities.test.mjs` |
 | 西区／高新图书馆 | 西区 [library-spaces.mjs](../src/library-spaces.mjs) 查空间，[library-booking.mjs](../src/library-booking.mjs) 管预约；高新 [hs-library.mjs](../src/hs-library.mjs) 管查询、预约与取消 | `library-spaces.test.mjs`、`library-booking.test.mjs`、`hs-library.test.mjs`；预约同步加 `owner-cache.test.mjs` |
 | 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 排序，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
 | 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
 | 校园班车 | [campus-transit.mjs](../src/campus-transit.mjs) 解析时刻表、节假日与换乘 | `campus-transit.test.mjs`；工具输出变化加 `mcp.test.mjs` |
+
+校方接口的公开研究入口：教务考试可对照 [pyustc 的 EAMS 实现](https://github.com/USTC-XeF2/pyustc/tree/62c02d8) 和 [Life-USTC 客户端](https://github.com/Life-USTC/client-core/tree/00b699f)；成绩和西区研讨室可对照 [ustc-school-mcp](https://github.com/CPZIOO4/ustc-school-mcp/tree/6c4268d)。青春科大 `queryById` 是取详情的数据接口，不是可在浏览器打开的官方活动页；官网直链需在登录态从不同场次验证，不用门户首页替代。

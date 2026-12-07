@@ -204,6 +204,49 @@ export function apply(ctx) {
     return result;
   }
 
+  async function readYouthList(data) {
+    const epoch = accountEpoch;
+    const result = await youth.listActivities({
+      mode: data.mode, keyword: data.keyword, page: data.page, pageSize: data.pageSize
+    });
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
+    return result;
+  }
+
+  async function readYouthCredits(data) {
+    const epoch = accountEpoch;
+    const result = await youth.readCredits({ page: data.page, pageSize: data.pageSize });
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
+    return result;
+  }
+
+  async function prepareYouthAction(data) {
+    const epoch = accountEpoch;
+    const { action, itemId } = data ?? {};
+    const prepare = action === 'enroll' ? youthActions.prepareEnroll : action === 'cancel' ? youthActions.prepareCancel : null;
+    if (!prepare) throw new CampusInputError('请选择报名或取消报名。');
+    const result = await prepare({ itemId, channel: 'desktop' });
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，请重新准备。');
+    return result;
+  }
+
+  async function readYouthActionStatus({ planId }) {
+    const epoch = accountEpoch;
+    const result = await refreshOnVerified(youthActions.status({ planId }), verifiedYouth);
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，请重新查询。');
+    return result;
+  }
+
+  async function confirmYouthAction({ planId, digest }) {
+    const epoch = accountEpoch;
+    const result = await refreshOnVerified(
+      youthActions.confirm({ planId, digest, channel: 'desktop' }, undefined, accountSignal.signal),
+      verifiedYouth
+    );
+    if (epoch !== accountEpoch) throw new CampusInputError('学校账号已切换，无法继续核对此计划。');
+    return result;
+  }
+
   async function verifiedBb(operation) {
     const epoch = accountEpoch;
     const result = await operation;
@@ -274,6 +317,11 @@ export function apply(ctx) {
     if(op==='library-booking-reservations') return reservations(data);
     if(op==='library-booking-unresolved') return readBooking(libraryBooking.unresolved);
     if(op==='youth-detail') return readYouthDetail(data);
+    if(op==='youth-list') return readYouthList(data);
+    if(op==='youth-credits') return readYouthCredits(data);
+    if(op==='youth-prepare') return prepareYouthAction(data);
+    if(op==='youth-status') return readYouthActionStatus(data);
+    if(op==='youth-confirm') return confirmYouthAction(data);
     if(op==='feed') return queryFeed({ ...data, searchChannel: 'feed' });
     if(op==='refresh') {
       await refreshFeed({ force: data.force === true });

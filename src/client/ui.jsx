@@ -9,6 +9,7 @@ export function MdButton({
   icon = null,
   children,
   className = '',
+  buttonRef,
   ...props
 }) {
   const classes = [
@@ -18,7 +19,7 @@ export function MdButton({
     className
   ].filter(Boolean).join(' ');
   return (
-    <button type={type} className={classes} {...props}>
+    <button ref={buttonRef} type={type} className={classes} {...props}>
       {icon}
       {children}
     </button>

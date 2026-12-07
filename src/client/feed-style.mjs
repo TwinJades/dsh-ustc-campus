@@ -1,7 +1,6 @@
 // Feed-only refinements appended after the shared Material 3 stylesheet.
-// The search field paints one rounded ring on its container; the clear button
-// keeps its own ring when reached by keyboard, and the youth detail rows stay
-// read-only list items.
+// The search field paints one rounded ring on its container; keyboard focus
+// on the clear button keeps an independent ring.
 export const feedStyles = `
 .uc-workbench .uc-search-bar input:focus,
 .uc-workbench .uc-search-bar input:focus-visible,
@@ -26,7 +25,7 @@ export const feedStyles = `
   margin: 0;
   border: 0;
   background: transparent;
-  color: var(--md-sys-color-on-surface);
+  color: var(--md-sys-color-primary);
   font: inherit;
   font-weight: inherit;
   text-align: start;
@@ -36,7 +35,6 @@ export const feedStyles = `
 }
 
 .uc-feed-title-btn:hover {
-  color: var(--md-sys-color-primary);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -45,13 +43,16 @@ export const feedStyles = `
   margin: 0;
   font-size: var(--md-sys-typescale-body-medium-size);
   line-height: 1.55;
+  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 
-.uc-youth-detail-note {
-  margin: 0;
-  font-size: var(--md-sys-typescale-body-small-size);
-  line-height: 1.5;
+.uc-youth-detail-image {
+  align-self: center;
+  max-inline-size: 100%;
+  max-block-size: 65vh;
+  object-fit: contain;
+  border-radius: var(--md-sys-shape-corner-medium);
 }
 
 .uc-youth-series-list {

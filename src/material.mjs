@@ -2043,11 +2043,6 @@ ${coursePalette.map((_, slot) => `
 }
 
 .uc-feed-card-title a {
-  color: var(--md-sys-color-on-surface);
-  text-decoration: none;
-}
-
-.uc-feed-card-title a:hover {
   color: var(--md-sys-color-primary);
   text-decoration: underline;
   text-underline-offset: 3px;

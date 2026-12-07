@@ -17,6 +17,7 @@ import {
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 import { createAccountData } from '../src/account-data.mjs';
 import { createYouthActions } from '../src/youth-actions.mjs';
+import { conversationApproval } from '../src/approval.mjs';
 
 const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
 const ACCESS_TOKEN = 'synthetic-access-token-0123456789abcdef';
@@ -731,7 +732,14 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         form: '0',
         signInType: 0,
         signOutType: 1,
-        conceive: '宣介会详情',
+        formName: '现场参与',
+        itemLevelName: '校级',
+        lableNames: '报告讲座',
+        sponsorNames: '教务处',
+        organizerNames: '数学科学学院',
+        applyRange: 0,
+        pic: 'group1/M00/AB/CD/synthetic-poster.jpg',
+        conceive: `<p><strong>宣介会详情</strong> &ldquo;现场&rdquo;<br />需要签到&nbsp;签退</p><p>${'活动说明'.repeat(160)}末尾</p><script>内部脚本</script><style>隐藏样式</style><div hidden>隐藏内容</div><img alt="宣传图" src="https://example.invalid/promo">`,
         tel: '13800000000'
       },
       unlimited_item: {
@@ -740,6 +748,7 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
         moduleName: '美',
         businessDeptName: '校团委',
         applySt: '2026-12-01 10:00:00',
+        pic: 'https://example.invalid/login/group1/M00/AB/CD/other.jpg',
         applyEt: '2026-12-06 14:00:00',
         peopleNum: 0,
         applyNum: 12,
@@ -1344,6 +1353,16 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   assert.equal(detail.signInRequired, true);
   assert.equal(detail.signOutRequired, false);
   assert.match(detail.checkInNote, /签到/);
+  assert.equal(detail.summary, `宣介会详情 “现场”\n需要签到 签退\n${'活动说明'.repeat(160)}末尾`);
+  assert.equal(detail.imageUrl, 'https://young.ustc.edu.cn/login/group1/M00/AB/CD/synthetic-poster.jpg');
+  assert.equal((await youth.getActivityDetail({ itemId: 'unlimited_item' })).imageUrl, null);
+  assert.equal(detail.activityForm, '现场参与');
+  assert.equal(detail.activityLevel, '校级');
+  assert.equal(detail.tags, '报告讲座');
+  assert.equal(detail.sponsor, '教务处');
+  assert.equal(detail.coOrganizer, '数学科学学院');
+  assert.equal(detail.registrationAudience, '全校师生');
+  assert.doesNotMatch(JSON.stringify(detail), /13800000000/);
 
   const teamDetail = await youth.getActivityDetail({ itemId: 'team_item' });
   assert.equal(teamDetail.unit, 'team');
@@ -1453,4 +1472,87 @@ test('readCredits ignores all-school volunteer dump totals above 1000', async ()
   assert.equal(credits.attendanceTotal, 0);
   assert.deepEqual(credits.attendanceRecords, []);
   assert.match(credits.attendanceNote, /全站/);
+});
+
+test('the same view-only chat can read and then approve a specific youth action, but only explicit acceptance submits', async () => {
+  const { actions, youth, posts } = fullYouthHarness();
+  const agent = { session: { header: {} } };
+  let decision = '不提交';
+  const approve = conversationApproval({ get(key) {
+    if (key === 'sandboxPolicy') return { resolve: () => ({ mode: 'read-only' }) };
+    if (key === 'userQuestions') return { async ask({ agent: requestingAgent, questions: [question] }) {
+      assert.equal(requestingAgent, agent);
+      if (question.id === 'youth_enroll') assert.match(question.detail, /大学生研究计划宣介会/);
+      else assert.equal(question.id, 'youth_cancel');
+      assert.equal(question.intent.kind, 'approval');
+      return { answers: [{ id: question.id, selected: [decision] }] };
+    } };
+  } }, { agent });
+
+  assert.equal((await youth.getActivityDetail({ itemId: A_ID })).state, 'ok');
+  const signal = new AbortController().signal;
+  const draft = await actions.prepareEnroll({ itemId: A_ID });
+  assert.equal((await actions.confirm({ planId: draft.planId }, approve, signal)).state, 'cancelled');
+  assert.equal(posts.length, 0);
+  decision = '确认提交';
+  assert.equal((await actions.confirm({ planId: draft.planId }, approve, signal)).state, 'verified');
+  const cancel = await actions.prepareCancel({ itemId: B_ID });
+  assert.equal((await actions.confirm({ planId: cancel.planId }, approve, signal)).state, 'verified');
+  assert.equal(posts.length, 2);
+});
+
+test('desktop youth plans are channel-bound, digest-gated, and deduplicate while unsettled', async () => {
+  const { actions, posts, state } = fullYouthHarness({ verifyLag: 10 });
+
+  const [plan, simultaneous] = await Promise.all([
+    actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' }),
+    actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' })
+  ]);
+  assert.equal(simultaneous.planId, plan.planId);
+  assert.equal(plan.state, 'ready');
+  assert.equal(plan.channel, 'desktop');
+  assert.match(plan.digest, /^[0-9a-f]{64}$/);
+
+  // A conversation draft of the same action is a separate plan and neither
+  // channel can confirm the other's plan.
+  const chatPlan = await actions.prepareEnroll({ itemId: A_ID });
+  assert.equal(chatPlan.channel, 'chat');
+  assert.notEqual(chatPlan.planId, plan.planId);
+  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest })).state, 'channel_mismatch');
+  assert.equal((await actions.confirm({ planId: chatPlan.planId, digest: plan.digest, channel: 'desktop' })).state, 'channel_mismatch');
+  assert.equal((await actions.prepareEnroll({ itemId: A_ID, channel: 'sms' })).state, 'invalid');
+
+  // Without the digest of the rendered plan the desktop route cannot submit.
+  const wrongDigest = await actions.confirm({ planId: plan.planId, channel: 'desktop' });
+  assert.equal(wrongDigest.state, 'authorization_required');
+  assert.equal(wrongDigest.requestSent, false);
+  assert.equal(posts.length, 0);
+
+  // Re-preparing while the first plan is still unsettled returns that plan.
+  const again = await actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' });
+  assert.equal(again.planId, plan.planId);
+  assert.equal(posts.length, 0);
+
+  const pending = await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' });
+  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.requestSent, true);
+  assert.equal(posts.length, 1);
+
+  // An uncertain plan stays resumable by planId and never re-POSTs.
+  const afterUncertain = await actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' });
+  assert.equal(afterUncertain.planId, plan.planId);
+  assert.equal(afterUncertain.state, 'uncertain');
+  let asked = false;
+  const blocked = await actions.confirm({ planId: chatPlan.planId }, async () => { asked = true; return 'approved'; });
+  assert.equal(blocked.state, 'state_changed');
+  assert.equal(asked, false);
+  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' })).state, 'uncertain');
+  assert.equal(posts.length, 1);
+
+  state.enrolled.add(A_ID);
+  state.verifyPolls = 99;
+  const settled = await actions.status({ planId: plan.planId });
+  assert.equal(settled.state, 'verified');
+  assert.equal(settled.channel, 'desktop');
+  assert.equal(posts.length, 1);
 });
