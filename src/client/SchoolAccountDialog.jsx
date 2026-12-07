@@ -70,6 +70,7 @@ export function SchoolAccountDialog({
   const formId = useId();
 
   const meta = describeSchoolStatus(schoolStatus);
+  const blackboard = schoolStatus?.blackboard;
 
   const loadCredStatus = async () => {
     try {
@@ -104,6 +105,21 @@ export function SchoolAccountDialog({
       setStatusMessage('');
       if (next.state === 'pending') onWatchPending?.();
       if (next.state === 'connected') onAccountChanged?.();
+    } catch (err) {
+      setStatusMessage(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connectBlackboard = async () => {
+    setBusy(true);
+    setStatusMessage('正在打开 Blackboard 学校登录窗口…');
+    try {
+      const next = await campusApi('bb-login');
+      onStatusUpdate?.(next);
+      setStatusMessage('');
+      if (next.blackboard?.interactive) onWatchPending?.();
     } catch (err) {
       setStatusMessage(err.message);
     } finally {
@@ -246,6 +262,18 @@ export function SchoolAccountDialog({
           <MdButton variant="filled" disabled={busy} onClick={() => signIn(true)}>
             打开学校验证窗口
           </MdButton>
+        ) : null}
+        {schoolStatus?.state === 'connected' ? (
+          <>
+            <div role="status">
+              {blackboard?.state === 'connected' ? 'Blackboard 已连接。' : blackboard?.message}
+            </div>
+            {blackboard?.state !== 'connected' ? (
+              <MdButton variant="outlined" disabled={busy} onClick={connectBlackboard}>
+                {blackboard?.state === 'mfa' ? '打开 Blackboard 验证窗口' : '连接 Blackboard'}
+              </MdButton>
+            ) : null}
+          </>
         ) : null}
       </div>
 

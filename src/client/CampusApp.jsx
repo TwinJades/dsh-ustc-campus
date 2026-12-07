@@ -76,6 +76,8 @@ export function CampusApp() {
     if (watchTimerRef.current) clearInterval(watchTimerRef.current);
   }, []);
 
+  const openSchoolDialog = useCallback(() => setSchoolDialogOpen(true), []);
+
   const stopWatchingPending = useCallback(() => {
     if (watchTimerRef.current) {
       clearInterval(watchTimerRef.current);
@@ -94,7 +96,7 @@ export function CampusApp() {
           }
           return status;
         });
-        if (status.state !== 'pending') {
+        if (status.state !== 'pending' && !status.blackboard?.interactive) {
           stopWatchingPending();
           if (status.state === 'connected') {
             setAccountVersion((v) => v + 1);
@@ -110,7 +112,7 @@ export function CampusApp() {
     try {
       const status = await campusApi('school-status');
       setSchoolStatus(status);
-      if (status.state === 'pending') startWatchingPending();
+      if (status.state === 'pending' || status.blackboard?.interactive) startWatchingPending();
     } catch {
       /* ignore status refresh failure */
     }
@@ -118,10 +120,11 @@ export function CampusApp() {
 
   useEffect(() => {
     void syncSchoolStatus();
-  }, [activeTab, syncSchoolStatus]);
+  }, [activeTab, schoolDialogOpen, syncSchoolStatus]);
 
   const handleOpenResult = useCallback((target) => {
     if (!target) return;
+    if (target.schoolLogin) { openSchoolDialog(); return; }
     if (target.bbId) {
       setBbDialogState({ open: true, bbId: target.bbId });
       return;
@@ -132,7 +135,7 @@ export function CampusApp() {
     }
     setActiveTab('agenda');
     setFocusTarget({ ...target, _nonce: Date.now() });
-  }, []);
+  }, [openSchoolDialog]);
 
   useEffect(() => {
     const unsub = subscribeCampusResult(handleOpenResult);
@@ -165,7 +168,7 @@ export function CampusApp() {
 
             <AccountStatusPill
               schoolStatus={schoolStatus}
-              onClick={() => setSchoolDialogOpen(true)}
+              onClick={openSchoolDialog}
             />
           </div>
         </header>
@@ -176,7 +179,7 @@ export function CampusApp() {
               active={activeTab === 'agenda'}
               accountVersion={accountVersion}
               schoolStatus={schoolStatus}
-              onOpenSchoolDialog={() => setSchoolDialogOpen(true)}
+              onOpenSchoolDialog={openSchoolDialog}
               onWatchPending={startWatchingPending}
               onSchoolStateHint={(state) => {
                 if (state && state !== schoolStatus?.state) void syncSchoolStatus();
@@ -200,7 +203,7 @@ export function CampusApp() {
               active={activeTab === 'services'}
               accountVersion={accountVersion}
               schoolStatus={schoolStatus}
-              onOpenSchoolDialog={() => setSchoolDialogOpen(true)}
+              onOpenSchoolDialog={openSchoolDialog}
             />
           ) : null}
         </main>
@@ -213,7 +216,7 @@ export function CampusApp() {
         schoolStatus={schoolStatus}
         onStatusUpdate={(next) => {
           setSchoolStatus(next);
-          if (next?.state !== 'pending') stopWatchingPending();
+          if (next?.state !== 'pending' && !next?.blackboard?.interactive) stopWatchingPending();
         }}
         onAccountChanged={() => setAccountVersion((v) => v + 1)}
         onWatchPending={startWatchingPending}

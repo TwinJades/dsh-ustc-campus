@@ -1160,6 +1160,32 @@ test('bb_list_courses returns structured not_connected with login review link wh
   assert.match(res.review.url, /bb\.ustc\.edu\.cn/);
 });
 
+test('BB tools keep scoped authentication separate and offer an issue only for operational failure', async t => {
+  let code;
+  const entry = await registrationFor(t, async () => null, { bb: { async listCourses() {
+    if (!code) throw new Error('private traceback for PB00000001');
+    throw Object.assign(new Error('请完成身份验证'), { code });
+  } } });
+  const client = await connect(t, entry);
+  const list = arguments_ => client.callTool({ name: 'bb_list_courses', arguments: arguments_ });
+  for (const [reason, state] of [['SCHOOL_LOGIN_PENDING', 'school_login_pending'], ['SCHOOL_MFA_REQUIRED', 'school_mfa_required'],
+    ['BB_LOGIN_PENDING', 'bb_login_pending'], ['BB_MFA_REQUIRED', 'bb_mfa_required'], ['BB_SESSION_EXPIRED', 'bb_session_expired']]) {
+    code = reason;
+    const result = parseText(await list({}));
+    assert.equal(result.state, state);
+    assert.equal(result.report, undefined);
+    assert.equal(result.review.url, 'https://ustc-campus.invalid/school');
+  }
+  const invalid = await list({ term: 'wrong' });
+  assert.equal(invalid.isError, true);
+  assert.doesNotMatch(JSON.stringify(invalid), /campus_report_issue/);
+  code = null;
+  const failed = await list({ keyword: 'private course title' });
+  assert.equal(failed.isError, true);
+  assert.deepEqual(JSON.parse(failed.content[1].text).report.args, { mode: 'automatic', tool: 'bb_list_courses', kind: 'internal' });
+  assert.doesNotMatch(JSON.stringify(failed), /private|PB00000001/);
+});
+
 test('host tools return an explicit error instead of emitting bare null when upstream returns null', async (t) => {
   const entry = await registrationFor(t, async () => null, {
     libraryBooking: {

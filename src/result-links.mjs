@@ -5,6 +5,8 @@ const ID = /^[^\u0000-\u001f\u007f]{1,200}$/u;
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
 const PLAN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 
+export const BLACKBOARD_LOGIN_LINK = Object.freeze({ kind: 'local', label: '在校园页打开学号登录', url: `${LOCAL_ORIGIN}/school` });
+
 export function libraryPlanLink(planId) {
   return typeof planId==='string' && PLAN_ID.test(planId)
     ? {kind:'local',label:'在校园页查看预约请求',url:`${LOCAL_ORIGIN}/library/${planId}`} : null;
@@ -27,6 +29,7 @@ export function parseLocalResultLink(url) {
   let u;
   try { u = new URL(url); } catch { return null; }
   if (u.origin !== LOCAL_ORIGIN || u.username || u.password || u.hash) return null;
+  if (u.pathname === '/school') return u.search ? null : { schoolLogin: true };
   if(u.pathname.startsWith('/library/')) {
     const planId=u.pathname.slice('/library/'.length);
     return !u.search && PLAN_ID.test(planId) ? {planId} : null;

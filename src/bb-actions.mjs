@@ -1,15 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
-import { BB_ORIGIN, BbError } from './bb.mjs';
+import { BbError } from './bb.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 
-const officialLogin = new URL('https://passport.ustc.edu.cn/login');
-const callback = new URL('/webapps/bb-SSOIntegrationDemo-BBLEARN/execute/authValidate/customLogin', BB_ORIGIN);
-callback.searchParams.set('returnUrl', `${BB_ORIGIN}/webapps/portal/frameset.jsp`);
-callback.searchParams.set('authProviderId', '_103_1');
-officialLogin.searchParams.set('service', callback.href);
-const ALLOWED = new Set(['www.bb.ustc.edu.cn','bb.ustc.edu.cn','passport.ustc.edu.cn','id.ustc.edu.cn']);
 const TTL = 30 * 60_000;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
@@ -50,22 +44,6 @@ function readLocalFiles(filePaths) {
     files.push({ filename: name, data: readFileSync(full) });
   }
   return files;
-}
-
-export async function openBbSession(context) {
-  const page=await context.newPage();
-  try {
-    await page.route('**/*', route=>{
-      const request=route.request();
-      const url=new URL(request.url());
-      return url.protocol==='https:' && !url.port && !url.username && !url.password && ALLOWED.has(url.hostname) ? route.continue() : route.abort();
-    });
-    await page.goto(officialLogin.href,{waitUntil:'domcontentloaded',timeout:12_000});
-    const url=new URL(page.url());
-    const onPortal=(url.origin===BB_ORIGIN||url.origin==='https://bb.ustc.edu.cn')
-      && /^\/webapps\/portal\/(?:frameset\.jsp|execute\/tabs\/tabAction)$/.test(url.pathname);
-    if (!onPortal) throw new BbError('BB 需要本人在学校官方页面完成认证', 'authentication_required');
-  } finally { await page.close(); }
 }
 
 export function createBbActions({bb}) {

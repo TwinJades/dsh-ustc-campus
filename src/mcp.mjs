@@ -43,7 +43,7 @@ import {
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { createICourse } from './icourse.mjs';
-import { bbMaterialsLink, bbResultLink, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
+import { bbMaterialsLink, bbResultLink, BLACKBOARD_LOGIN_LINK, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
 
 const SERVER_VERSION = JSON.parse(
@@ -263,6 +263,25 @@ function textResult(value, review) {
 
 function errorResult(message) {
   return { isError: true, content: [{ type: 'text', text: message }] };
+}
+
+// Only explicit operational failures are reportable. Tool validation, auth,
+// an empty result and an offline fallback with usable data stay ordinary results.
+function reportOffer(tool, code) {
+  if (!['timeout', 'failed', 'unavailable'].includes(code)) return null;
+  return { tool: 'campus_report_issue', args: { mode: 'automatic', tool, kind: code === 'timeout' ? 'timeout' : 'internal' },
+    instruction: '可调用此工具直接请用户确认是否报告；不要把原请求、日志或账号数据交给报告工具。' };
+}
+
+function operationalError(message, tool, code) {
+  const offer = reportOffer(tool, code);
+  return offer ? { ...errorResult(message), content: [{ type: 'text', text: message }, { type: 'text', text: JSON.stringify({ report: offer }) }] }
+    : errorResult(message);
+}
+
+function withReport(result, tool, code) {
+  const offer = reportOffer(tool, code);
+  return offer ? { ...result, report: offer } : result;
 }
 
 
@@ -857,7 +876,11 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async () => textResult(safeStatus(await requestHost('school-status').then((reply) => (reply.ok ? reply.value : null))))
+    async () => {
+      const reply = await requestHost('school-status');
+      const status = safeStatus(reply.ok ? reply.value : null);
+      return textResult(withReport(status, 'school_timetable_status', reply.ok ? (status.status === 'error' ? 'failed' : null) : reply.code));
+    }
   );
 
   server.registerTool(
@@ -882,9 +905,10 @@ function registerTools(server) {
       const reply = await requestHost('school-timetable', range);
       if (!reply.ok) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(normalizeTimetable({ state: 'unavailable' }, range.from, range.through));
+        return textResult(withReport(normalizeTimetable({ state: 'unavailable' }, range.from, range.through), 'school_timetable', reply.code));
       }
-      return textResult(normalizeTimetable(reply.value, range.from, range.through),timetableLink);
+      const timetable = normalizeTimetable(reply.value, range.from, range.through);
+      return textResult(withReport(timetable, 'school_timetable', timetable.state === 'error' ? 'failed' : null), timetableLink);
     }
   );
 
@@ -912,7 +936,7 @@ function registerTools(server) {
       const reply = await requestHost('calendar-list', { ...range, keyword, includeDemo: includeDemo === true });
       if (!reply.ok) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(normalizeCalendarList({ state: 'unavailable' }, range.from, range.through));
+        return textResult(withReport(normalizeCalendarList({ state: 'unavailable' }, range.from, range.through), 'calendar_list', reply.code));
       }
       return textResult(normalizeCalendarList(reply.value, range.from, range.through),localResultLink({date:range.from}));
     }
@@ -949,7 +973,7 @@ function registerTools(server) {
         if (reply.code === 'invalid') {
           return errorResult(reply.message || '日程参数无效，未做任何修改。');
         }
-        return errorResult('本地日程暂时无法修改，未做任何修改。');
+        return operationalError('本地日程暂时无法修改，请先核对日程再重试。', 'calendar_edit', reply.code);
       }
       return textResult(editResult(reply.value),calendarReceiptLink(reply.value,args.date));
     }
@@ -976,10 +1000,11 @@ function registerTools(server) {
   },async args=>{
     const reply=await requestHost(op,args);
     const review=reviews[op];
-    if(!reply.ok) return errorResult(reply.message || '请求暂时未能完成，请检查网络连接或确认学校账号已登录后重试。');
-    if(reply.value==null) return errorResult('请求未返回有效数据，请稍后重试。');
+    if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code);
+    if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
     const out=transform?transform(reply.value):reply.value;
-    return textResult(out,typeof review==='function'?review(reply.value):review);
+    const auth = op.startsWith('bb-') && /^(?:school_login_pending|school_mfa_required|bb_login_pending|bb_mfa_required|bb_session_expired)$/.test(out.state);
+    return textResult(out, auth ? BLACKBOARD_LOGIN_LINK : typeof review==='function'?review(reply.value):review);
   });
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
@@ -1140,6 +1165,9 @@ function registerTools(server) {
               offset: Math.trunc(offset), pageSize: Math.trunc(limit)
             });
           const value = reply.ok ? reply.value : null;
+          if (!reply.ok && reportOffer('campus_public_search', reply.code)) {
+            return operationalError('NotifAI 暂时无法查询，请稍后重试。', 'campus_public_search', reply.code);
+          }
           if (noticeId !== undefined) {
             return (value && value.item)
               ? textResult({
@@ -1222,7 +1250,7 @@ function registerTools(server) {
         }
         return textResult(result);
       } catch {
-        return errorResult('公开资讯或资料暂时无法查询，请稍后重试。');
+        return operationalError('公开资讯或资料暂时无法查询，请稍后重试。', 'campus_public_search', 'failed');
       }
     }
   );
@@ -1268,7 +1296,7 @@ function registerTools(server) {
         const source = result.source && clickableUrl(result.source.url) ? result.source : null;
         return textResult(result, source);
       } catch {
-        return errorResult('评课社区暂时无法查询，请稍后重试。');
+        return operationalError('评课社区暂时无法查询，请稍后重试。', 'course_reviews', 'failed');
       }
     }
   );

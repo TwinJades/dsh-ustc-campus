@@ -900,6 +900,10 @@ export function libraryFeedback(result) {
 }
 
 const LOGIN_REQUIRED_MSG = '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。';
+const BB_ACCESS_STATES = Object.freeze({
+  SCHOOL_LOGIN_PENDING: 'school_login_pending', SCHOOL_MFA_REQUIRED: 'school_mfa_required',
+  BB_LOGIN_PENDING: 'bb_login_pending', BB_MFA_REQUIRED: 'bb_mfa_required', BB_SESSION_EXPIRED: 'bb_session_expired'
+});
 function isBbAuthError(error) {
   if (!error) return false;
   const code = String(error.code ?? '').toLowerCase();
@@ -910,6 +914,9 @@ async function wrapBbCall(fn) {
   try {
     return await fn();
   } catch (error) {
+    if (Object.hasOwn(BB_ACCESS_STATES, error?.code)) {
+      return { state: BB_ACCESS_STATES[error.code], message: sanitizeText(error.message, 300) };
+    }
     if (isBbAuthError(error)) {
       return { state: 'not_connected', message: LOGIN_REQUIRED_MSG };
     }
@@ -1192,8 +1199,13 @@ export async function createCampusPipe({ handlers } = {}) {
           reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: error?.code === 'IPC_TIMEOUT' ? 'unavailable' : 'error' }) });
           return;
         }
+        if (error?.code === 'upstream_error') {
+          reply({ v: 1, ok: false, error: 'failed' });
+          return;
+        }
         const message = error instanceof BbError || error instanceof GradesError || error instanceof ExamsError ? error.message
-          : error?.code === 'SCHOOL_NOT_CONNECTED' ? '请先登录学校账号。' : error?.publicMessage;
+          : error?.code === 'SCHOOL_NOT_CONNECTED' ? '请先登录学校账号。'
+            : Object.hasOwn(BB_ACCESS_STATES, error?.code) ? error.message : error?.publicMessage;
         if (typeof message === 'string' && message.trim() && message.length <= 300) {
           reply({ v: 1, ok: false, error: 'invalid', message: sanitizeText(message, 300) });
         } else {

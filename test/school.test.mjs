@@ -1936,3 +1936,99 @@ test('a failed owned-session resume cools down instead of opening a browser per 
   await assert.rejects(() => school.withSchoolContext(() => null));
   assert.equal(launcher.launches.length, 1, 'the failed resume is not retried within its cooldown');
 });
+
+const BB_TEST_CALLBACK = 'https://www.bb.ustc.edu.cn/webapps/bb-SSOIntegrationDemo-BBLEARN/execute/authValidate/customLogin';
+const BB_TEST_PORTAL = 'https://www.bb.ustc.edu.cn/webapps/portal/frameset.jsp';
+const bbTestService = `${BB_TEST_CALLBACK}?${new URLSearchParams({ returnUrl: BB_TEST_PORTAL, authProviderId: '_103_1' })}`;
+const bbTestCas = `${SCHOOL_CAS_LOGIN_URL}?${new URLSearchParams({ service: bbTestService })}`;
+const bbAccess = { blackboard: true, recover: true };
+const bbExpired = () => Object.assign(new Error('Blackboard redirect'), { code: 'authentication_required' });
+
+test('Blackboard recovers through Passport once for concurrent reads without replaying writes', { timeout: 2500 }, async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000099', password: 'synthetic-secret' });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let authenticated = false, pages = 0, reads = 0, writes = 0;
+  const page = fakeCasPage({ casUrl: bbTestCas, afterSubmit: async current => {
+    started.resolve();
+    await gate.promise;
+    authenticated = true;
+    current.advance(BB_TEST_PORTAL);
+  } });
+  page.route = async () => {};
+  const context = fakeContext({ request: mockRequest() });
+  context.newPage = async () => { pages++; return page; };
+  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1 });
+  t.after(() => { gate.resolve(); return school.close(); });
+  await school.summary();
+  await assert.rejects(school.withSchoolContext(() => { writes++; throw bbExpired(); }, { blackboard: true }), { code: 'BB_SESSION_EXPIRED' });
+  assert.equal(writes, 1);
+  assert.equal(pages, 0);
+  const read = async () => { reads++; if (!authenticated) throw bbExpired(); return 'courses'; };
+  const result = Promise.all([school.withSchoolContext(read, bbAccess), school.withSchoolContext(read, bbAccess)]);
+  result.catch(() => {});
+  await started.promise;
+  assert.equal(school.status().state, 'connected');
+  assert.equal(school.status().blackboard.state, 'pending');
+  assert.equal(await school.withSchoolContext(() => 'EAMS', { refreshCas: false }), 'EAMS');
+  gate.resolve();
+  assert.deepEqual(await result, ['courses', 'courses']);
+  assert.equal(reads, 4);
+  assert.equal(pages, 1);
+  assert.equal(page.clicks, 1);
+  assert.equal(vault.state.reads, 1);
+  const start = new URL(page.gotos[0]);
+  assert.equal(start.origin, 'https://passport.ustc.edu.cn');
+  assert.equal(start.searchParams.get('service'), bbTestService);
+  assert.equal(school.status().blackboard.state, 'connected');
+});
+
+test('Blackboard MFA stays separate and manual recovery imports only same-owner Blackboard cookies', { timeout: 3000 }, async t => {
+  for (const sameOwner of [false, true]) {
+    const dir = tempDir(t);
+    writeConnectedStatus(dir);
+    const vault = fakeVault({ username: 'PB000099', password: 'synthetic-secret' });
+    const recovery = fakeCasPage({ casUrl: bbTestCas, afterSubmit: async current => current.setBody('请输入验证码') });
+    recovery.route = async () => {};
+    const liveContext = fakeContext({ request: mockRequest() });
+    const imported = [];
+    liveContext.newPage = async () => recovery;
+    liveContext.addCookies = async cookies => imported.push(...cookies);
+    const manual = fakePage({ gotoUrl: BB_TEST_PORTAL });
+    const verify = fakePage({ gotoUrl: SCHOOL_LOGIN_URL });
+    manual.route = verify.route = async () => {};
+    const ownCheck = sameOwner ? mockRequest() : mockRequest({ contextUrl: INFO_URL.replace('123456', '654321'),
+      contextHtml: CONTEXT_HTML.replaceAll('123456', '654321') });
+    const windowContext = fakeContext({ request: ownCheck });
+    let opened = 0, windowClosed = false;
+    windowContext.newPage = async () => opened++ === 0 ? manual : verify;
+    windowContext.cookies = async () => [{ name: 'bb', domain: 'www.bb.ustc.edu.cn', value: 'fixture' },
+      { name: 'cas', domain: 'id.ustc.edu.cn', value: 'never-copy' }];
+    const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => liveContext }), pollIntervalMs: 1,
+      blackboardLauncher: async () => ({ context: windowContext, close: async () => { windowClosed = true; } }) });
+    t.after(() => school.close());
+    await school.summary();
+    await assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+    await assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+    assert.equal(recovery.clicks, 1);
+    assert.equal(school.status().state, 'connected');
+    assert.equal((await school.openBlackboardLogin()).blackboard.interactive, true);
+    assert.equal(await school.withSchoolContext(() => 'still connected', { refreshCas: false }), 'still connected');
+    await waitFor(() => windowClosed && !school.status().blackboard?.interactive);
+    assert.equal(opened, 2);
+    assert.equal(school.status().blackboard.state, sameOwner ? 'connected' : 'expired');
+    assert.deepEqual(imported.map(cookie => cookie.name), sameOwner ? ['bb'] : []);
+    assert.equal(school.status().state, 'connected');
+  }
+});
+
+test('school login in progress does not execute a Blackboard operation or report signed out', async t => {
+  const dir = tempDir(t);
+  const page = fakePage();
+  const school = createSchool({ dir, launcher: makeLauncher({ context: () => fakeContext({ page }) }), pollIntervalMs: 1 });
+  t.after(() => school.close());
+  assert.equal((await school.login({ manual: true })).state, 'pending');
+  await assert.rejects(school.withSchoolContext(() => assert.fail('no Blackboard read during login'), bbAccess), { code: 'SCHOOL_LOGIN_PENDING' });
+});

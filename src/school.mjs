@@ -39,6 +39,45 @@ const OFFICIAL_DOMAIN = 'ustc.edu.cn';
 const JW_HOST = 'jw.ustc.edu.cn';
 const CAS_HOST = 'id.ustc.edu.cn';
 const CAS_LOGIN_PATH = '/cas/login';
+const BB_ORIGIN = 'https://www.bb.ustc.edu.cn';
+const BB_AUTH_ORIGINS = new Set([BB_ORIGIN, 'https://bb.ustc.edu.cn', 'https://passport.ustc.edu.cn', `https://${CAS_HOST}`]);
+const BB_PORTAL_PATH = '/webapps/portal/frameset.jsp';
+const BB_CALLBACK_PATH = '/webapps/bb-SSOIntegrationDemo-BBLEARN/execute/authValidate/customLogin';
+const bbCallback = new URL(BB_CALLBACK_PATH, BB_ORIGIN);
+bbCallback.searchParams.set('returnUrl', `${BB_ORIGIN}${BB_PORTAL_PATH}`);
+bbCallback.searchParams.set('authProviderId', '_103_1');
+const bbLoginUrl = new URL('https://passport.ustc.edu.cn/login');
+bbLoginUrl.searchParams.set('service', bbCallback.href);
+const BB_RECOVERY_TIMEOUT_MS = 10_000;
+const BB_RECOVERY_BACKOFF_MS = 60_000;
+
+const bbAuthMessages = {
+  pending: '正在连接 Blackboard，请稍后再试。',
+  mfa: 'Blackboard 需要本人完成学校验证。请在校园页的「学号登录」里打开 Blackboard 验证窗口。',
+  expired: 'Blackboard 会话已失效，教务登录不受影响。请在校园页的「学号登录」里重新连接 Blackboard。'
+};
+
+function isBlackboardPortal(url) {
+  return url && [BB_ORIGIN, 'https://bb.ustc.edu.cn'].includes(url.origin)
+    && (url.pathname === BB_PORTAL_PATH || url.pathname === '/webapps/portal/execute/tabs/tabAction');
+}
+
+function isBlackboardCas(url) {
+  if (!exactLoginUrl(url)) return false;
+  const service = parseUrl(url.searchParams.get('service'));
+  // The only credential-bearing service is Blackboard's configured provider.
+  return service?.origin === BB_ORIGIN && service.pathname === BB_CALLBACK_PATH
+    && service.searchParams.get('returnUrl') === `${BB_ORIGIN}${BB_PORTAL_PATH}`
+    && service.searchParams.get('authProviderId') === '_103_1';
+}
+
+function accessError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function blackboardAuthError(state) {
+  return accessError({ pending: 'BB_LOGIN_PENDING', mfa: 'BB_MFA_REQUIRED', expired: 'BB_SESSION_EXPIRED' }[state], bbAuthMessages[state]);
+}
 const READ_CONTEXT_PATH = '/for-std/course-table';
 const READ_DATA_PATH = '/for-std/course-table/get-data';
 const INFO_PATH = /^\/for-std\/course-table\/info\/(\d+)$/;
@@ -259,7 +298,7 @@ function usableVault(vault) {
   return vault;
 }
 
-async function defaultLauncher(profileDir, options) {
+async function launchChromium(options, profileDir) {
   let chromium;
   try {
     ({ chromium } = await import('playwright-core'));
@@ -267,15 +306,28 @@ async function defaultLauncher(profileDir, options) {
     throw new LaunchError('browser');
   }
   if (!chromium || typeof chromium.launchPersistentContext !== 'function') throw new LaunchError('browser');
-  let last;
   for (const channel of ['chrome', 'msedge']) {
     try {
-      return await chromium.launchPersistentContext(profileDir, { ...options, channel });
-    } catch (error) {
-      last = error;
-    }
+      return profileDir
+        ? await chromium.launchPersistentContext(profileDir, { ...options, channel })
+        : await chromium.launch({ ...options, channel });
+    } catch { /* try the next installed channel */ }
   }
   throw new LaunchError('browser');
+}
+
+const defaultLauncher = (dir, options) => launchChromium(options, dir);
+
+async function launchBlackboardWindow() {
+  const browser = await launchChromium({ headless: false, timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+    args: ['--no-first-run', '--no-default-browser-check'] });
+  try {
+    const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    return { context, close: () => browser.close() };
+  } catch (error) {
+    await browser.close();
+    throw error;
+  }
 }
 
 
@@ -331,19 +383,19 @@ async function elementText(item) {
   return '';
 }
 
-async function pageBodyText(page) {
+async function pageBodyText(page, timeout) {
   if (!page) return '';
   try {
     if (typeof page.bodyText === 'string') return page.bodyText;
     if (typeof page.locator === 'function') {
       const body = page.locator('body');
       if (body && typeof body.innerText === 'function' && (await locatorCount(body)) === 1) {
-        const text = await body.innerText();
+        const text = await body.innerText({ timeout });
         if (typeof text === 'string') return text;
       }
     }
     if (typeof page.textContent === 'function') {
-      const text = await page.textContent('body');
+      const text = await page.textContent('body', { timeout });
       if (typeof text === 'string') return text;
     }
   } catch {
@@ -360,7 +412,7 @@ async function pageBodyText(page) {
  * Anything else returns without filling or clicking, so a hostile or changed
  * form can never receive the stored credential.
  */
-async function submitOfficialLoginForm(page, credentials) {
+async function submitOfficialLoginForm(page, credentials, canSubmit = () => true, timeout) {
   const current = page && typeof page.url === 'function' ? parseUrl(page.url()) : null;
   if (!current) return { kind: 'origin' };
   if (current.hostname !== CAS_HOST) return { kind: 'origin' };
@@ -428,14 +480,18 @@ async function submitOfficialLoginForm(page, credentials) {
   }
   if (!enabled) return { kind: 'form' };
 
+  const allowed = () => canSubmit() && exactLoginUrl(page.url());
   try {
-    await usernames[0].fill(credentials.username);
-    await passwords[0].fill(credentials.password);
+    if (!allowed()) return { kind: 'origin' };
+    await usernames[0].fill(credentials.username, { timeout });
+    if (!allowed()) return { kind: 'origin' };
+    await passwords[0].fill(credentials.password, { timeout });
   } catch {
     return { kind: 'form' };
   }
   try {
-    await buttons[0].click();
+    if (!allowed()) return { kind: 'origin' };
+    await buttons[0].click({ timeout });
   } catch {
     return { kind: 'unavailable' };
   }
@@ -492,6 +548,7 @@ export function createSchool({
   dir,
   launcher = defaultLauncher,
   now = Date.now,
+  blackboardLauncher = launchBlackboardWindow,
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -534,6 +591,7 @@ export function createSchool({
   let autoTask = null;
   let autoWanted = false;
   let resumeCheckedAt = -Infinity;
+  let manualBlackboard = null;
 
   function releaseReaderWaiters() {
     if (activeReaders === 0) {
@@ -1357,7 +1415,7 @@ export function createSchool({
   }
 
   function retainContext(context) {
-    live = { context, casReady: false, casRefreshedAt: 0, casRefreshing: null };
+    live = { context, casReady: false, casRefreshedAt: 0, casRefreshing: null, blackboard: null, bbRecovery: null };
     if (typeof context.on === 'function') {
       try {
         context.on('close', () => {
@@ -1491,6 +1549,138 @@ export function createSchool({
       liveRef.casRefreshing = null;
     });
     return liveRef.casRefreshing;
+  }
+
+  function restrictSchoolPage(page, origins) {
+    return page.route('**/*', route => {
+      const url = parseUrl(route.request().url());
+      return url && origins.has(url.origin) ? route.continue() : route.abort();
+    });
+  }
+
+  async function blackboardPage(context, timeout) {
+    const page = await context.newPage();
+    try {
+      await restrictSchoolPage(page, BB_AUTH_ORIGINS);
+      await page.goto(bbLoginUrl.href, { waitUntil: 'domcontentloaded', timeout });
+      return page;
+    } catch (error) {
+      await closeQuietly(page);
+      throw error;
+    }
+  }
+
+  async function recoverBlackboard(liveRef) {
+    if (liveRef.bbRecovery) return liveRef.bbRecovery;
+    const last = liveRef.blackboard;
+    if (last && last.state !== 'connected' && now() - last.at < BB_RECOVERY_BACKOFF_MS) return last.state;
+    const alive = () => !closed && !loggingOut && !changingAccount && !activeLogin && !loginStarting && !manualBlackboard && live === liveRef;
+    liveRef.blackboard = { state: 'pending', at: now() };
+    liveRef.bbRecovery = (async () => {
+      let page;
+      try {
+        const timeout = Math.min(BB_RECOVERY_TIMEOUT_MS, requestMs, autoMs);
+        const end = performance.now() + timeout;
+        const remaining = () => Math.max(1, Math.ceil(end - performance.now()));
+        page = await blackboardPage(liveRef.context, remaining());
+        let credentials;
+        let submitted = false;
+        while (alive() && !page.isClosed() && performance.now() < end) {
+          const url = parseUrl(page.url());
+          if (!url || !BB_AUTH_ORIGINS.has(url.origin)) break;
+          if (isBlackboardPortal(url)) return 'connected';
+          if (isBlackboardCas(url)) {
+            const text = await pageBodyText(page, remaining());
+            if (CAS_MFA.test(text) && (submitted || /图形验证码|滑块/.test(text))) return 'mfa';
+            if (submitted && CAS_BAD_CREDENTIALS.test(text)) break;
+            if (!submitted) {
+              if (record?.credentialPause === true || !vaultAvailable()) break;
+              credentials ??= await readStoredCredentials() ?? false;
+              if (!credentials) break;
+              const canSubmit = () => alive() && record?.credentialPause !== true && isBlackboardCas(parseUrl(page.url()));
+              if (!canSubmit() || performance.now() >= end) break;
+              const result = await submitOfficialLoginForm(page, credentials, canSubmit, remaining());
+              if (result.kind === 'origin' || result.kind === 'unavailable') break;
+              submitted = result.kind === 'submitted';
+            }
+          } else if (url.hostname === CAS_HOST && CAS_MFA.test(await pageBodyText(page, remaining()))) {
+            return 'mfa';
+          }
+          await sleep(Math.min(pollMs, remaining()));
+        }
+      } catch { /* retain the owner; a Blackboard login failure is not an EAMS failure */ }
+      finally { await closeQuietly(page); }
+      return 'expired';
+    })().then(state => {
+      liveRef.blackboard = { state, at: now() };
+      return state;
+    }).finally(() => { liveRef.bbRecovery = null; });
+    return liveRef.bbRecovery;
+  }
+
+  // A manual sign-in could select a different user. Keep its cookies isolated,
+  // verify the owner with a fresh EAMS session, then copy only Blackboard cookies.
+  async function openBlackboardLogin() {
+    if (manualBlackboard) {
+      try { await manualBlackboard.page?.bringToFront(); } catch { /* the login window is closing */ }
+      return status();
+    }
+    if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) await summary();
+    if (manualBlackboard) return status();
+    const previous = live;
+    const owner = record?.accountKey;
+    if (closed || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting || !previous || !owner || record.state !== 'connected') {
+      throw currentAccessError();
+    }
+    const session = { phase: previous.blackboard?.state === 'mfa' ? 'mfa' : 'pending', page: null, browser: null, stopped: false };
+    manualBlackboard = session;
+    const active = () => !closed && !loggingOut && !changingAccount && !session.stopped && live === previous && record?.accountKey === owner;
+    session.task = (async () => {
+      let result = 'expired';
+      try {
+        session.browser = await blackboardLauncher();
+        if (!active()) return;
+        const { context } = session.browser;
+        if (previous.bbRecovery) await previous.bbRecovery;
+        if (!active()) return;
+        session.page = await blackboardPage(context, requestMs);
+        const end = now() + loginMs;
+        while (active() && now() < end && !session.page.isClosed()) {
+          const url = parseUrl(session.page.url());
+          if (!url || !BB_AUTH_ORIGINS.has(url.origin)) break;
+          if (isBlackboardPortal(url)) {
+            const probe = await context.newPage();
+            try {
+              await restrictSchoolPage(probe, new Set([...BB_AUTH_ORIGINS, SCHOOL_ORIGIN]));
+              await probe.goto(SCHOOL_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: requestMs });
+              const landed = parseUrl(probe.url());
+              if (landed?.origin === SCHOOL_ORIGIN && landed.pathname === '/login') {
+                const followed = await followUnifiedLogin(probe, landed);
+                if (followed.kind === 'clicked') await probe.waitForURL(url => url.origin === SCHOOL_ORIGIN && url.pathname !== '/login' && url.pathname !== '/ucas-sso/login',
+                  { waitUntil: 'domcontentloaded', timeout: requestMs });
+              }
+            } finally { await closeQuietly(probe); }
+            const inspected = await inspect(context, { priorConnected: true });
+            if (inspected.kind !== 'connected' || inspected.accountKey !== owner || !active()) break;
+            const fresh = (await context.cookies())
+              .filter(cookie => ['www.bb.ustc.edu.cn', 'bb.ustc.edu.cn'].includes(cookie.domain.replace(/^\./, '')));
+            if (!fresh.length || !active()) break;
+            // Logout waits for this transaction before clearing the live jar.
+            await previous.context.addCookies(fresh);
+            result = 'connected';
+            break;
+          }
+          if (url.hostname === CAS_HOST && CAS_MFA.test(await pageBodyText(session.page, requestMs))) session.phase = 'mfa';
+          await sleep(pollMs);
+        }
+      } catch { /* a failed Blackboard login must not invalidate the live school profile */ }
+      finally {
+        await closeQuietly(session.browser);
+        if (active()) previous.blackboard = { state: result, at: now() };
+        if (manualBlackboard === session) manualBlackboard = null;
+      }
+    })();
+    return status();
   }
 
   async function showChallenge(session, url) {
@@ -1799,6 +1989,7 @@ export function createSchool({
   async function login({manual = false} = {}) {
     if (closed) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
+    if (manualBlackboard && manual) await stopBlackboardLogin();
     if (activeLogin) {
       const session = activeLogin;
       if (manual && (session.reason === 'mfa' || session.reason === 'auth')) {
@@ -1840,7 +2031,7 @@ export function createSchool({
       if (live) {
         const result = await inspect(live.context, { priorConnected: true });
         if (closed || loggingOut) return status();
-        if (result.kind === 'connected') return saveConnected(result);
+        if (result.kind === 'connected') { saveConnected(result); return status(); }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           await dropLive();
           const saved = saveNotConnected(result.kind === 'expired');
@@ -2013,6 +2204,14 @@ export function createSchool({
     }
   }
 
+  async function stopBlackboardLogin() {
+    const session = manualBlackboard;
+    if (!session) return;
+    session.stopped = true;
+    await closeQuietly(session.browser);
+    await session.task;
+  }
+
   /**
    * Clear cookies only through this module's dedicated persistent profile.
    * Playwright is given the isolated profile directory exclusively; no normal
@@ -2059,6 +2258,7 @@ export function createSchool({
       if (savingCredentials) await savingCredentials.catch(() => {});
       autoWanted = false;
       await stopLogin();
+      await stopBlackboardLogin();
       const credentialsRemoved = await removeStoredCredentials();
       record = record
         ? { ...record, credentialPause: true, autoFor: null }
@@ -2090,6 +2290,7 @@ export function createSchool({
     closed = true;
     autoWanted = false;
     if (activeLogin) activeLogin.stopped = true;
+    await stopBlackboardLogin();
     await waitForReaders();
     const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
     startingContext = null;
@@ -2105,16 +2306,29 @@ export function createSchool({
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (autoStarting) return view('pending', { reason: 'auto' });
+    const base = viewRecord();
     if (record?.state === 'connected' && !existsSync(profileDir)) {
       return view('expired', {
         checkedAt: record.checkedAt,
         reason: 'profile_missing'
       });
     }
-    return viewRecord();
+    const bb = manualBlackboard?.phase ?? live?.blackboard?.state;
+    return bb && base.state === 'connected'
+      ? { ...base, blackboard: { state: bb, message: bbAuthMessages[bb] ?? null, interactive: Boolean(manualBlackboard) } } : base;
   }
 
-  async function withSchoolContext(operation, { refreshCas = true } = {}) {
+  function currentAccessError() {
+    if (activeLogin?.reason === 'mfa') return accessError('SCHOOL_MFA_REQUIRED', messageFor('pending', 'mfa'));
+    if (activeLogin || loginStarting || autoStarting) {
+      return accessError('SCHOOL_LOGIN_PENDING', '学校正在连接或等待登录，请完成当前登录后再试。');
+    }
+    return accessError('SCHOOL_NOT_CONNECTED', '请先登录学校账号。');
+  }
+
+  async function withSchoolContext(operation, { refreshCas = true, blackboard = false, recover = false } = {}) {
+    if (blackboard && manualBlackboard && !closed && !loggingOut) throw blackboardAuthError(manualBlackboard.phase);
+    if (activeLogin || loginStarting || autoStarting) throw currentAccessError();
     if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) {
       // A previous owner exists but this process has no browser yet: verify the
       // saved profile once (bounded by the same 60s backoff as agenda recovery).
@@ -2128,19 +2342,38 @@ export function createSchool({
     }
     while (draining && !closed && !loggingOut) await draining;
     const liveRef = live;
-    const disconnected = () => {
-      const error = new Error('请先登录学校账号');
-      error.code = 'SCHOOL_NOT_CONNECTED';
-      return error;
-    };
-    if (closed || loggingOut || activeLogin || loginStarting || !liveRef || !contextUsable(liveRef.context)) {
-      throw disconnected();
-    }
+    if (blackboard && manualBlackboard && !closed && !loggingOut) throw blackboardAuthError(manualBlackboard.phase);
+    if (closed || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting
+      || !liveRef || !contextUsable(liveRef.context)) throw currentAccessError();
     const context = liveRef.context;
     activeReaders += 1;
     try {
+      if (blackboard) {
+        try {
+          const result = await operation(context);
+          if (liveRef.blackboard) liveRef.blackboard = { state: 'connected', at: now() };
+          return result;
+        } catch (error) {
+          if (error?.code !== 'authentication_required') throw error;
+          if (!recover) {
+            liveRef.blackboard ??= { state: 'expired', at: -Infinity };
+            if (liveRef.blackboard.state === 'connected') liveRef.blackboard = { state: 'expired', at: -Infinity };
+            throw blackboardAuthError(liveRef.blackboard.state);
+          }
+          const state = await recoverBlackboard(liveRef);
+          if (closed || loggingOut || changingAccount || activeLogin || loginStarting || live !== liveRef) throw currentAccessError();
+          if (manualBlackboard) throw blackboardAuthError(manualBlackboard.phase);
+          if (state !== 'connected') throw blackboardAuthError(state);
+          try { return await operation(context); }
+          catch (retryError) {
+            if (retryError?.code !== 'authentication_required') throw retryError;
+            liveRef.blackboard = { state: 'expired', at: now() };
+            throw blackboardAuthError('expired');
+          }
+        }
+      }
       if (refreshCas) await ensureCasSession(liveRef);
-      if (closed || loggingOut || activeLogin || loginStarting) throw disconnected();
+      if (closed || loggingOut || activeLogin || loginStarting) throw currentAccessError();
       let result = await operation(context);
       if (refreshCas && result && typeof result === 'object' && result.state === 'not_connected'
         && vaultAvailable() && record?.credentialPause !== true
@@ -2166,6 +2399,7 @@ export function createSchool({
   return {
     status,
     login,
+    openBlackboardLogin,
     logout,
     summary,
     agenda,

@@ -8,7 +8,7 @@ import { createYouth, localTime } from './youth.mjs';
 import { createAccountData } from './account-data.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
-import { createBbActions, openBbSession } from './bb-actions.mjs';
+import { createBbActions } from './bb-actions.mjs';
 import { BbTodoError } from './bb-todos.mjs';
 import { createGrades, GradesError } from './grades.mjs';
 import { createLibrarySpaces } from './library-spaces.mjs';
@@ -70,7 +70,7 @@ export function apply(ctx) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
   const campus = openCampus(dir);
   const school = createSchool({ dir, vault:createSchoolVault(dir), invalidateAccountData });
-  const bb = createBb({dataDir:join(dir,'bb'),withSchoolContext:school.withSchoolContext,connectReadSession:openBbSession});
+  const bb = createBb({ dataDir: join(dir, 'bb'), withSchoolContext: school.withSchoolContext });
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolContext});
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
@@ -374,6 +374,7 @@ export function apply(ctx) {
       refreshIdentity();
       return result;
     }
+    if(op==='bb-login') return school.openBlackboardLogin();
     if(op==='school-credentials-save') return school.saveCredentials(data);
     if(op==='bb-requests') return bbActions.list();
     if(op==='bb-status') return bbActions.status(data.id);
@@ -494,7 +495,9 @@ export function apply(ctx) {
         return Response.json({ value }, { headers });
       } catch (error) {
         if (error instanceof CampusInputError || error instanceof BbError || error instanceof BbTodoError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });
-        if (error?.code === 'SCHOOL_NOT_CONNECTED') return Response.json({ error: '请先连接学校账号' }, { status: 409, headers });
+        if (['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(error?.code)) {
+          return Response.json({ error: error.message, code: error.code }, { status: 409, headers });
+        }
         return Response.json({ error: '校园操作失败；请检查本地存储或稍后重试' }, { status: 500, headers });
       }
     },

@@ -1435,26 +1435,22 @@ function createStore(dataDir) {
   };
 }
 
-export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}) {
+export function createBb({ withSchoolContext, dataDir } = {}) {
   if (typeof withSchoolContext !== 'function') {
     throw new TypeError('withSchoolContext must be a function');
   }
   const store = createStore(dataDir);
   const owners = new Map();
 
-  const run = async (callback, readOnly = false) => {
+  const run = async (callback, recover = false) => {
     let result;
     await withSchoolContext(async (context) => {
       requireValue(context && typeof context.newPage === 'function'
         && context.request && typeof context.request.get === 'function',
       '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'context');
-      try { result = await callback(context); }
-      catch (error) {
-        if (!readOnly || !connectReadSession || error?.code !== 'authentication_required') throw error;
-        await connectReadSession(context);
-        result = await callback(context);
-      }
-    });
+      result = await callback(context);
+      return result;
+    }, { blackboard: true, recover });
     return result;
   };
 
@@ -1585,7 +1581,7 @@ export function createBb({ withSchoolContext, dataDir, connectReadSession } = {}
         owners.set(id, context);
         const job = await store.get(id);
         return statusFor(job, store.durable, true);
-      });
+      }, true);
     },
 
     async submitAssignment({ preparationId, expectedSha256 } = {}, approve, signal) {

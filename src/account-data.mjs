@@ -234,8 +234,10 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       let snapshot;
       try { snapshot = await load(force); }
       catch (error) {
-        const disconnected = ['SCHOOL_NOT_CONNECTED', 'authentication_required'].includes(error?.code);
-        snapshot = { ...EMPTY, state: disconnected ? 'not_connected' : 'unavailable' };
+        const code = error?.code;
+        const pending = ['SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED'].includes(code);
+        const disconnected = ['SCHOOL_NOT_CONNECTED', 'authentication_required', 'BB_SESSION_EXPIRED'].includes(code);
+        snapshot = { ...EMPTY, state: pending ? 'pending' : disconnected ? 'not_connected' : 'unavailable' };
       }
       if (owner === epoch) {
         supplementStatus.delete(key);
