@@ -10,33 +10,48 @@ const BB_STATES = {
   uncertain: { label: '提交状态待核实', tone: 'warning' }
 };
 
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
 export function BbUploadDialog({ open, bbId, onClose }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [statusTone, setStatusTone] = useState('info');
   const [busyId, setBusyId] = useState(null);
+  const ctrlRef = useRef(null);
 
-  const loadRequests = useCallback(async () => {
+  const loadRequests = useCallback(async (signal) => {
     setLoading(true);
     try {
-      const all = await campusApi('bb-requests');
+      const all = await campusApi('bb-requests', {}, signal);
+      if (signal?.aborted) return;
       const rows = bbId ? all.filter((x) => x.id === bbId) : all;
       setItems(rows);
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      if (!signal?.aborted) {
+        setStatusTone('error');
+        setStatusMsg(err.message);
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [bbId]);
 
   useEffect(() => {
+    ctrlRef.current?.abort();
     if (!open) {
       setStatusMsg('');
-      return;
+      return undefined;
     }
-    void loadRequests();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
+    void loadRequests(controller.signal);
+    return () => controller.abort();
   }, [open, loadRequests]);
 
   const handleFreezeUpload = async (event, item) => {
@@ -83,9 +98,10 @@ export function BbUploadDialog({ open, bbId, onClose }) {
   return (
     <MdDialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busyId) onClose?.(); }}
+      closedBy={busyId ? 'none' : 'any'}
       title="Blackboard 作业附件准备"
-      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
+      footer={<MdButton variant="tonal" disabled={Boolean(busyId)} onClick={onClose}>关闭</MdButton>}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
         在此选好附件并冻结，然后回到对话让助手提交。最终确认与官方回执都在对话里完成。
@@ -159,7 +175,7 @@ export function BbUploadDialog({ open, bbId, onClose }) {
                   {(prepared.files ?? []).map((f, idx) => (
                     <div key={idx} className="uc-tool-item uc-tabular">
                       <span>{f.filename}</span>
-                      <span className="uc-muted">{f.sizeBytes} 字节</span>
+                      <span className="uc-muted">{formatFileSize(f.sizeBytes)}</span>
                     </div>
                   ))}
                   {prepared.comment ? (
@@ -201,6 +217,7 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
   const [statusMsg, setStatusMsg] = useState('');
   const [statusTone, setStatusTone] = useState('info');
   const [roomsResult, setRoomsResult] = useState(null);
+  const [roomsPage, setRoomsPage] = useState(1);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [bookingView, setBookingView] = useState(null);
   const [officialRecords, setOfficialRecords] = useState(null);
@@ -210,38 +227,50 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
   const endRef = useRef(null);
   const purposeRef = useRef(null);
   const participantsRef = useRef(null);
+  const prepareFormRef = useRef(null);
+  const ctrlRef = useRef(null);
+  const actionSeqRef = useRef(0);
 
-  const checkBooking = useCallback(async (targetPlanId) => {
+  const checkBooking = useCallback(async (targetPlanId, signal) => {
+    const seq = ++actionSeqRef.current;
     setBusy(true);
     setStatusMsg('');
     try {
-      const res = await campusApi('library-booking-status', { planId: targetPlanId });
+      const res = await campusApi('library-booking-status', { planId: targetPlanId }, signal);
+      if (signal?.aborted || seq !== actionSeqRef.current) return;
       if (res.plan?.date) setDate(res.plan.date);
       setBookingView(res);
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      if (!signal?.aborted && seq === actionSeqRef.current) {
+        setStatusTone('error');
+        setStatusMsg(err.message);
+      }
     } finally {
-      setBusy(false);
+      if (!signal?.aborted && seq === actionSeqRef.current) setBusy(false);
     }
   }, []);
 
   useEffect(() => {
+    ctrlRef.current?.abort();
     if (!open) {
       setRoomsResult(null);
+      setRoomsPage(1);
       setSelectedRoom(null);
       setBookingView(null);
       setOfficialRecords(null);
       setUnresolvedList(null);
       setStatusMsg('');
-      return;
+      return undefined;
     }
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     const today = shIsoDate();
     setDate(today);
-    if (planId) void checkBooking(planId);
+    if (planId) void checkBooking(planId, controller.signal);
     (async () => {
       try {
-        const res = await campusApi('library-space-categories');
+        const res = await campusApi('library-space-categories', {}, controller.signal);
+        if (controller.signal.aborted) return;
         const list = res.items ?? [];
         setCategories(list);
         if (list.length) setKindId(String(list[0].kindId));
@@ -250,14 +279,30 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
           setStatusMsg(res.message);
         }
       } catch (err) {
-        setStatusTone('error');
-        setStatusMsg(err.message);
+        if (!controller.signal.aborted) {
+          setStatusTone('error');
+          setStatusMsg(err.message);
+        }
       }
     })();
+    return () => controller.abort();
   }, [open, planId, checkBooking]);
+
+  useEffect(() => {
+    if (!selectedRoom || !prepareFormRef.current) return;
+    const reduceMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    prepareFormRef.current.scrollIntoView?.({
+      behavior: reduceMotion ? 'auto' : 'smooth',
+      block: 'nearest'
+    });
+  }, [selectedRoom]);
 
   const queryRooms = async (page = 1) => {
     if (!kindId) return;
+    const seq = ++actionSeqRef.current;
+    ctrlRef.current?.abort();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     setBusy(true);
     setSelectedRoom(null);
     setStatusMsg('');
@@ -267,13 +312,17 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
         kindId: Number(kindId),
         page,
         limit: 15
-      });
+      }, controller.signal);
+      if (controller.signal.aborted || seq !== actionSeqRef.current) return;
+      setRoomsPage(page);
       setRoomsResult(res);
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) {
+        setStatusTone('error');
+        setStatusMsg(err.message);
+      }
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) setBusy(false);
     }
   };
 
@@ -302,44 +351,59 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
   };
 
   const loadOfficial = async () => {
+    const seq = ++actionSeqRef.current;
+    ctrlRef.current?.abort();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     setBusy(true);
     try {
-      const res = await campusApi('library-booking-reservations', { date });
+      const res = await campusApi('library-booking-reservations', { date }, controller.signal);
+      if (controller.signal.aborted || seq !== actionSeqRef.current) return;
       setOfficialRecords(res);
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) {
+        setStatusTone('error');
+        setStatusMsg(err.message);
+      }
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) setBusy(false);
     }
   };
 
   const loadUnresolved = async () => {
+    const seq = ++actionSeqRef.current;
+    ctrlRef.current?.abort();
+    const controller = new AbortController();
+    ctrlRef.current = controller;
     setBusy(true);
     try {
-      const res = await campusApi('library-booking-unresolved');
+      const res = await campusApi('library-booking-unresolved', {}, controller.signal);
+      if (controller.signal.aborted || seq !== actionSeqRef.current) return;
       setUnresolvedList(res);
     } catch (err) {
-      setStatusTone('error');
-      setStatusMsg(err.message);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) {
+        setStatusTone('error');
+        setStatusMsg(err.message);
+      }
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted && seq === actionSeqRef.current) setBusy(false);
     }
   };
 
   return (
     <MdDialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
       size="lg"
       title="西区图书馆学习空间预约"
-      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
+      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <SafeLink href="https://ic.lib.ustc.edu.cn/">官方预约系统</SafeLink>
         <div style={{ display: 'flex', gap: 8 }}>
           <MdButton variant="outlined" size="sm" disabled={busy} onClick={() => void loadOfficial()}>
-            查询该日本人的官方预约
+            查询当日我的官方预约
           </MdButton>
           <MdButton variant="outlined" size="sm" disabled={busy} onClick={() => void loadUnresolved()}>
             待核实预约
@@ -415,7 +479,13 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
 
       {/* Prepare Form for Selected Room */}
       {selectedRoom ? (
-        <form onSubmit={(e) => void prepareRoom(e)} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <form
+          key={selectedRoom.devId}
+          ref={prepareFormRef}
+          onSubmit={(e) => void prepareRoom(e)}
+          className="uc-surface-card"
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
           <strong>准备预约：{selectedRoom.devName}</strong>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <label className="uc-field">
@@ -478,9 +548,13 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
               ) : null}
             </div>
           ))}
-          {roomsResult.nextPage ? (
-            <div>
-              <MdButton variant="outlined" size="sm" disabled={busy} onClick={() => void queryRooms(roomsResult.nextPage)}>
+          {(roomsPage > 1 || roomsResult.nextPage) ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <MdButton variant="outlined" size="sm" disabled={busy || roomsPage <= 1} onClick={() => void queryRooms(roomsPage - 1)}>
+                上一页
+              </MdButton>
+              <span className="uc-muted uc-tabular">第 {roomsPage} 页</span>
+              <MdButton variant="outlined" size="sm" disabled={busy || !roomsResult.nextPage} onClick={() => void queryRooms(roomsResult.nextPage)}>
                 下一页
               </MdButton>
             </div>

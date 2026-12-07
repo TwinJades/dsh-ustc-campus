@@ -1,0 +1,339 @@
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { CAMPUS_REPOSITORY_URL, campusApi, safeExternalUrl } from './api.mjs';
+import { CopyIcon, GitHubIcon, InfoIcon, RefreshIcon } from './icons.jsx';
+import { MdBadge, MdButton, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
+
+const POLL_INTERVAL_MS = 1500;
+const POLL_TIMEOUT_MS = 20_000;
+
+function isDisconnectError(err) {
+  const msg = String(err?.message ?? '');
+  return (
+    err?.name === 'TypeError'
+    || /Failed to fetch|NetworkError|fetch|HTTP 404|HTTP 502|HTTP 503/i.test(msg)
+  );
+}
+
+export function PluginInfoDrawer({ onShowSnackbar }) {
+  const drawerId = useId();
+  const triggerRef = useRef(null);
+  const drawerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const pollTimerRef = useRef(null);
+
+  const [info, setInfo] = useState(null);
+  const [check, setCheck] = useState(null);
+  const [job, setJob] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const syncPosition = useCallback(() => {
+    const el = drawerRef.current;
+    const btn = triggerRef.current;
+    if (!el || !btn) return;
+    const rect = btn.getBoundingClientRect();
+    el.style.setProperty('--uc-info-x', `${Math.round(rect.right)}px`);
+    el.style.setProperty('--uc-info-y', `${Math.round(rect.bottom + 6)}px`);
+  }, []);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controller = new AbortController();
+
+    campusApi('plugin-info', {}, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setInfo(res);
+        if (res?.latestCheck) setCheck(res.latestCheck);
+        if (res?.updateJob) setJob(res.updateJob);
+      })
+      .catch(() => { /* ignore silent info load error */ });
+
+    campusApi('plugin-check-update', { force: false }, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setCheck(res);
+      })
+      .catch(() => { /* ignore silent update check error */ });
+
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      stopPolling();
+    };
+  }, [stopPolling]);
+
+  useEffect(() => {
+    const el = drawerRef.current;
+    if (!el) return undefined;
+    const onToggle = (event) => {
+      if (event.newState === 'open') syncPosition();
+    };
+    const onViewport = () => {
+      if (el.matches?.(':popover-open')) syncPosition();
+    };
+    el.addEventListener?.('toggle', onToggle);
+    window.addEventListener?.('resize', onViewport);
+    window.addEventListener?.('scroll', onViewport, true);
+    return () => {
+      el.removeEventListener?.('toggle', onToggle);
+      window.removeEventListener?.('resize', onViewport);
+      window.removeEventListener?.('scroll', onViewport, true);
+    };
+  }, [syncPosition]);
+
+  const scheduleHotReload = useCallback((versionLabel) => {
+    setTimeout(() => {
+      if (!mountedRef.current) return;
+      onShowSnackbar?.({ message: `已更新至 v${versionLabel}，正在刷新界面…` });
+      window.location?.reload?.();
+    }, 1000);
+  }, [onShowSnackbar]);
+
+  const pollUntilSettled = useCallback((targetVersion, startedAt = Date.now()) => {
+    stopPolling();
+    const tick = async () => {
+      if (!mountedRef.current) return;
+      try {
+        const nextInfo = await campusApi('plugin-info', {});
+        if (!mountedRef.current) return;
+        setInfo(nextInfo);
+        if (nextInfo?.latestCheck) setCheck(nextInfo.latestCheck);
+        const nextJob = nextInfo?.updateJob ?? null;
+        if (nextJob) setJob(nextJob);
+
+        if (nextJob?.state === 'updated_hot' || (targetVersion && nextInfo?.version === targetVersion)) {
+          setApplying(false);
+          setJob((prev) => ({
+            ...(prev ?? {}),
+            state: 'updated_hot',
+            toVersion: targetVersion ?? nextInfo?.version ?? prev?.toVersion ?? null,
+            message: `已更新至 v${targetVersion ?? nextInfo?.version}，正在刷新界面…`
+          }));
+          scheduleHotReload(targetVersion ?? nextInfo?.version ?? '');
+          return;
+        }
+        if (nextJob && nextJob.state !== 'replacing') {
+          setApplying(false);
+          return;
+        }
+      } catch {
+        /* expected during self-unload / restart window */
+      }
+      if (Date.now() - startedAt >= POLL_TIMEOUT_MS) {
+        setApplying(false);
+        setErrorMsg('热替换耗时较长，请稍后刷新界面或重启 DSH 确认版本。');
+        return;
+      }
+      pollTimerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
+    };
+    pollTimerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
+  }, [scheduleHotReload, stopPolling]);
+
+  const handleCheckUpdate = async () => {
+    setChecking(true);
+    setErrorMsg('');
+    try {
+      const next = await campusApi('plugin-check-update', { force: true });
+      if (!mountedRef.current) return;
+      setCheck(next);
+      if (next?.error) setErrorMsg(next.error);
+    } catch (err) {
+      if (mountedRef.current) setErrorMsg(err.message);
+    } finally {
+      if (mountedRef.current) setChecking(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    const targetVersion = check?.latestVersion;
+    setApplying(true);
+    setErrorMsg('');
+    setJob({
+      state: 'replacing',
+      fromVersion: info?.version ?? check?.currentVersion ?? '',
+      toVersion: targetVersion ?? null,
+      localTgzPath: null,
+      message: '正在下载并替换插件，请勿关闭应用…',
+      copyHint: null,
+      restartRequired: false
+    });
+    try {
+      const result = await campusApi('plugin-apply-update', targetVersion ? { targetVersion } : {});
+      if (!mountedRef.current) return;
+      setJob(result);
+      if (result?.state === 'replacing') {
+        pollUntilSettled(targetVersion ?? result.toVersion);
+        return;
+      }
+      setApplying(false);
+      if (result?.state === 'updated_hot') {
+        scheduleHotReload(result.toVersion ?? targetVersion ?? '');
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (isDisconnectError(err)) {
+        pollUntilSettled(targetVersion);
+      } else {
+        setApplying(false);
+        setErrorMsg(err.message);
+      }
+    }
+  };
+
+  const handleCopyPath = async (text) => {
+    try {
+      await navigator.clipboard?.writeText?.(text);
+      onShowSnackbar?.({ message: '已复制本地安装包路径' });
+    } catch {
+      onShowSnackbar?.({ message: '复制失败，请手动选中路径复制' });
+    }
+  };
+
+  const repoHref = safeExternalUrl(info?.repositoryUrl ?? CAMPUS_REPOSITORY_URL);
+  const releaseHref = safeExternalUrl(check?.releaseUrl ?? info?.releasesUrl ?? `${CAMPUS_REPOSITORY_URL}/releases`);
+  const versionText = info?.version ?? check?.currentVersion;
+  const hasUpdate = Boolean(check?.hasUpdate && check?.latestVersion);
+
+  return (
+    <div className="uc-info-trigger-wrap">
+      <MdIconButton
+        buttonRef={triggerRef}
+        label="插件信息与更新"
+        {...{ popovertarget: drawerId }}
+        onClick={syncPosition}
+      >
+        <InfoIcon />
+      </MdIconButton>
+      {hasUpdate ? <span className="uc-icon-badge-dot" aria-label="发现新版本" /> : null}
+
+      <div
+        id={drawerId}
+        ref={drawerRef}
+        popover="auto"
+        className="uc-info-drawer"
+        role="region"
+        aria-label="插件信息与更新"
+      >
+        <div className="uc-account-row uc-account-row--spread">
+          <div>
+            <strong>科大校园工作台</strong>
+            <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+              {versionText ? `当前版本 v${versionText}` : '正在读取版本信息…'}
+            </div>
+          </div>
+          {repoHref ? (
+            <SafeLink
+              href={repoHref}
+              className="uc-icon-btn"
+              showIcon={false}
+              aria-label="打开项目 GitHub 仓库（新窗口）"
+              title="项目 GitHub 仓库"
+            >
+              <GitHubIcon />
+            </SafeLink>
+          ) : null}
+        </div>
+
+        {check ? (
+          <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="uc-account-row uc-account-row--spread">
+              <span>
+                {hasUpdate ? `发现新版本 v${check.latestVersion}` : (check.latestVersion ? `已是最新版本（v${check.latestVersion}）` : '暂无新版本')}
+              </span>
+              {hasUpdate ? <MdBadge tone="warning">可更新</MdBadge> : null}
+            </div>
+            {hasUpdate && check.tgzAvailable === false ? (
+              <MdStatusBanner tone="warning">
+                当前 Release 暂未检测到 `.tgz` 安装包，可前往 GitHub Releases 查看。
+              </MdStatusBanner>
+            ) : null}
+          </div>
+        ) : null}
+
+        {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+
+        {job ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {job.state === 'replacing' ? (
+              <MdStatusBanner tone="info">{job.message || '正在下载并替换插件…'}</MdStatusBanner>
+            ) : null}
+            {job.state === 'updated_hot' ? (
+              <MdStatusBanner tone="success">
+                {`已更新至 v${job.toVersion ?? ''}，正在刷新界面…`}
+              </MdStatusBanner>
+            ) : null}
+            {job.state === 'restart_required' ? (
+              <MdStatusBanner tone="success">
+                {`新版 v${job.toVersion ?? ''} 已自动安装完成，重启 DSH 后生效`}
+              </MdStatusBanner>
+            ) : null}
+            {job.state === 'fallback_manual' ? (
+              <div className="uc-surface-card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <MdStatusBanner tone="warning">{job.message}</MdStatusBanner>
+                {job.localTgzPath ? (
+                  <>
+                    <code style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', overflowWrap: 'anywhere' }}>
+                      {job.localTgzPath}
+                    </code>
+                    <MdButton
+                      variant="tonal"
+                      size="sm"
+                      icon={<CopyIcon size={14} />}
+                      onClick={() => void handleCopyPath(job.localTgzPath)}
+                    >
+                      一键复制路径
+                    </MdButton>
+                  </>
+                ) : null}
+                <span className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+                  请在 DSH 插件管理页粘贴该 `.tgz` 路径完成安装。
+                </span>
+              </div>
+            ) : null}
+            {job.state === 'failed' ? (
+              <MdStatusBanner tone="error">{job.message}</MdStatusBanner>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="uc-account-row">
+          <MdButton
+            variant="outlined"
+            size="sm"
+            disabled={checking || applying}
+            icon={<RefreshIcon size={15} className={checking ? 'uc-icon-spin' : ''} />}
+            onClick={() => void handleCheckUpdate()}
+          >
+            {checking ? '检查中…' : '检查更新'}
+          </MdButton>
+
+          {hasUpdate && check?.tgzAvailable !== false ? (
+            <MdButton
+              variant="filled"
+              size="sm"
+              disabled={applying}
+              onClick={() => void handleApplyUpdate()}
+            >
+              {applying ? '更新中…' : '立即更新'}
+            </MdButton>
+          ) : null}
+
+          {releaseHref ? (
+            <SafeLink href={releaseHref} className="uc-link" style={{ marginInlineStart: 'auto' }}>
+              Releases
+            </SafeLink>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

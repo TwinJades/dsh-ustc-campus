@@ -1,12 +1,13 @@
-export { CAMPUSES, FEED_CATEGORY_LABELS } from '../campus-contract.mjs';
+export { CAMPUSES, FEED_CATEGORY_LABELS, SOURCE_URL } from '../campus-contract.mjs';
 
 export const DAY_MS = 86_400_000;
+export const SNACKBAR_DURATION_MS = 4500;
 export const SHANGHAI_TZ = 'Asia/Shanghai';
 export const PANEL_ID = 'ustc-campus';
 export const THEME_STORAGE_KEY = 'ustc-campus.theme';
 const PALETTE_STORAGE_KEY = 'ustc-campus.palette';
 const NAV_STORAGE_KEY = 'ustc-campus.navigation';
-export const DEFAULT_NAV_ORDER = Object.freeze(['agenda', 'feed', 'services']);
+export const DEFAULT_NAV_ORDER = Object.freeze(['agenda', 'feed', 'services', 'notifai']);
 let sessionNavOrder;
 
 function normalizeNavOrder(order) {
@@ -50,22 +51,26 @@ export const CAMPUS_REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-camp
 
 const WEEKDAY_SHORT = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
+const SH_DATE_FORMAT = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: SHANGHAI_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+
+const SH_CLOCK_FORMAT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: SHANGHAI_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23'
+});
+
 export function shIsoDate(ms = Date.now()) {
-  return new Intl.DateTimeFormat('sv-SE', {
-    timeZone: SHANGHAI_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(ms);
+  return SH_DATE_FORMAT.format(ms);
 }
 
 export function shClock(ms) {
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: SHANGHAI_TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23'
-  }).format(ms);
+  return SH_CLOCK_FORMAT.format(ms);
 }
 
 export function shCurrentMinutes(ms = Date.now()) {
@@ -140,7 +145,10 @@ export async function campusApi(op, data = {}, signal) {
   const result = await response.json().catch(() => {
     throw new Error(`校园服务未返回有效结果（HTTP ${response.status}）`);
   });
-  if (!response.ok) throw new Error(result?.error ?? `HTTP ${response.status}`);
+  if (!result || typeof result !== 'object') {
+    throw new Error(`校园服务返回格式异常（HTTP ${response.status}）`);
+  }
+  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
   return result.value;
 }
 
@@ -153,7 +161,10 @@ export async function campusUploadBb(formData, signal) {
   const result = await response.json().catch(() => {
     throw new Error(`上传未返回有效结果（HTTP ${response.status}）`);
   });
-  if (!response.ok) throw new Error(result?.error ?? `HTTP ${response.status}`);
+  if (!result || typeof result !== 'object') {
+    throw new Error(`上传返回格式异常（HTTP ${response.status}）`);
+  }
+  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
   return result.value;
 }
 

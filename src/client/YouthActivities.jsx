@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { campusApi } from './api.mjs';
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from './icons.jsx';
 import { MdBadge, MdButton, MdDialog, MdIconButton, MdSegmentedButton, MdStatusBanner } from './ui.jsx';
+import { formatYouthQuota, formatYouthTimeWindow } from './youth-format.mjs';
 
 const PAGE_SIZE = 20;
 const CREDIT_PAGE_SIZE = 20;
@@ -35,29 +36,6 @@ function positiveInt(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
-function timeText(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(text);
-  return match ? `${match[1]} ${match[2]}` : text;
-}
-
-function timeWindow(start, end) {
-  const from = timeText(start);
-  const to = timeText(end);
-  if (!from || !to || from === to) return from || to;
-  return from.slice(0, 10) === to.slice(0, 10) ? `${from} – ${to.slice(11)}` : `${from} – ${to}`;
-}
-
-function quotaText(item) {
-  if (item.isSeries) return '各场次为准';
-  const unit = item.unit === 'team' ? '队' : '人';
-  const parts = [];
-  if (item.enrollmentRatio) parts.push(`报名 ${item.enrollmentRatio}${unit}`);
-  if (Number.isSafeInteger(item.remainingSlots) && item.remainingSlots >= 0) parts.push(`余 ${item.remainingSlots}${unit}`);
-  if (!parts.length && item.unlimited === true) parts.push('不限');
-  return parts.join(' · ');
-}
-
 function totalPagesOf(total, pageSize) {
   const size = positiveInt(pageSize) || PAGE_SIZE;
   return Math.max(1, Math.min(MAX_PAGE, Math.ceil((total || 1) / size)));
@@ -73,6 +51,8 @@ function useLatestRead() {
     controllerRef.current = null;
   }, []);
 
+  useEffect(() => cancel, [cancel]);
+
   const run = useCallback((key, request) => {
     controllerRef.current?.abort();
     const controller = new AbortController();
@@ -80,7 +60,7 @@ function useLatestRead() {
     setSnapshot({ key, loading: true });
     request(controller.signal).then(
       value => { if (controllerRef.current === controller) setSnapshot({ key, value }); },
-      error => { if (controllerRef.current === controller) setSnapshot({ key, error: error.message }); }
+      error => { if (controllerRef.current === controller && !controller.signal.aborted) setSnapshot({ key, error: error.message }); }
     );
   }, []);
 
@@ -105,7 +85,7 @@ function Pager({ label, total, page, totalPages, onPage }) {
 }
 
 function ActivityRow({ item, onOpen }) {
-  const quota = quotaText(item);
+  const quota = formatYouthQuota(item);
   const registered = item.registered === true;
   return (
     <li className="uc-tool-item" style={ROW}>
@@ -124,7 +104,7 @@ function ActivityRow({ item, onOpen }) {
       <div className="uc-feed-meta uc-tabular">
         {LIST_FIELDS.map(([start, end, label]) => {
           if (start === 'holdStart' && item.isSeries) return <span key={start}>举办：见各场次</span>;
-          const text = end ? timeWindow(item[start], item[end]) : item[start];
+          const text = end ? formatYouthTimeWindow(item[start], item[end]) : item[start];
           return <span key={start}>{label}：{text || '未提供'}</span>;
         })}
         <span>学时：{item.hours != null ? item.hours : '未提供'}</span>
@@ -252,7 +232,7 @@ function ReadState({ snapshot, fallback, onRetry, children }) {
   if (!snapshot || snapshot.loading) return <span className="uc-muted" role="status">正在读取…</span>;
   if (snapshot.error || snapshot.value?.state !== 'ok') {
     return (
-      <MdStatusBanner tone="warning" action={<MdButton onClick={onRetry}>重试</MdButton>}>
+      <MdStatusBanner tone="warning" action={<MdButton size="sm" onClick={onRetry}>重试</MdButton>}>
         {snapshot.error || snapshot.value?.message || fallback}
       </MdStatusBanner>
     );
@@ -291,6 +271,10 @@ export function YouthActivities({ onOpenDetail, revision }) {
       cancelCredits();
       runList(listKey, signal => campusApi('youth-list', { mode: tab, page, pageSize: PAGE_SIZE, keyword }, signal));
     }
+    return () => {
+      cancelList();
+      cancelCredits();
+    };
   }, [open, creditsVisible, listKey, creditsKey, creditsPage, page, tab, keyword, runList, runCredits, cancelList, cancelCredits]);
 
   const close = useCallback(() => setOpen(false), []);
@@ -317,8 +301,14 @@ export function YouthActivities({ onOpenDetail, revision }) {
 
   return (
     <>
-      <MdButton onClick={() => setOpen(true)}>二课</MdButton>
-      <MdDialog open={open} onClose={close} size="lg" title="第二课堂">
+      <MdButton variant="tonal" size="sm" onClick={() => setOpen(true)}>二课</MdButton>
+      <MdDialog
+        open={open}
+        onClose={close}
+        size="lg"
+        title="第二课堂"
+        footer={<MdButton variant="tonal" size="sm" onClick={close}>关闭</MdButton>}
+      >
         <div style={{ overflowX: 'auto' }}>
           <MdSegmentedButton options={TABS} value={tab} onChange={selectTab} ariaLabel="二课列表" />
         </div>
@@ -334,7 +324,6 @@ export function YouthActivities({ onOpenDetail, revision }) {
         ) : (
           <>
             <form className="uc-search-bar" onSubmit={submitKeyword} role="search">
-              <SearchIcon size={17} />
               <input
                 type="search"
                 aria-label="搜索二课活动"

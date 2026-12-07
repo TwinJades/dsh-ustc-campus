@@ -2,34 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { campusApi, shClock, shIsoDate } from './api.mjs';
 import { ChevronLeftIcon } from './icons.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner } from './ui.jsx';
+import { formatYouthQuota, formatYouthTimeText, formatYouthTimeWindow } from './youth-format.mjs';
 
 const WAITING = new Set(['uncertain', 'busy', 'executing', 'processing']);
 
-function timeText(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(text);
-  return match ? `${match[1]} ${match[2]}` : text;
-}
-
-function timeWindow(start, end) {
-  const from = timeText(start);
-  const to = timeText(end);
-  if (!from || !to || from === to) return from || to;
-  return from.slice(0, 10) === to.slice(0, 10) ? `${from} – ${to.slice(11)}` : `${from} – ${to}`;
-}
-
 function quotaText(data) {
-  if (data.isSeries) return '名额见各场次';
-  const unit = data.unit === 'team' ? '队' : '人';
-  const parts = [];
-  if (data.enrollmentRatio) parts.push(`报名 ${data.enrollmentRatio}`);
-  else {
-    if (Number.isSafeInteger(data.enrolledCount)) parts.push(`报名 ${data.enrolledCount}${unit}`);
-    if (Number.isSafeInteger(data.capacity)) parts.push(`上限 ${data.capacity}${unit}`);
-  }
-  if (Number.isSafeInteger(data.remainingSlots) && data.remainingSlots >= 0) parts.push(`余 ${data.remainingSlots}${unit}`);
-  if (!parts.length && data.unlimited === true) parts.push('名额不限');
-  return parts.join(' · ');
+  return formatYouthQuota(data, { seriesFallback: '名额见各场次', unlimitedFallback: '名额不限' });
 }
 
 function useDetail(itemId) {
@@ -60,7 +38,7 @@ function SlotList({ children, onSelect, buttonRefs }) {
           onClick={() => onSelect(child)}>
           <span className="uc-youth-series-title">{child.title}</span>
           <span className="uc-youth-series-meta uc-muted uc-tabular">{[
-            timeWindow(child.holdStart, child.holdEnd) || '举办时间待公布', child.location, quotaText(child)
+            formatYouthTimeWindow(child.holdStart, child.holdEnd) || '举办时间待公布', child.location, quotaText(child)
           ].filter(Boolean).join(' · ')}</span>
         </button>
       ))}
@@ -73,7 +51,7 @@ function nextSlot(children) {
   const current = `${shIsoDate(now)} ${shClock(now)}`;
   let next = '';
   for (const child of children ?? []) {
-    const value = timeText(child.holdStart);
+    const value = formatYouthTimeText(child.holdStart);
     if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(value) && value >= current && (!next || value < next)) next = value;
   }
   return next;
@@ -93,8 +71,8 @@ function EventInfo({ data, registered, onSelect, buttonRefs, onRetry }) {
       </div>
       <div className="uc-feed-meta uc-tabular">
         {next && <span>下一场：{next}</span>}
-        {!data.isSeries && <span>举办：{timeWindow(data.holdStart, data.holdEnd) || '时间待公布'}</span>}
-        {(data.applyStart || data.applyEnd) && <span>报名：{timeWindow(data.applyStart, data.applyEnd)}</span>}
+        {!data.isSeries && <span>举办：{formatYouthTimeWindow(data.holdStart, data.holdEnd) || '时间待公布'}</span>}
+        {(data.applyStart || data.applyEnd) && <span>报名：{formatYouthTimeWindow(data.applyStart, data.applyEnd)}</span>}
         {!data.isSeries && data.location && <span>地点：{data.location}</span>}
         {data.organizer && <span>组织方：{data.organizer}</span>}
         {data.sponsor && data.sponsor !== data.organizer && <span>主办：{data.sponsor}</span>}
@@ -107,7 +85,7 @@ function EventInfo({ data, registered, onSelect, buttonRefs, onRetry }) {
         {quota && <span>{quota}</span>}
       </div>
       {data.imageUrl && <img className="uc-youth-detail-image" src={data.imageUrl} alt={`${data.title}的活动海报`}
-        fetchpriority="low" decoding="async" referrerPolicy="no-referrer" />}
+        fetchPriority="low" decoding="async" referrerPolicy="no-referrer" />}
       {data.summary && <p className="uc-youth-detail-text">{data.summary}</p>}
       {data.summaryTruncated && <p className="uc-muted">说明较长，剩余内容请到青春科大查看。</p>}
       {data.cancelRuleNote && <p className="uc-youth-detail-text uc-muted">取消规则：{data.cancelRuleNote}</p>}
@@ -219,7 +197,7 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
       {ready ? <>
         <strong>{result.plan.title}</strong>
         <div className="uc-feed-meta uc-tabular">{[
-          timeWindow(result.plan.holdStart, result.plan.holdEnd), result.plan.location, result.plan.organizer
+          formatYouthTimeWindow(result.plan.holdStart, result.plan.holdEnd), result.plan.location, result.plan.organizer
         ].filter(Boolean).join(' · ')}</div>
         <p className="uc-muted">确认后会向青春科大提交，并核对校方记录。</p>
       </> : <>

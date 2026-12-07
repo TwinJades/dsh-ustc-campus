@@ -5,8 +5,10 @@ import {
   INTERESTS_STORAGE_KEY,
   shClock,
   shIsoDate,
+  SNACKBAR_DURATION_MS,
   triggerAgendaRefresh
 } from './api.mjs';
+import { FeedProfileDialog } from './FeedProfileDialog.jsx';
 import {
   BookmarkIcon,
   ChevronLeftIcon,
@@ -138,6 +140,8 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [likedIds, setLikedIds] = useState(() => new Set());
   const [hiddenIds, setHiddenIds] = useState(() => new Set());
+  const [savingIds, setSavingIds] = useState(() => new Set());
+  const [likingIds, setLikingIds] = useState(() => new Set());
   const [showSourcesSummary, setShowSourcesSummary] = useState(false);
   const [youthFetchedAt, setYouthFetchedAt] = useState(null);
 
@@ -150,6 +154,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
   const containerRef = useRef(null);
   const seqRef = useRef(0);
+  const feedCtrlRef = useRef(null);
+  const syncCtrlRef = useRef(null);
+  const savingLockRef = useRef(new Set());
+  const likingLockRef = useRef(new Set());
   const prevAccountRef = useRef(accountVersion);
   const pendingDislikesRef = useRef(new Map());
   const pendingSearchRecordRef = useRef(false);
@@ -170,41 +178,54 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
   const loadFeed = useCallback(async () => {
     const seq = ++seqRef.current;
+    feedCtrlRef.current?.abort();
+    const controller = new AbortController();
+    feedCtrlRef.current = controller;
     const recordSearch = pendingSearchRecordRef.current;
     pendingSearchRecordRef.current = false;
     const args = recordSearch ? { ...buildQueryArgs(), recordSearch: true } : buildQueryArgs();
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await campusApi('feed', args);
-      if (seq === seqRef.current) {
-        setFeedData(data);
-        if (Number.isInteger(data?.page) && data.page >= 1 && data.page !== args.page) {
-          setPage(data.page);
-        }
+      const data = await campusApi('feed', args, controller.signal);
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      setFeedData(data);
+      if (Number.isInteger(data?.page) && data.page >= 1 && data.page !== args.page) {
+        setPage(data.page);
       }
     } catch (err) {
-      if (seq === seqRef.current) setErrorMsg(err.message);
+      if (!controller.signal.aborted && seq === seqRef.current) setErrorMsg(err.message);
     } finally {
-      if (seq === seqRef.current) setLoading(false);
+      if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
   }, [buildQueryArgs]);
 
   const syncFeed = useCallback(async (force = false) => {
-    const startSeq = seqRef.current;
+    syncCtrlRef.current?.abort();
+    const controller = new AbortController();
+    syncCtrlRef.current = controller;
+    const startArgs = latestArgsRef.current ?? buildQueryArgs();
+    const startKey = JSON.stringify(startArgs);
     setRefreshing(true);
     if (force) setErrorMsg('');
     try {
-      const data = await campusApi('refresh', { force, ...(latestArgsRef.current ?? buildQueryArgs()) });
-      if (seqRef.current === startSeq) {
+      const data = await campusApi('refresh', { force, ...startArgs }, controller.signal);
+      if (controller.signal.aborted) return;
+      const currentKey = JSON.stringify(latestArgsRef.current ?? buildQueryArgs());
+      if (currentKey === startKey) {
+        seqRef.current += 1;
         setFeedData(data);
+        setLoading(false);
+        if (Number.isInteger(data?.page) && data.page >= 1 && data.page !== startArgs.page) {
+          setPage(data.page);
+        }
       } else {
         void loadFeed();
       }
     } catch (err) {
-      if (force) setErrorMsg(err.message);
+      if (!controller.signal.aborted && force) setErrorMsg(err.message);
     } finally {
-      setRefreshing(false);
+      if (!controller.signal.aborted) setRefreshing(false);
     }
   }, [buildQueryArgs, loadFeed]);
 
@@ -238,8 +259,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     return () => clearInterval(timer);
   }, [active, syncFeed]);
 
-  // Flush pending dislikes on unmount
+  // Flush pending dislikes and abort requests on unmount
   useEffect(() => () => {
+    feedCtrlRef.current?.abort();
+    syncCtrlRef.current?.abort();
     for (const [id, entry] of pendingDislikesRef.current.entries()) {
       clearTimeout(entry.timer);
       void campusApi('feed-feedback', { action: 'dislike', itemId: id, item: entry.item }).catch(() => {});
@@ -276,6 +299,9 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   );
 
   const handleSaveToggle = async (item) => {
+    if (!item?.id || savingLockRef.current.has(item.id)) return;
+    savingLockRef.current.add(item.id);
+    setSavingIds(new Set(savingLockRef.current));
     const action = item.saved ? 'remove' : 'save';
     try {
       await campusApi('save', { id: item.id, action });
@@ -290,10 +316,16 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
       onShowSnackbar?.({ message: action === 'save' ? '已收藏到本地日程（未自动报名）' : '已从本地日程取消收藏' });
     } catch (err) {
       onShowSnackbar?.({ message: err.message });
+    } finally {
+      savingLockRef.current.delete(item.id);
+      setSavingIds(new Set(savingLockRef.current));
     }
   };
 
   const handleLike = async (item) => {
+    if (!item?.id || likingLockRef.current.has(item.id)) return;
+    likingLockRef.current.add(item.id);
+    setLikingIds(new Set(likingLockRef.current));
     try {
       await campusApi('feed-feedback', { action: 'like', itemId: item.id, item });
       setLikedIds((prev) => {
@@ -304,6 +336,9 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
       onShowSnackbar?.({ message: '已记录「有用」，将优化后续推荐' });
     } catch (err) {
       onShowSnackbar?.({ message: err.message });
+    } finally {
+      likingLockRef.current.delete(item.id);
+      setLikingIds(new Set(likingLockRef.current));
     }
   };
 
@@ -318,7 +353,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     const timer = setTimeout(() => {
       pendingDislikesRef.current.delete(item.id);
       void campusApi('feed-feedback', { action: 'dislike', itemId: item.id, item }).catch(() => {});
-    }, 4200);
+    }, SNACKBAR_DURATION_MS);
     pendingDislikesRef.current.set(item.id, { timer, item });
 
     onShowSnackbar?.({
@@ -453,7 +488,6 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
           }}
         >
           <div className="uc-search-bar">
-            <SearchIcon size={17} />
             <input
               type="search"
               aria-label="搜索资讯"
@@ -481,6 +515,9 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                 <CloseIcon size={15} />
               </MdIconButton>
             ) : null}
+            <MdIconButton type="submit" label="搜索" style={{ width: 30, height: 30 }}>
+              <SearchIcon size={17} />
+            </MdIconButton>
           </div>
 
           <MdChip
@@ -646,7 +683,11 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
 
                 <div className="uc-feed-meta uc-tabular">
                   {series ? <span>查看场次</span> : <>
-                    <span>{item.start == null ? `日期 ${item.date ?? '未注明'}` : item.date}</span>
+                    <span>
+                      {item.start != null || item.intent === 'activity'
+                        ? `活动时间：${item.date ?? '未注明'}`
+                        : `发布日期：${item.date ?? '未注明'}`}
+                    </span>
                     {item.time ? <span>{item.time}</span> : null}
                   </>}
                   {item.location ? <span>地点：{item.location}</span> : null}
@@ -669,6 +710,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                       <MdButton
                         variant={item.saved ? 'filled' : 'tonal'}
                         size="sm"
+                        disabled={savingIds.has(item.id)}
                         icon={<BookmarkIcon size={15} filled={Boolean(item.saved)} />}
                         onClick={() => void handleSaveToggle(item)}
                       >
@@ -687,6 +729,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
                     <MdButton
                       variant={liked ? 'tonal' : 'text'}
                       size="sm"
+                      disabled={likingIds.has(item.id)}
                       icon={<ThumbUpIcon size={15} />}
                       onClick={() => void handleLike(item)}
                     >
@@ -777,302 +820,6 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   );
 }
 
-function FeedProfileDialog({
-  open,
-  onClose,
-  localInterests,
-  onUpdateInterests,
-  onProfileChanged,
-  onShowSnackbar
-}) {
-  const [profile, setProfile] = useState(null);
-  const [tags, setTags] = useState(localInterests);
-  const [newTag, setNewTag] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
-
-  const loadProfile = useCallback(async () => {
-    setErrorMsg('');
-    try {
-      const data = await campusApi('feed-profile');
-      setProfile(data);
-      const merged = Array.from(new Set([...(data?.pinnedInterests ?? []), ...localInterests]));
-      setTags(merged);
-    } catch (err) {
-      setErrorMsg(err.message);
-    }
-  }, [localInterests]);
-
-  useEffect(() => {
-    if (open) void loadProfile();
-  }, [open, loadProfile]);
-
-  const persistTags = async (nextTags) => {
-    setBusy(true);
-    setErrorMsg('');
-    try {
-      const res = await campusApi('feed-feedback', { action: 'set_interests', interests: nextTags });
-      const saved = res?.pinnedInterests ?? nextTags;
-      setTags(saved);
-      onUpdateInterests?.(saved);
-      onProfileChanged?.();
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddTag = (e) => {
-    e.preventDefault();
-    const cleaned = newTag.trim();
-    if (!cleaned) return;
-    if (!tags.some((t) => t.toLowerCase() === cleaned.toLowerCase())) {
-      const next = [...tags, cleaned].slice(0, 24);
-      setNewTag('');
-      void persistTags(next);
-    } else {
-      setNewTag('');
-    }
-  };
-
-  const handleUnmute = async (action, key, value) => {
-    setBusy(true);
-    try {
-      await campusApi('feed-feedback', { action, [key]: value });
-      await loadProfile();
-      onProfileChanged?.();
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleUndoTune = async (adjustmentId) => {
-    setBusy(true);
-    setErrorMsg('');
-    try {
-      await campusApi('feed-tune', { action: 'undo', adjustmentId });
-      await loadProfile();
-      onProfileChanged?.();
-      onShowSnackbar?.({ message: '已撤销该话题微调' });
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
-  const [confirmError, setConfirmError] = useState('');
-
-  // Opening this confirmation is local only; the clearing RPC is sent by 清除 below.
-  const handleResetRequest = () => {
-    setConfirmError('');
-    setConfirmResetOpen(true);
-  };
-
-  const handleResetConfirm = async () => {
-    setBusy(true);
-    setConfirmError('');
-    try {
-      const res = await campusApi('feed-feedback', { action: 'reset', confirm: true });
-      setProfile(res?.profile ?? null);
-      setTags([]);
-      onUpdateInterests?.([]);
-      onProfileChanged?.();
-      setConfirmResetOpen(false);
-      onShowSnackbar?.({ message: '已清除本地推荐偏好画像与识别到的身份' });
-    } catch (err) {
-      setConfirmError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResumeAutoIdentity = async () => {
-    setBusy(true);
-    setErrorMsg('');
-    try {
-      const res = await campusApi('feed-profile-identity', { autoEnabled: true });
-      setProfile(res?.profile ?? null);
-      onProfileChanged?.();
-      onShowSnackbar?.({ message: '已恢复自动识别身份' });
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <MdDialog
-      open={open}
-      onClose={onClose}
-      title="兴趣偏好与本地推荐画像"
-      footer={(
-        <>
-          <MdButton
-            variant="text"
-            disabled={busy}
-            style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}
-            onClick={handleResetRequest}
-          >
-            清除画像
-          </MdButton>
-          <MdButton variant="tonal" onClick={onClose}>完成</MdButton>
-        </>
-      )}
-    >
-      <p className="uc-muted" style={{ margin: 0 }}>
-        所有推荐特征与反馈均保存在本机，用于为你排序校园活动与通知。
-      </p>
-
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
-
-      {/* Pinned Interests */}
-      <div className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>关注关键词</strong>
-        <form onSubmit={handleAddTag} style={{ display: 'flex', gap: 8 }}>
-          <input
-            className="uc-input"
-            placeholder="例如：Linux、人工智能、物理、志愿"
-            maxLength={60}
-            value={newTag}
-            onChange={(e) => setNewTag(e.target.value)}
-          />
-          <MdButton type="submit" variant="filled" size="sm" disabled={busy || !newTag.trim()}>
-            添加
-          </MdButton>
-        </form>
-        <div className="uc-chip-row">
-          {tags.length ? tags.map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              className="uc-chip uc-chip--selected"
-              title="点击移除"
-              disabled={busy}
-              onClick={() => void persistTags(tags.filter((x) => x !== tag))}
-            >
-              <span>{tag}</span>
-              <CloseIcon size={13} />
-            </button>
-          )) : <span className="uc-muted">暂未固定兴趣词</span>}
-        </div>
-      </div>
-
-      {/* Learned Profile Summary */}
-      {profile ? (
-        <div className="uc-surface-card--outlined uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>本机学习画像</strong>
-            <span className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-              正反馈 {profile.stats?.totalPositive ?? 0} · 负反馈 {profile.stats?.totalNegative ?? 0}
-            </span>
-          </div>
-
-          {profile.topics?.length ? (
-            <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>学到的话题与来源</div>
-              <div className="uc-chip-row">
-                {profile.topics.slice(0, 10).map((t) => (
-                  <MdBadge key={t.id} tone="secondary">
-                    {t.label}{t.sourceLabels?.length ? ` · ${t.sourceLabels.join('、')}` : ''}
-                  </MdBadge>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {profile.topicAdjustments?.length ? (
-            <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>对话微调（点击撤销）</div>
-              <div className="uc-chip-row">
-                {profile.topicAdjustments.slice(0, 8).map((a) => (
-                  <MdChip
-                    key={a.id}
-                    onClick={busy ? undefined : () => void handleUndoTune(a.id)}
-                    title="撤销这项话题微调"
-                  >
-                    {`${a.directionLabel}「${a.label}」·${a.strengthLabel} · ${a.sourceLabel}`}
-                  </MdChip>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {profile.mutedSources?.length ? (
-            <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>已屏蔽来源（点击恢复）</div>
-              <div className="uc-chip-row">
-                {profile.mutedSources.map((s) => (
-                  <MdChip key={s} onClick={() => void handleUnmute('unmute_source', 'source', s)}>
-                    恢复 {s}
-                  </MdChip>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {profile.mutedTopics?.length ? (
-            <div>
-              <div className="uc-field-label" style={{ marginBottom: 6 }}>已屏蔽话题（点击恢复）</div>
-              <div className="uc-chip-row">
-                {profile.mutedTopics.map((t) => (
-                  <MdChip key={t} onClick={() => void handleUnmute('unmute_topic', 'topic', t)}>
-                    恢复 {t}
-                  </MdChip>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-      {profile && !busy && profile.identity?.autoEnabled === false ? (
-        <MdStatusBanner
-          tone="info"
-          action={(
-            <MdButton variant="text" size="sm" onClick={() => void handleResumeAutoIdentity()}>
-              恢复自动识别
-            </MdButton>
-          )}
-        >
-          已停止自动识别身份，推荐仅按固定兴趣词与手动填写的身份排序。
-        </MdStatusBanner>
-      ) : null}
-
-      {/* Opening this confirmation is local only; the clearing RPC is sent by 清除 below. */}
-      <MdDialog
-        open={confirmResetOpen}
-        onClose={() => { if (!busy) setConfirmResetOpen(false); }}
-        closedBy={busy ? 'none' : 'any'}
-        size="sm"
-        title="清除画像与身份？"
-        footer={(
-          <>
-            <MdButton buttonRef={button => button?.setAttribute('autofocus', '')} variant="text" disabled={busy} onClick={() => setConfirmResetOpen(false)}>
-              取消
-            </MdButton>
-            <MdButton variant="filled" disabled={busy} style={{ background: 'var(--md-sys-color-error)' }} onClick={() => void handleResetConfirm()}>
-              清除
-            </MdButton>
-          </>
-        )}
-      >
-        <p style={{ margin: 0 }}>
-          将清除本机的学习信号、固定兴趣词、屏蔽来源与话题，以及手动填写和自动识别到的身份（年级、学院、校区等）。
-        </p>
-        <p className="uc-muted" style={{ margin: 0 }}>
-          清除后不再自动识别身份，可在本窗口中恢复。此操作无法撤销。
-        </p>
-        {confirmError ? <MdStatusBanner tone="error">{confirmError}</MdStatusBanner> : null}
-      </MdDialog>
-    </MdDialog>
-  );
-}
-
 function CustomFeedsDialog({ open, onClose, onChanged }) {
   const [subs, setSubs] = useState([]);
   const [label, setLabel] = useState('');
@@ -1082,22 +829,29 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [confirmRemoveId, setConfirmRemoveId] = useState(null);
 
-  const loadList = useCallback(async () => {
+  const loadList = useCallback(async (signal) => {
     setLoading(true);
     setErrorMsg('');
     try {
-      const list = await campusApi('feed-custom-list');
-      setSubs(Array.isArray(list) ? list : []);
+      const list = await campusApi('feed-custom-list', {}, signal);
+      if (!signal?.aborted) setSubs(Array.isArray(list) ? list : []);
     } catch (err) {
-      setErrorMsg(err.message);
+      if (!signal?.aborted) setErrorMsg(err.message);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (open) void loadList();
+    if (!open) {
+      setConfirmRemoveId(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    void loadList(controller.signal);
+    return () => controller.abort();
   }, [open, loadList]);
 
   const handleAdd = async (e) => {
@@ -1128,6 +882,7 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
     try {
       const res = await campusApi('feed-custom-remove', { id });
       setSubs(Array.isArray(res?.subscriptions) ? res.subscriptions : []);
+      setConfirmRemoveId(null);
       onChanged?.();
     } catch (err) {
       setErrorMsg(err.message);
@@ -1139,9 +894,10 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
   return (
     <MdDialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose(); }}
+      closedBy={busy ? 'none' : 'any'}
       title="自定义 RSS / Atom / JSON 订阅源"
-      footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
+      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
     >
       <form onSubmit={handleAdd} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>添加公开订阅源（仅限 https://）</strong>
@@ -1214,9 +970,24 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
                   {sub.itemCount ?? 0} 条 · {sub.error ? `抓取失败：${sub.error}` : sub.fetchedAt ? `更新于 ${shIsoDate(sub.fetchedAt)} ${shClock(sub.fetchedAt)}` : '待抓取'}
                 </div>
               </div>
-              <MdIconButton label={`移除 ${sub.label}`} disabled={busy} onClick={() => void handleRemove(sub.id)}>
-                <TrashIcon size={16} />
-              </MdIconButton>
+              {confirmRemoveId === sub.id ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                  <MdButton variant="text" size="sm" disabled={busy} onClick={() => setConfirmRemoveId(null)}>
+                    取消
+                  </MdButton>
+                  <MdButton variant="danger" size="sm" disabled={busy} onClick={() => void handleRemove(sub.id)}>
+                    确认移除
+                  </MdButton>
+                </div>
+              ) : (
+                <MdIconButton
+                  label={`移除 ${sub.label}`}
+                  disabled={busy}
+                  onClick={() => setConfirmRemoveId(sub.id)}
+                >
+                  <TrashIcon size={16} />
+                </MdIconButton>
+              )}
             </div>
           ))
         )}

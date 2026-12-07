@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useMemo, useState } from 'react';
+import React, { Component, useEffect, useMemo, useRef, useState } from 'react';
 import { ensureCampusStyles } from '../material.mjs';
 import { parseLocalResultLink } from '../result-links.mjs';
 import {
@@ -111,8 +111,9 @@ class ToolCardBoundary extends Component {
 
   render() {
     if (this.state.hasError) {
+      ensureCampusStyles();
       return (
-        <div className="uc-card-root">
+        <div className="uc-card-root" data-uc-theme={getResolvedTheme()} data-uc-palette={getThemePalette()}>
           <div className="uc-tool-card">
             <div className="uc-tool-sub">卡片渲染失败，请查看原始工具输出。</div>
           </div>
@@ -220,13 +221,14 @@ const EDIT_STATUS_META = {
   already_restored: { label: '已恢复', tone: 'neutral' }
 };
 
-function TaskCardRow({ item, onToggle }) {
+function TaskCardRow({ item, disabled = false, onToggle }) {
   return (
     <div className="uc-tool-item">
-      <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', flex: 1, minWidth: 0 }}>
+      <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: disabled ? 'wait' : 'pointer', flex: 1, minWidth: 0 }}>
         <input
           type="checkbox"
           className="uc-task-check"
+          disabled={disabled}
           checked={Boolean(item.done)}
           onChange={() => onToggle(item)}
         />
@@ -256,9 +258,13 @@ export function CalendarToolCard(props) {
 
   const [doneOverrides, setDoneOverrides] = useState({});
   const [toggleError, setToggleError] = useState('');
+  const [pendingIds, setPendingIds] = useState(() => new Set());
+  const pendingLockRef = useRef(new Set());
 
   const handleToggleDone = async (item) => {
-    if (!item?.id) return;
+    if (!item?.id || pendingLockRef.current.has(item.id)) return;
+    pendingLockRef.current.add(item.id);
+    setPendingIds(new Set(pendingLockRef.current));
     const current = Object.hasOwn(doneOverrides, item.id) ? doneOverrides[item.id] : Boolean(item.done);
     const next = !current;
     setToggleError('');
@@ -269,6 +275,9 @@ export function CalendarToolCard(props) {
     } catch (err) {
       setDoneOverrides((prev) => ({ ...prev, [item.id]: current }));
       setToggleError(err.message);
+    } finally {
+      pendingLockRef.current.delete(item.id);
+      setPendingIds(new Set(pendingLockRef.current));
     }
   };
 
@@ -299,6 +308,7 @@ export function CalendarToolCard(props) {
   if (isList) {
     const entries = Array.isArray(data.entries) ? data.entries : [];
     const unscheduled = Array.isArray(data.unscheduled) ? data.unscheduled : [];
+    const hiddenCount = Math.max(0, entries.length - 5) + Math.max(0, unscheduled.length - 4);
     const openLink = parseLocalResultLink(data.review?.url) ?? (data.from ? { date: data.from } : {});
     return (
       <CardShell
@@ -321,7 +331,7 @@ export function CalendarToolCard(props) {
             {entries.slice(0, 5).map((item) => {
               const effDone = Object.hasOwn(doneOverrides, item.id) ? doneOverrides[item.id] : item.done;
               if (item.kind === 'task') {
-                return <TaskCardRow key={item.id} item={{ ...item, done: effDone }} onToggle={handleToggleDone} />;
+                return <TaskCardRow key={item.id} item={{ ...item, done: effDone }} disabled={pendingIds.has(item.id)} onToggle={handleToggleDone} />;
               }
               return (
                 <div key={item.id} className="uc-tool-item">
@@ -338,7 +348,7 @@ export function CalendarToolCard(props) {
             {unscheduled.slice(0, 4).map((item) => {
               const effDone = Object.hasOwn(doneOverrides, item.id) ? doneOverrides[item.id] : item.done;
               if (item.kind === 'task') {
-                return <TaskCardRow key={item.id} item={{ ...item, done: effDone }} onToggle={handleToggleDone} />;
+                return <TaskCardRow key={item.id} item={{ ...item, done: effDone }} disabled={pendingIds.has(item.id)} onToggle={handleToggleDone} />;
               }
               return (
                 <div key={item.id} className="uc-tool-item">
@@ -350,6 +360,9 @@ export function CalendarToolCard(props) {
                 </div>
               );
             })}
+            {hiddenCount > 0 ? (
+              <div className="uc-tool-sub uc-tabular">还有 {hiddenCount} 项未显示</div>
+            ) : null}
           </div>
         )}
       </CardShell>
@@ -397,7 +410,7 @@ export function CalendarToolCard(props) {
       {toggleError ? <MdStatusBanner tone="error">{toggleError}</MdStatusBanner> : null}
 
       {kind === 'task' && item?.id && !removed ? (
-        <TaskCardRow item={{ ...item, done: effDone }} onToggle={handleToggleDone} />
+        <TaskCardRow item={{ ...item, done: effDone }} disabled={pendingIds.has(item.id)} onToggle={handleToggleDone} />
       ) : (
         <div className="uc-tool-sub uc-tabular" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {(item?.date || timeText) ? <div>时间：{[item?.date, timeText].filter(Boolean).join(' ')}</div> : null}
@@ -552,14 +565,17 @@ export function ShuttleToolCard(props) {
 
   const branch = data.schedules ? (data.schedules[selectedType] ?? data.schedules.workday ?? data.schedules.holiday) : data;
   const routes = Array.isArray(branch?.routes) ? branch.routes : [];
-  const allTimes = routes.flatMap((r) => r.departures ?? []).map((d) => d.time).filter(Boolean);
   const isToday = data.date === shIsoDate();
   const nowMin = shCurrentMinutes();
   const nextTime = isToday
-    ? allTimes.find((t) => {
-      const [h, m] = t.split(':').map(Number);
-      return Number.isFinite(h) && Number.isFinite(m) && (h * 60 + m) >= nowMin;
-    })
+    ? routes
+      .flatMap((r) => r.departures ?? [])
+      .map((d) => {
+        const m = /^(\d{1,2}):(\d{2})$/.exec(String(d?.time ?? '').trim());
+        return m ? { time: d.time, minutes: Number(m[1]) * 60 + Number(m[2]) } : null;
+      })
+      .filter((entry) => entry && entry.minutes >= nowMin)
+      .sort((a, b) => a.minutes - b.minutes)[0]?.time ?? null
     : null;
 
   const dayLabel = branch?.dayType === 'holiday' ? '节假日' : branch?.dayType === 'workday' ? '工作日' : '';

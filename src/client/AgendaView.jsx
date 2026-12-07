@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assignCourseSlot,
   courseIdentity,
@@ -182,15 +182,22 @@ export function AgendaView({
   const [stackDialog, setStackDialog] = useState(null); // { items, date }
 
   const seqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const flightRef = useRef(null);
   const swrPollsRef = useRef(0);
   const courseSlotsRef = useRef({ version: accountVersion, slots: new Map(), taken: new Set() });
   const calendarRef = useRef(null);
   const weekHeadRef = useRef(null);
   const calendarPosition = useRef(null);
-  const deckSwitchRef = useRef(null);
   const schoolStateHintRef = useRef(onSchoolStateHint);
   schoolStateHintRef.current = onSchoolStateHint;
+  const weekRef = useRef(week);
+  weekRef.current = week;
+  const onShowSnackbarRef = useRef(onShowSnackbar);
+  onShowSnackbarRef.current = onShowSnackbar;
+  const onFocusHandledRef = useRef(onFocusHandled);
+  onFocusHandledRef.current = onFocusHandled;
+  const lastFocusNonceRef = useRef(null);
 
   const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, { silent = false, replace = false } = {}) => {
     const targetWeek = overrideWeek ?? week;
@@ -199,6 +206,7 @@ export function AgendaView({
       return flightRef.current.promise;
     }
     const id = ++seqRef.current;
+    const refreshId = refresh ? ++refreshSeqRef.current : 0;
     if (refresh) setManualRefreshing(true);
     if (!silent) {
       setLoading(true);
@@ -220,8 +228,8 @@ export function AgendaView({
       return null;
     }).finally(() => {
       if (flightRef.current?.promise === promise) flightRef.current = null;
-      if (refresh) setManualRefreshing(false);
-      if (id === seqRef.current && !silent) setLoading(false);
+      if (refresh && refreshId === refreshSeqRef.current) setManualRefreshing(false);
+      if (id === seqRef.current) setLoading(false);
     });
     flightRef.current = { key, refresh, promise };
     return promise;
@@ -284,8 +292,8 @@ export function AgendaView({
 
   // Subscribe to external agenda refresh signals (e.g., feed save, in-chat card toggle)
   useEffect(() => subscribeAgendaRefresh(() => {
-    void loadAgenda(false);
-  }), [loadAgenda]);
+    void currentAgendaLoader.current(false, null, { replace: true });
+  }), []);
 
   // Update Beijing current-time indicator every 60s
   useEffect(() => {
@@ -295,7 +303,9 @@ export function AgendaView({
 
   // Handle deep-link / in-chat card focusTarget ({ id, date, removed })
   useEffect(() => {
-    if (!focusTarget) return;
+    if (!focusTarget) return undefined;
+    if (focusTarget._nonce && lastFocusNonceRef.current === focusTarget._nonce) return undefined;
+    lastFocusNonceRef.current = focusTarget._nonce ?? null;
     let cancelled = false;
     (async () => {
       try {
@@ -315,9 +325,10 @@ export function AgendaView({
           if (cancelled) return;
           if (item?.date) targetDate = item.date;
         }
-        const nextWeek = targetDate ? mondayOf(targetDate) : week;
-        if (targetDate && nextWeek !== week) setWeek(nextWeek);
-        await loadAgenda(false, nextWeek);
+        const currentWeek = weekRef.current;
+        const nextWeek = targetDate ? mondayOf(targetDate) : currentWeek;
+        if (targetDate && nextWeek !== currentWeek) setWeek(nextWeek);
+        await currentAgendaLoader.current(false, nextWeek, { replace: true });
         if (cancelled) return;
         if (item && focusTarget.removed) {
           setDetailTarget({ item, date: targetDate, removedView: true });
@@ -327,18 +338,18 @@ export function AgendaView({
             date: targetDate
           });
         } else if (focusTarget.id) {
-          onShowSnackbar?.({
+          onShowSnackbarRef.current?.({
             message: focusTarget.removed ? '此事项已恢复或不存在' : '此本地事项已移除或不存在'
           });
         }
       } catch (err) {
-        if (!cancelled) onShowSnackbar?.({ message: err.message });
+        if (!cancelled) onShowSnackbarRef.current?.({ message: err.message });
       } finally {
-        if (!cancelled) onFocusHandled?.();
+        if (!cancelled) onFocusHandledRef.current?.();
       }
     })();
     return () => { cancelled = true; };
-  }, [focusTarget, week, loadAgenda, onShowSnackbar, onFocusHandled]);
+  }, [focusTarget]);
 
   const openEditor = useCallback((item, suggestedDate, suggestedTime, suggestedKind = 'event') => {
     setEditorState({
@@ -376,7 +387,7 @@ export function AgendaView({
     });
     try {
       await campusApi('item-mutate', { action: 'update', id: taskItem.id, done: nextDone });
-      void loadAgenda(false);
+      void loadAgenda(false, null, { replace: true });
     } catch (err) {
       // Rollback
       setAgenda((prev) => {
@@ -425,10 +436,10 @@ export function AgendaView({
           onAction: () => void handleToggleAssignment(assignment, false)
         });
       }
-      void loadAgenda(false);
+      void loadAgenda(false, null, { replace: true });
     } catch (err) {
       onShowSnackbar?.({ message: err.message });
-      void loadAgenda(false);
+      void loadAgenda(false, null, { replace: true });
     }
   };
   const toggleDemoAgenda = async () => {
@@ -687,8 +698,8 @@ export function AgendaView({
 
   const currentCard = SIDE_CARDS[sideCard];
   const SideIcon = currentCard.icon;
-  const sideCount = sideCard === 0 ? openTodoRows.length : sideCard === 1 ? archiveRows.length : openNotes.length;
-  const nextCard = (sideCard + 1) % SIDE_CARDS.length;
+  const sideCounts = [openTodoRows.length, archiveRows.length, openNotes.length];
+  const sideCount = sideCounts[sideCard];
 
   return (
     <div className="uc-page-container">
@@ -1042,23 +1053,29 @@ export function AgendaView({
         </section>
 
         <aside className={`uc-agenda-deck ${narrowPane !== 'side' ? 'uc-pane--hidden-narrow' : ''}`}>
-          <button type="button" className="uc-agenda-deck-next" onClick={() => {
-            setSideCard(nextCard);
-            deckSwitchRef.current?.focus({ preventScroll: true });
-          }}>
-            {SIDE_CARDS[nextCard].label}
-          </button>
+          <div className="uc-agenda-deck-tabs" role="tablist" aria-label="右侧面板切换">
+            {SIDE_CARDS.map((card, idx) => (
+              <button
+                key={card.label}
+                type="button"
+                role="tab"
+                aria-selected={sideCard === idx}
+                className="uc-agenda-deck-tab uc-tabular"
+                onClick={() => setSideCard(idx)}
+              >
+                <span>{card.label}</span>
+                <span className="uc-agenda-deck-tab-count">{sideCounts[idx]}</span>
+              </button>
+            ))}
+          </div>
           <section className="uc-surface-card uc-agenda-deck-front" aria-label="待办、已完成与便笺">
             <div className="uc-pane-header">
               <h2>
-                <button ref={deckSwitchRef} type="button" className="uc-agenda-deck-switch"
-                  onClick={() => setSideCard(nextCard)}
-                  aria-label={`${currentCard.label}，切换到${SIDE_CARDS[nextCard].label}`}>
+                <span className="uc-agenda-deck-heading">
                   <SideIcon size={18} />
                   <span>{currentCard.label}</span>
                   <MdBadge tone="secondary">{sideCount}</MdBadge>
-                  <ChevronRightIcon size={14} />
-                </button>
+                </span>
               </h2>
               {currentCard.kind && (
                 <MdIconButton label={`新建${currentCard.label}`} onClick={() => openEditor(null, '', '', currentCard.kind)}>
@@ -1221,7 +1238,7 @@ export function AgendaView({
         onClose={() => setConfirmRemove(null)}
         onRemoved={() => {
           setConfirmRemove(null);
-          void loadAgenda(false);
+          void loadAgenda(false, null, { replace: true });
         }}
       />
 
@@ -1231,7 +1248,7 @@ export function AgendaView({
         onClose={() => setEditorState(null)}
         onSaved={() => {
           setEditorState(null);
-          void loadAgenda(false);
+          void loadAgenda(false, null, { replace: true });
         }}
       />
 
@@ -1240,14 +1257,14 @@ export function AgendaView({
         open={importOpen}
         onClose={() => setImportOpen(false)}
         imported={agenda?.imported ?? []}
-        onImported={() => void loadAgenda(false)}
+        onImported={() => void loadAgenda(false, null, { replace: true })}
       />
 
       {/* Trash / Hidden Items Dialog */}
       <TrashDialog
         open={trashOpen}
         onClose={() => setTrashOpen(false)}
-        onRestored={() => void loadAgenda(false)}
+        onRestored={() => void loadAgenda(false, null, { replace: true })}
       />
 
       <MdDialog
@@ -1402,12 +1419,13 @@ function RemoveConfirmDialog({ target, onClose, onRemoved }) {
   return (
     <MdDialog
       open={Boolean(target)}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
       size="sm"
       title={target?.item?.personal ? '移除事项' : '从本地日历移除'}
       footer={(
         <>
-          <MdButton variant="text" onClick={onClose}>取消</MdButton>
+          <MdButton variant="text" disabled={busy} onClick={onClose}>取消</MdButton>
           <MdButton variant="filled" className="uc-btn--danger" disabled={busy} onClick={confirm}>
             确认移除
           </MdButton>
@@ -1423,6 +1441,7 @@ function RemoveConfirmDialog({ target, onClose, onRemoved }) {
 }
 
 function ItemEditorDialog({ state, onClose, onSaved }) {
+  const formId = useId();
   const [form, setForm] = useState(() => state ?? {});
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -1434,8 +1453,27 @@ function ItemEditorDialog({ state, onClose, onSaved }) {
     }
   }, [state]);
 
+  const isNote = form.kind === 'note';
+
   const handleSubmit = async (event) => {
     event.preventDefault();
+    const trimmedTitle = (form.title ?? '').trim();
+    if (!trimmedTitle) {
+      setErrorMsg('请输入标题');
+      return;
+    }
+    if (form.kind === 'event' && !form.date) {
+      setErrorMsg('活动需要填写日期');
+      return;
+    }
+    if (!isNote && (form.startTime || form.endTime) && !form.date) {
+      setErrorMsg('填写时间前请先选择日期');
+      return;
+    }
+    if (!isNote && form.startTime && form.endTime && form.endTime <= form.startTime) {
+      setErrorMsg('结束时间需晚于开始时间');
+      return;
+    }
     setBusy(true);
     setErrorMsg('');
     try {
@@ -1443,11 +1481,11 @@ function ItemEditorDialog({ state, onClose, onSaved }) {
         action: form.item ? 'update' : 'create',
         id: form.item?.id,
         kind: form.kind,
-        title: form.title,
-        date: form.date,
-        startTime: form.startTime,
-        endTime: form.endTime,
-        location: form.location,
+        title: trimmedTitle,
+        date: isNote ? '' : form.date,
+        startTime: isNote ? '' : form.startTime,
+        endTime: isNote ? '' : form.endTime,
+        location: isNote ? '' : form.location,
         notes: form.notes,
         done: Boolean(form.done)
       });
@@ -1462,18 +1500,19 @@ function ItemEditorDialog({ state, onClose, onSaved }) {
   return (
     <MdDialog
       open={Boolean(state)}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
       title={state?.item ? '编辑事项' : '新建事项'}
       footer={(
         <>
-          <MdButton variant="text" onClick={onClose}>取消</MdButton>
-          <MdButton type="submit" form="uc-item-editor-form" variant="filled" disabled={busy}>
-            保存
+          <MdButton variant="text" disabled={busy} onClick={onClose}>取消</MdButton>
+          <MdButton type="submit" form={formId} variant="filled" disabled={busy}>
+            {busy ? '保存中…' : '保存'}
           </MdButton>
         </>
       )}
     >
-      <form id="uc-item-editor-form" onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <form id={formId} onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="uc-field">
           <span className="uc-field-label">类型</span>
           <MdSegmentedButton
@@ -1494,49 +1533,60 @@ function ItemEditorDialog({ state, onClose, onSaved }) {
             className="uc-input"
             required
             autoFocus
+            disabled={busy}
             value={form.title ?? ''}
             onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
           />
         </label>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10 }}>
-          <label className="uc-field">
-            <span className="uc-field-label">日期（待办和便笺可留空）</span>
-            <input
-              type="date"
-              className="uc-input"
-              value={form.date ?? ''}
-              onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
-            />
-          </label>
-          <label className="uc-field">
-            <span className="uc-field-label">{form.kind === 'task' ? '时间（只填此项时为截止）' : '开始时间'}</span>
-            <input
-              type="time"
-              className="uc-input"
-              value={form.startTime ?? ''}
-              onChange={(e) => setForm((f) => ({ ...f, startTime: e.target.value }))}
-            />
-          </label>
-          <label className="uc-field">
-            <span className="uc-field-label">结束时间</span>
-            <input
-              type="time"
-              className="uc-input"
-              value={form.endTime ?? ''}
-              onChange={(e) => setForm((f) => ({ ...f, endTime: e.target.value }))}
-            />
-          </label>
-        </div>
+        {!isNote ? (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10 }}>
+              <label className="uc-field">
+                <span className="uc-field-label">
+                  {form.kind === 'task' ? '日期（待办可留空）' : '日期'}
+                </span>
+                <input
+                  type="date"
+                  className="uc-input"
+                  disabled={busy}
+                  value={form.date ?? ''}
+                  onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
+                />
+              </label>
+              <label className="uc-field">
+                <span className="uc-field-label">{form.kind === 'task' ? '时间（只填此项时为截止）' : '开始时间'}</span>
+                <input
+                  type="time"
+                  className="uc-input"
+                  disabled={busy}
+                  value={form.startTime ?? ''}
+                  onChange={(e) => setForm((f) => ({ ...f, startTime: e.target.value }))}
+                />
+              </label>
+              <label className="uc-field">
+                <span className="uc-field-label">结束时间</span>
+                <input
+                  type="time"
+                  className="uc-input"
+                  disabled={busy}
+                  value={form.endTime ?? ''}
+                  onChange={(e) => setForm((f) => ({ ...f, endTime: e.target.value }))}
+                />
+              </label>
+            </div>
 
-        <label className="uc-field">
-          <span className="uc-field-label">地点</span>
-          <input
-            className="uc-input"
-            value={form.location ?? ''}
-            onChange={(e) => setForm((f) => ({ ...f, location: e.target.value }))}
-          />
-        </label>
+            <label className="uc-field">
+              <span className="uc-field-label">地点</span>
+              <input
+                className="uc-input"
+                disabled={busy}
+                value={form.location ?? ''}
+                onChange={(e) => setForm((f) => ({ ...f, location: e.target.value }))}
+              />
+            </label>
+          </>
+        ) : null}
 
         <label className="uc-field">
           <span className="uc-field-label">备注</span>
@@ -1634,9 +1684,10 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
   return (
     <MdDialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose?.(); }}
+      closedBy={busy ? 'none' : 'any'}
       title="导入 .ics 日历"
-      footer={<MdButton variant="tonal" onClick={onClose}>完成</MdButton>}
+      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>完成</MdButton>}
     >
       <form onSubmit={handleImport} className="uc-surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>导入本地 ICS 文件</strong>
@@ -1692,11 +1743,16 @@ function IcsImportDialog({ open, onClose, imported, onImported }) {
               ) : null}
             </div>
             {confirmForgetId === src.id ? (
-              <MdButton variant="filled" size="sm" className="uc-btn--danger" disabled={busy} onClick={() => handleForget(src.id)}>
-                确认移除
-              </MdButton>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                <MdButton variant="text" size="sm" disabled={busy} onClick={() => setConfirmForgetId(null)}>
+                  取消
+                </MdButton>
+                <MdButton variant="filled" size="sm" className="uc-btn--danger" disabled={busy} onClick={() => handleForget(src.id)}>
+                  确认移除
+                </MdButton>
+              </div>
             ) : (
-              <MdButton variant="text" size="sm" onClick={() => setConfirmForgetId(src.id)}>
+              <MdButton variant="text" size="sm" disabled={busy} onClick={() => setConfirmForgetId(src.id)}>
                 移除
               </MdButton>
             )}
@@ -1713,6 +1769,8 @@ function TrashDialog({ open, onClose, onRestored }) {
   const [hiddenItems, setHiddenItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [restoringIds, setRestoringIds] = useState(() => new Set());
+  const restoreLockRef = useRef(new Set());
 
   const loadTrash = useCallback(async () => {
     setLoading(true);
@@ -1732,12 +1790,18 @@ function TrashDialog({ open, onClose, onRestored }) {
   }, [open, loadTrash]);
 
   const restore = async (id) => {
+    if (!id || restoreLockRef.current.has(id)) return;
+    restoreLockRef.current.add(id);
+    setRestoringIds(new Set(restoreLockRef.current));
     try {
       await campusApi('item-mutate', { action: 'restore', id });
       setHiddenItems((prev) => prev.filter((x) => x.id !== id));
       onRestored?.();
     } catch (err) {
       setErrorMsg(err.message);
+    } finally {
+      restoreLockRef.current.delete(id);
+      setRestoringIds(new Set(restoreLockRef.current));
     }
   };
 
@@ -1757,19 +1821,22 @@ function TrashDialog({ open, onClose, onRestored }) {
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {hiddenItems.map((item) => (
-            <div key={item.id} className="uc-tool-item">
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 500 }}>{item.title}</div>
-                <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                  {[KIND_LABELS[item.kind] ?? item.kind, item.date].filter(Boolean).join(' · ')}
+          {hiddenItems.map((item) => {
+            const restoring = restoringIds.has(item.id);
+            return (
+              <div key={item.id} className="uc-tool-item">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500 }}>{item.title}</div>
+                  <div className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+                    {[KIND_LABELS[item.kind] ?? item.kind, item.date].filter(Boolean).join(' · ')}
+                  </div>
                 </div>
+                <MdButton variant="tonal" size="sm" disabled={restoring} onClick={() => void restore(item.id)}>
+                  {restoring ? '恢复中…' : '恢复'}
+                </MdButton>
               </div>
-              <MdButton variant="tonal" size="sm" onClick={() => void restore(item.id)}>
-                恢复
-              </MdButton>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </MdDialog>

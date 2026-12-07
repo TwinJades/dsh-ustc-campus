@@ -28,7 +28,10 @@ function usePlanRequest(key) {
   const [snapshot, setSnapshot] = useState(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (key == null) return;
+    if (key == null) {
+      setSnapshot(null);
+      return undefined;
+    }
     const controller = new AbortController();
     const finish = (result) => {
       if (!controller.signal.aborted) setSnapshot({ key, attempt, ...result });
@@ -130,8 +133,13 @@ function ModuleProgress({ module }) {
       {progressMetrics(module).map(row => (
         <span className="uc-plan-progress-item" key={row.key}>
           <span className="uc-plan-progress-text uc-tabular">{row.text}</span>
-          {row.value != null ? (
-            <progress className="uc-plan-progress-bar" value={row.value} max={row.max} aria-label={`${module.name}：${row.label}`} />
+          {row.value != null && row.max > 0 ? (
+            <progress
+              className="uc-plan-progress-bar"
+              value={Math.min(row.max, Math.max(0, row.value))}
+              max={row.max}
+              aria-label={`${module.name}：${row.label}`}
+            />
           ) : null}
         </span>
       ))}
@@ -186,10 +194,15 @@ function FreeCourseRow({ course }) {
   );
 }
 
-function FreeCourseGroup({ title, courses, open = false }) {
+function FreeCourseGroup({ title, courses, defaultOpen = false }) {
+  const [expanded, setExpanded] = useState(Boolean(defaultOpen));
   if (!courses.length) return null;
   return (
-    <details className="uc-plan-module" open={open}>
+    <details
+      className="uc-plan-module"
+      open={expanded}
+      onToggle={(e) => setExpanded(e.currentTarget.open)}
+    >
       <summary>
         <strong>{title}</strong>
         <span className="uc-muted">{courses.length} 门</span>
@@ -238,7 +251,7 @@ function FreeElectives({ freeElectives }) {
           </div>
           <MdStatusBanner tone={freeElectives.state === 'ok' ? 'info' : 'warning'}>{freeElectives.message ?? summary}</MdStatusBanner>
           <p className="uc-muted">自由选修包含其他可选本科课程、本研贯通课程，以及各模块超出要求的有效学分；普通研究生课程不计入。</p>
-          {eligible.length ? <FreeCourseGroup title="可认定的剩余课程" courses={eligible} open /> : (
+          {eligible.length ? <FreeCourseGroup title="可认定的剩余课程" courses={eligible} defaultOpen /> : (
             <p className="uc-muted">暂未发现已核实的自由选修剩余课程。</p>
           )}
           {freeElectives.excessCredits > 0 ? (
@@ -289,7 +302,11 @@ function PlanProgress({ plan }) {
 }
 
 export function TrainingPlanDialog({ open, onClose, schoolStatus, accountVersion, onOpenSchoolDialog }) {
-  const details = usePlanRequest(open ? `${accountVersion}:${schoolStatus?.state}` : null);
+  const [openSeq, setOpenSeq] = useState(0);
+  useEffect(() => {
+    if (open) setOpenSeq((n) => n + 1);
+  }, [open]);
+  const details = usePlanRequest(open ? `${accountVersion}:${schoolStatus?.state}:${openSeq}` : null);
   const plan = details.value;
 
   return (
@@ -297,12 +314,12 @@ export function TrainingPlanDialog({ open, onClose, schoolStatus, accountVersion
       footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}>
       <SafeLink href={PERSONAL_PLAN_URL}>在教务系统核对本人培养方案</SafeLink>
       {plan?.state === 'not_connected' ? (
-        <MdStatusBanner action={<MdButton onClick={onOpenSchoolDialog}>学号登录</MdButton>}>
+        <MdStatusBanner action={<MdButton size="sm" onClick={onOpenSchoolDialog}>学号登录</MdButton>}>
           登录后自动读取教务分配给你的培养方案，无需选择院系、专业或年级。
         </MdStatusBanner>
       ) : details.error || plan?.state === 'unavailable' ? (
-        <MdStatusBanner tone="warning" action={<MdButton onClick={details.retry}>重试</MdButton>}>
-          {plan?.message ?? '暂时无法读取本人培养方案，请稍后重试。'}
+        <MdStatusBanner tone="warning" action={<MdButton size="sm" onClick={details.retry}>重试</MdButton>}>
+          {details.error || plan?.message || '暂时无法读取本人培养方案，请稍后重试。'}
         </MdStatusBanner>
       ) : plan?.state === 'ok' ? (
         <PlanProgress plan={plan} />
