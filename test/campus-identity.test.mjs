@@ -77,6 +77,12 @@ test('parseStudentInfoPage reads inline and definition layouts and normalizes th
   assert.deepEqual(parseStudentInfoPage('<div class="info"><p><span>院系：</span><span>物理学院</span></p><p><b>专业</b><i>物理学</i></p>'
     + '<dl><dt>年级</dt><dd>2024级</dd><dt>学历层次</dt><dd>硕士研究生</dd><dt>校区</dt><dd>高新园区</dd><dt>培养类型</dt><dd>辅修</dd></dl></div>'),
   { ...IDENTITY, college: '物理学院', major: '物理学', gradeYear: 2024, degreeLevel: 'master', hasMinor: true, eamsCampus: 'gaoxin' });
+  const eams5 = '<ul class="list-group"><li class="list-group-item text-right"><span class="pull-left"><strong>姓名</strong></span><span>张三</span></li>'
+    + '<li class="list-group-item text-right"><span class="pull-left"><strong>学号</strong></span><span>PB25000001</span></li>'
+    + '<li class="list-group-item text-right"><span class="pull-left"><strong>院系</strong></span><span>少年班学院</span></li></ul>'
+    + '<dl><dt>项目</dt><dd>全日制本科</dd><dt>主修专业</dt><dd>物理学</dd><dt>入学时间</dt><dd>2025-09-01</dd><dt>所在校区</dt><dd>高新园区</dd></dl>';
+  assert.deepEqual(parseStudentInfoPage(eams5),
+    { college: '少年班学院', major: '物理学', gradeYear: 2025, degreeLevel: 'undergrad', hasMinor: false, eamsCampus: 'gaoxin' });
 });
 
 test('parseStudentInfoPage refuses login pages, merged fields and identifier-shaped values', () => {
@@ -94,6 +100,8 @@ test('parseStudentInfoPage refuses login pages, merged fields and identifier-sha
 test('normalizers produce the shared identity shape and reject unknown values', () => {
   assert.equal(normalizeCampusZone('东区'), 'main');
   assert.equal(normalizeCampusZone('二教'), 'main');
+  assert.equal(normalizeCampusZone('第三教学楼'), 'main');
+  assert.equal(normalizeCampusZone('GT-B102'), 'gaoxin');
   assert.equal(normalizeCampusZone('先研院'), 'gaoxin');
   assert.equal(normalizeCampusZone('太湖路园区'), 'gaoxin');
   assert.equal(normalizeCampusZone('未知地点'), null);
@@ -216,8 +224,18 @@ test('schoolEntries are the trusted upcoming rows of the live owner, deduplicate
   assert.equal(partial.recommendationSnapshot().complete, false);
   assert.deepEqual(snapshot.academicPressure, { exams7d: 1, openAssignments: 0 });
   assert.equal(snapshot.complete, true);
-  // East-campus teaching (0.55) outweighs the high-tech talk (0.10) and booking (0.20).
+  // East-campus teaching (0.65) outweighs the high-tech talk (0.10) and booking (0.20).
   assert.deepEqual(snapshot.fields.campusZones, ['main', 'gaoxin']);
+  // Timetable overrides conflicting eamsCampus, while empty timetable falls back to eamsCampus & plan year.
+  state.identity = '<table><tr><th>院系</th><td>物理学院</td><th>校区</th><td>高新园区</td></tr></table>';
+  state.plan = { state: 'ok', year: '2025', modules: [], freeElectives: null };
+  await personal.refreshRecommendationProfile({ force: true, readTrainingPlan: async () => state.plan });
+  assert.equal(personal.recommendationSnapshot().fields.gradeYear, 2025);
+  assert.deepEqual(personal.recommendationSnapshot().fields.campusZones, ['main', 'gaoxin']);
+  await cache.refresh('timetable', () => ({ ...EMPTY, state: 'ok', entries: [] }), { force: true });
+  const fallback = createAccountData({ dir, now: () => clock + 180_000, school: fakeSchool(state), youth: { read: async () => EMPTY }, createExams });
+  t.after(() => fallback.close());
+  assert.deepEqual(fallback.recommendationSnapshot().fields.campusZones, ['gaoxin', 'main']);
   // Changing account goes through the host's invalidation, as it does on sign-out.
   state.owner = OWNER_B;
   personal.invalidate();

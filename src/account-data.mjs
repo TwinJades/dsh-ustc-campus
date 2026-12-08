@@ -407,10 +407,13 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       const zones = rows.map(zoneOf).filter(Boolean);
       for (const zone of zones) parts.push({ zone, weight: weight / zones.length });
     };
-    // eamsCampus is already one of the two zone literals.
+    const timetableZones = (freshValue('timetable', AGES.timetable)?.entries ?? [])
+      .map(entry => normalizeCampusZone(placeOf(entry)))
+      .filter(Boolean);
+    for (const zone of timetableZones) parts.push({ zone, weight: 0.65 / timetableZones.length });
+    // Fall back to EAMS campus only when no timetable campus zone could be identified.
     const eamsZone = CAMPUS_ZONES.includes(profileValue('identity')?.eamsCampus) ? profileValue('identity').eamsCampus : null;
-    if (eamsZone) parts.push({ zone: eamsZone, weight: 0.55 });
-    spread(freshValue('timetable', AGES.timetable)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.55);
+    if (eamsZone && !timetableZones.length) parts.push({ zone: eamsZone, weight: 0.55 });
     spread(freshValue('exams', AGES.exams)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.15);
     const time = now();
     const bookings = RESERVATION_KEYS(shDate(time), shDate(time + 7 * DAY)).flatMap(key => freshValue(key, RESERVATION_AGE)?.entries ?? []);
@@ -450,7 +453,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const credits = profileValue('youth-credits');
     const gaps = youthGapModules(credits?.moduleHours, credits?.moduleScores);
     const fields = normalizeIdentityFields({
-      degreeLevel: identity?.degreeLevel, gradeYear: identity?.gradeYear, colleges: identity?.college ? [identity.college] : [],
+      degreeLevel: identity?.degreeLevel, gradeYear: identity?.gradeYear ?? plan?.year ?? null,
+      colleges: identity?.college ? [identity.college] : [],
       major: identity?.major, hasMinor: identity?.hasMinor, youthGapModules: gaps
     });
     fields.campusZones = aggregateCampusZones(campusZoneParts());

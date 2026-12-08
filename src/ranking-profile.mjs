@@ -45,21 +45,12 @@ export function isIdentityEmpty(fields) {
     && fields.focusStages.length === 0 && fields.youthGapModules.length === 0);
 }
 
-/** manual non-empty fields win over auto; `null` manual fields mean "follow auto". */
+/** Auto identity is authoritative; manual preferences only store focusStages. */
 export function mergeIdentity(auto, manual) {
   const base = auto ?? emptyIdentityFields();
   const out = { ...base, colleges: [...base.colleges], campusZones: [...base.campusZones],
     focusStages: [...base.focusStages], youthGapModules: [...base.youthGapModules] };
-  if (!manual) return out;
-  if (manual.degreeLevel) out.degreeLevel = manual.degreeLevel;
-  if (manual.gradeYear !== null) out.gradeYear = manual.gradeYear;
-  if (manual.colleges.length > 0) out.colleges = [...manual.colleges];
-  if (manual.major) out.major = manual.major;
-  if (manual.hasMinor) out.hasMinor = true;
-  if (manual.campusZones.length > 0) out.campusZones = [...manual.campusZones];
-  if (manual.focusStages.length > 0) out.focusStages = [...manual.focusStages];
-  // The gap is derived from the user's credit ledger; a manual value is only a hint.
-  if (manual.youthGapModules.length > 0) out.youthGapModules = [...manual.youthGapModules];
+  if (manual?.focusStages?.length > 0) out.focusStages = [...manual.focusStages];
   return out;
 }
 

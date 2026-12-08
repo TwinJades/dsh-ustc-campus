@@ -687,51 +687,51 @@ test('v2 6. identity drives college, grade, degree, campus, youth-gap and timeta
   assert.ok(withConflict[at(withConflict)].score < whenFree[at(whenFree)].score, 'a clash with a real class lowers the same event');
 });
 
-test('v2 7. manual override wins, logout retains identity, and only confirmed reset clears it', () => {
+test('v2 7. auto identity is authoritative, manual only saves focusStages, logout retains identity, and only confirmed reset clears it', () => {
   const store = makeMemoryStore();
   const rec = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
   const pair = (a, b) => rec.rank([a, b], { nowMs: V2_NOW }).map((item) => item.id);
   rec.setAccountKey('acct-1');
-  rec.setAccountProfile({ accountKey: 'acct-1', fields: { degreeLevel: 'phd', gradeYear: 2022, colleges: ['物理学院'] }, sources: ['教务学籍信息'] });
+  rec.setAccountProfile({ accountKey: 'acct-1', fields: { degreeLevel: 'phd', gradeYear: 2022, colleges: ['物理学院'], campusZones: ['gaoxin'] }, sources: ['教务学籍信息', '本学期课表'] });
   assert.deepEqual(pair(
     notice('phd', 'gradschool', '研究生通知', { targetAudience: '博士生' }),
     notice('ug', 'teach', '本科生通知', { targetAudience: '本科生' })
   ), ['notifai:phd', 'notifai:ug']);
-  const saved = rec.setIdentityPreferences({ manual: { degreeLevel: 'undergrad', gradeYear: 2024 }, autoEnabled: true });
+  // Manual cannot override EAMS degree/grade/colleges/campusZones, only focusStages.
+  const saved = rec.setIdentityPreferences({ manual: { degreeLevel: 'undergrad', gradeYear: 2024, campusZones: ['main'], focusStages: ['research_competition'] }, autoEnabled: true });
   assert.equal(saved.status, 'updated');
   assert.deepEqual(pair(
     notice('phd', 'gradschool', '研究生通知', { targetAudience: '博士生' }),
     notice('ug', 'teach', '本科生通知', { targetAudience: '本科生' })
-  ), ['notifai:ug', 'notifai:phd'], 'manual degree beats the account degree');
-  // Colleges not set manually still follow the account.
-  assert.equal(saved.identity.effective.colleges[0], '物理学院');
+  ), ['notifai:phd', 'notifai:ug'], 'manual degree must not override auto EAMS degree');
+  assert.deepEqual(saved.identity.effective.colleges, ['物理学院']);
+  assert.deepEqual(saved.identity.effective.campusZones, ['gaoxin']);
+  assert.deepEqual(saved.identity.effective.focusStages, ['research_competition']);
   // Logout retains the most recent verified identity.
   rec.setAccountKey(null);
   let identity = rec.getProfile().identity;
   assert.equal(identity.auto.colleges[0], '物理学院');
-  assert.deepEqual(identity.autoSources, ['教务学籍信息']);
-  assert.equal(identity.effective.degreeLevel, 'undergrad');
-  assert.deepEqual(identity.effective.colleges, ['物理学院']);
+  assert.deepEqual(identity.autoSources, ['教务学籍信息', '本学期课表']);
+  assert.equal(identity.effective.degreeLevel, 'phd');
+  assert.deepEqual(identity.effective.focusStages, ['research_competition']);
   // An unconfirmed click is a no-op, including for learned behavior.
   rec.recordFeedback({ action: 'set_interests', interests: ['古琴'] });
   assert.equal(rec.recordFeedback({ action: 'reset' }).status, 'confirmation_required');
   identity = rec.getProfile().identity;
-  assert.equal(identity.effective.degreeLevel, 'undergrad');
+  assert.equal(identity.effective.degreeLevel, 'phd');
   assert.deepEqual(rec.getProfile().pinnedInterests, ['古琴']);
-  // Confirmed profile reset clears manual and automatic identity and pauses auto-fill.
+  // Confirmed profile reset clears manual focusStages and automatic identity and pauses auto-fill.
   const reset = rec.recordFeedback({ action: 'reset', confirm: true });
   assert.equal(reset.profile.identity.effective.degreeLevel, null);
   assert.equal(reset.profile.identity.autoEnabled, false);
-  // The cleared state, not the departing profile, is persisted.
+  // The cleared state, not the departing profile, is persisted; legacy manual non-focusStages fields are ignored on load.
+  const persisted = store.map.get('recommender');
+  persisted.manualProfile = { colleges: ['数学学院'], focusStages: ['abroad'] };
+  store.map.set('recommender', persisted);
   const reloaded = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
-  assert.equal(reloaded.getProfile().identity.manual.degreeLevel, null);
+  assert.deepEqual(reloaded.getProfile().identity.manual.colleges, []);
+  assert.deepEqual(reloaded.getProfile().identity.manual.focusStages, ['abroad']);
   assert.equal(reloaded.getProfile().identity.auto, null);
-  // Identifiers never pass as a college or major.
-  const dirty = createRecommender({ now: () => V2_NOW }).setIdentityPreferences({
-    manual: { colleges: ['计算机学院', 'PB25000001'], major: '13800000000' }
-  });
-  assert.deepEqual(dirty.identity.manual.colleges, ['计算机学院']);
-  assert.equal(dirty.identity.manual.major, null);
   // Behaviour zones are only a fallback and never persisted.
   const signedOut = createRecommender({ read: store.read, write: store.write, now: () => V2_NOW });
   signedOut.setIdentityPreferences({ autoEnabled: true });
@@ -739,9 +739,6 @@ test('v2 7. manual override wins, logout retains identity, and only confirmed re
   signedOut.setBehaviorCampusZones(['gaoxin']);
   assert.ok(signedOut.version() > before);
   assert.deepEqual(signedOut.getProfile().identity.effective.campusZones, ['gaoxin']);
-  signedOut.setBehaviorCampusZones(['gaoxin']);
-  signedOut.setIdentityPreferences({ manual: { campusZones: ['main'] } });
-  assert.deepEqual(signedOut.getProfile().identity.effective.campusZones, ['main']);
   assert.equal(JSON.stringify(store.map.get('recommender')).includes('gaoxin'), false, 'behaviour zones are never written');
 });
 

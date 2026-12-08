@@ -299,7 +299,9 @@ function registrationStrength(record, nowMs) {
 const TOKEN_NEEDS_CLEANUP = /[<>\s\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\u0000-\u001f]/;
 const LATIN_TOKEN = /[a-z0-9][a-z0-9+.#-]{1,23}/g;
 const HAS_LATIN = /[a-z0-9]/;
-const HAN_TOKEN = /[\u4e00-\u9fff]{2,}/g;
+const LATIN_YEAR = /^\d{4}$/;
+const LATIN_SHORT = /^\d{1,2}$/;
+const LATIN_EDGE = /^[.-]+|[.-]+$/g;
 const TITLE_COLLATOR = new Intl.Collator('zh-CN');
 const rankingDates = new Map();
 
@@ -313,49 +315,73 @@ function rankingDate(text) {
   return date;
 }
 
+function tokenizeInto(rawText, tokens, limit, dictionary) {
+  const raw = String(rawText ?? '');
+  const text = (raw.length > 600 || TOKEN_NEEDS_CLEANUP.test(raw) ? sanitizeText(raw, 600) : raw).toLowerCase();
+  if (!text) return;
+
+  if (HAS_LATIN.test(text)) {
+    LATIN_TOKEN.lastIndex = 0;
+    let m;
+    while ((m = LATIN_TOKEN.exec(text)) !== null) {
+      const word = m[0].replace(LATIN_EDGE, '');
+      if (word.length >= 2 && !LATIN_YEAR.test(word) && !LATIN_SHORT.test(word)) {
+        tokens.add(word);
+        if (tokens.size >= limit) return;
+      }
+    }
+  }
+
+  if (dictionary) {
+    DICT_RE.lastIndex = 0;
+    let m;
+    while ((m = DICT_RE.exec(text)) !== null) {
+      tokens.add(m[0]);
+      if (tokens.size >= limit) return;
+    }
+  }
+
+  const len = text.length;
+  for (let i = 0; i < len; ) {
+    const code = text.charCodeAt(i);
+    if (code < 0x4e00 || code > 0x9fff) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const next = text.charCodeAt(i);
+      if (next < 0x4e00 || next > 0x9fff) break;
+      i += 1;
+    }
+    const segLen = i - start;
+    if (segLen < 2) continue;
+    if (segLen <= 4) {
+      const seg = text.slice(start, i);
+      if (!STOP_WORDS.has(seg)) {
+        tokens.add(seg);
+        if (tokens.size >= limit) return;
+      }
+    }
+    const end = i - 1;
+    for (let k = start; k < end; k += 1) {
+      const bg = text.slice(k, k + 2);
+      if (!STOP_WORDS.has(bg)) {
+        tokens.add(bg);
+        if (tokens.size >= limit) return;
+      }
+    }
+  }
+}
+
 /**
  * Hybrid tokenizer: ASCII/alphanumeric words, curated USTC campus terms,
  * and filtered Chinese bigrams for open-vocabulary matching.
  */
 export function tokenize(rawText, maxTokens = 0, { dictionary = true } = {}) {
-  const raw = String(rawText ?? '');
-  const text = (raw.length > 600 || TOKEN_NEEDS_CLEANUP.test(raw) ? sanitizeText(raw, 600) : raw).toLowerCase();
-  if (!text) return [];
-
   const tokens = new Set();
-  const limit = maxTokens > 0 ? maxTokens : Infinity;
-
-  if (HAS_LATIN.test(text)) for (const match of text.matchAll(LATIN_TOKEN)) {
-    const word = match[0].replace(/^[.-]+|[.-]+$/g, '');
-    if (word.length >= 2 && !/^\d{4}$/.test(word) && !/^\d{1,2}$/.test(word)) {
-      tokens.add(word);
-      if (tokens.size >= limit) return [...tokens];
-    }
-  }
-
-  if (dictionary) {
-    for (const match of text.matchAll(DICT_RE)) {
-      tokens.add(match[0]);
-      if (tokens.size >= limit) return [...tokens];
-    }
-  }
-
-  for (const match of text.matchAll(HAN_TOKEN)) {
-    const seg = match[0];
-    if (seg.length <= 4 && !STOP_WORDS.has(seg)) {
-      tokens.add(seg);
-      if (tokens.size >= limit) return [...tokens];
-    }
-    const end = match.index + seg.length - 1;
-    for (let i = match.index; i < end; i += 1) {
-      const bg = text.slice(i, i + 2);
-      if (!STOP_WORDS.has(bg)) {
-        tokens.add(bg);
-        if (tokens.size >= limit) return [...tokens];
-      }
-    }
-  }
-
+  tokenizeInto(rawText, tokens, maxTokens > 0 ? maxTokens : Infinity, dictionary);
   return [...tokens];
 }
 
@@ -366,9 +392,10 @@ export function tokenize(rawText, maxTokens = 0, { dictionary = true } = {}) {
  * so a long AI summary cannot drown the title. One pass, hard capped.
  */
 function itemTokens(title, haystack) {
-  const tokens = new Set(tokenize(title, MAX_TOKENS_PER_ITEM));
+  const tokens = new Set();
+  tokenizeInto(title, tokens, MAX_TOKENS_PER_ITEM, true);
   if (tokens.size < MAX_TOKENS_PER_ITEM) {
-    for (const token of tokenize(haystack.slice(0, 160), MAX_TOKENS_PER_ITEM - tokens.size, { dictionary: false })) tokens.add(token);
+    tokenizeInto(haystack.slice(0, 160), tokens, MAX_TOKENS_PER_ITEM, false);
   }
   return tokens;
 }
@@ -428,17 +455,24 @@ for (const { id, keywords } of Object.values(TOPIC_TAXONOMY)) {
 
 function scoreTopicMatches(text) {
   const scores = new Map();
+  const seen = new Set();
   for (let i = 0; i < text.length; i++) {
     const base = text.charCodeAt(i) * 65536;
     const buckets = TOPIC_PREFIXES.get(base + (text.charCodeAt(i + 1) || 0));
     if (buckets) for (const { id, word } of buckets) {
-      if (text.startsWith(word, i) && text.indexOf(word) === i) scores.set(id, (scores.get(id) ?? 0) + 1);
+      if (!seen.has(word) && text.startsWith(word, i)) {
+        seen.add(word);
+        scores.set(id, (scores.get(id) ?? 0) + 1);
+      }
     }
     // Keep one-code-unit keywords independent of the character after them.
     if (TOPIC_SINGLES.size) {
       const singles = TOPIC_SINGLES.get(text.charCodeAt(i));
       if (singles) for (const { id, word } of singles) {
-        if (text.indexOf(word) === i) scores.set(id, (scores.get(id) ?? 0) + 1);
+        if (!seen.has(word)) {
+          seen.add(word);
+          scores.set(id, (scores.get(id) ?? 0) + 1);
+        }
       }
     }
   }
@@ -467,7 +501,9 @@ export function extractItemFeatures(item, sourceMeta = null, { wantDedup = true 
   const topicText = mappedTopics && mappedTopics.length === 0
     ? `${indexText} ${String(item.summary ?? '').slice(0, 120).toLowerCase()}`
     : indexText;
-  const rawHaystack = (mappedTopics ? `${indexText} ${String(item.summary ?? '').slice(0, 400)}` : indexText).toLowerCase();
+  const rawHaystack = mappedTopics && item?.summary
+    ? `${indexText} ${String(item.summary).slice(0, 400).toLowerCase()}`
+    : indexText;
 
   // Title words first, then body words, so a long AI summary cannot drown the title.
   // Dictionary terms are matched on the title only; the body contributes
@@ -500,8 +536,10 @@ export function extractItemFeatures(item, sourceMeta = null, { wantDedup = true 
   }
 
   let urgency = 0;
-  for (const match of indexText.matchAll(URGENCY_RE)) {
-    const score = URGENCY_BY_TERM.get(match[0]);
+  URGENCY_RE.lastIndex = 0;
+  let urgencyMatch;
+  while ((urgencyMatch = URGENCY_RE.exec(indexText)) !== null) {
+    const score = URGENCY_BY_TERM.get(urgencyMatch[0]);
     if (score > urgency) urgency = score;
   }
   if (kind === 'notice' && urgency < 0.25) urgency = 0.25;
@@ -828,7 +866,8 @@ function normalizeLoadedState(raw) {
   state.mutedTopics = copyStringList(raw.mutedTopics, MAX_MUTED);
   state.pinnedInterests = copyStringList(raw.pinnedInterests, MAX_PINNED_INTERESTS);
   if (raw.manualProfile && typeof raw.manualProfile === 'object') {
-    state.manualProfile = normalizeIdentityFields(raw.manualProfile);
+    const parsed = normalizeIdentityFields(raw.manualProfile);
+    state.manualProfile = { ...emptyIdentityFields(), focusStages: [...parsed.focusStages] };
   }
   if (raw.accountScopedProfile && typeof raw.accountScopedProfile === 'object') {
     const scoped = raw.accountScopedProfile;
@@ -976,16 +1015,9 @@ export function createRecommender(options = {}) {
         state.manualProfile = emptyIdentityFields();
         changed = true;
       }
-    } else if (data.manual && typeof data.manual === 'object') {
-      const next = { ...state.manualProfile };
-      const patch = normalizeIdentityFields({ ...state.manualProfile, ...data.manual });
-      for (const key of Object.keys(patch)) {
-        if (Object.hasOwn(data.manual, key)) next[key] = patch[key];
-      }
-      next.colleges = [...next.colleges];
-      next.campusZones = [...next.campusZones];
-      next.focusStages = [...next.focusStages];
-      next.youthGapModules = [...next.youthGapModules];
+    } else if (data.manual && typeof data.manual === 'object' && Object.hasOwn(data.manual, 'focusStages')) {
+      const patch = normalizeIdentityFields({ focusStages: data.manual.focusStages });
+      const next = { ...emptyIdentityFields(), focusStages: [...patch.focusStages] };
       if (JSON.stringify(next) !== JSON.stringify(state.manualProfile)) {
         state.manualProfile = next;
         changed = true;
@@ -1888,6 +1920,7 @@ export function createRecommender(options = {}) {
     let profileBonus = 0;
     let audienceHit = false;
     let campusHit = false;
+    const publishDay = publishMs == null ? null : beijingDayStart(publishMs);
     if (wide && (feat.sourceId.startsWith(NOTIFAI_PREFIX) || item.sourceGroup)) {
       tier = sourceTier(item, effective.colleges);
       const adjust = tierAdjustment({
@@ -1899,13 +1932,15 @@ export function createRecommender(options = {}) {
       const audience = audienceScore({
         audience: item.targetAudience, identity: effective, sourceLabel: item.sourceLabel, sourceGroup: item.sourceGroup
       });
-      const campus = campusZoneScore(`${item.title ?? ''} ${item.location ?? ''}`, effective.campusZones);
+      const campus = effective.campusZones.length > 0
+        ? campusZoneScore(`${item.title ?? ''} ${item.location ?? ''}`, effective.campusZones)
+        : 0;
       // Only separately earned evidence becomes a visible reason; a content-type bonus never does.
       audienceHit = audience >= 0.1;
       campusHit = campus > 0;
       profileBonus += audience + campus;
       profileBonus += contentTypeScore(item.contentType, {
-        ageDays: publishMs == null ? null : Math.round((ctx.today - beijingDayStart(publishMs)) / DAY_MS), interestHit
+        ageDays: publishDay == null ? null : Math.round((ctx.today - publishDay) / DAY_MS), interestHit
       });
       if (tierPrior > 0) interest += tierPrior;
       else baseScore += tierPrior;
@@ -1952,9 +1987,9 @@ export function createRecommender(options = {}) {
     // ---- expired: sink ----------------------------------------------------------------
     const interestFactor = isExpired ? (explicit ? 0.7 : 0.25) : 1;
     let rawScore = baseScore + interest * interestFactor + exploration + timePenalty;
-    if (!isExpired && wide && publishMs != null) {
+    if (!isExpired && wide && publishDay != null) {
       // Old notices lose their interest premium smoothly after 30 days (floor 0.45).
-      const ageDays = Math.round((ctx.today - beijingDayStart(publishMs)) / DAY_MS);
+      const ageDays = Math.round((ctx.today - publishDay) / DAY_MS);
       if (ageDays > 30 && feat.deadlineMs == null) rawScore = baseScore + exploration + timePenalty
         + interest * Math.max(0.45, 1 - (ageDays - 30) / 300);
     }

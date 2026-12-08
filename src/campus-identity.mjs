@@ -13,8 +13,8 @@ export const DEGREE_LEVELS = Object.freeze(['undergrad', 'master', 'phd']);
 export const FOCUS_STAGES = Object.freeze(['course_credits', 'youth_credits', 'research_competition', 'grad_admission', 'abroad', 'career']);
 export const YOUTH_MODULES = Object.freeze(['德', '智', '体', '美', '劳']);
 
-const GAOXIN_RE = /高新|GT-|先研院|太湖路/i;
-const MAIN_RE = /东区|东校区|西区|西校区|中区|中校区|南区|南校区|北区|北校区|一教|二教|三教|四教|五教|电一|电二|电三|力一|力二|物教|化教/;
+const GAOXIN_RE = /高新|GT-|GX-|先研院|太湖路|信智楼/i;
+const MAIN_RE = /东区|东校区|西区|西校区|中区|中校区|南区|南校区|北区|北校区|第[一二三四五]教学楼|一教|二教|三教|四教|五教|电一|电二|电三|电四|力一|力二|物教|化教/;
 const DEGREE_PATTERNS = [
   [/博士|doctor|ph\.?d/i, 'phd'],
   [/硕士|master/i, 'master'],
@@ -26,12 +26,12 @@ const MAX_LEAVES = 20_000;
 
 // Label variants seen across EAMS pages; the first match wins.
 const LABELS = Object.freeze({
-  college: ['院系', '学院', '所在学院', '所属学院', '院系名称', 'college', 'department'],
-  major: ['专业', '专业名称', '专业方向', 'major'],
-  gradeYear: ['年级', '入学年份', '入学年', '年级名称', 'grade'],
-  degreeLevel: ['学历层次', '学历', '培养层次', 'educationLevel', 'level'],
-  hasMinor: ['培养类型', '修读类型', '学生类别', '主辅修', 'trainType'],
-  eamsCampus: ['校区', '所在校区', 'campus']
+  college: ['院系', '学院', '所在学院', '所属学院', '院系名称', '所在院系', '管理院系', 'college', 'department'],
+  major: ['专业', '专业名称', '专业方向', '主修专业', 'major'],
+  gradeYear: ['年级', '所在年级', '入学年份', '入学年', '入学时间', '入学日期', '年级名称', 'grade'],
+  degreeLevel: ['学历层次', '学历', '培养层次', '学生类别', '项目', '学习层次', 'educationLevel', 'level'],
+  hasMinor: ['培养类型', '修读类型', '学生类别', '主辅修', '是否辅修', 'trainType'],
+  eamsCampus: ['校区', '所在校区', '所属校区', 'campus']
 });
 const MINOR_RE = /辅修|双学位|minor/i;
 const normalizeLabel = value => String(value ?? '').replace(/[\s：:]+/g, '').toLowerCase();
@@ -126,12 +126,18 @@ export function parseStudentInfoPage(html) {
     if (!label) continue;
     const field = Object.keys(LABELS).find(name => exactLabel(name, label));
     if (!field) continue;
-    // "院系：物理学院" inside one leaf, else the directly adjacent value element.
+    // "院系：物理学院" inside one leaf, else the directly adjacent value element (or wrapped EAMS5 sibling).
     if (rest) take(field, rest, field === 'hasMinor' || field === 'gradeYear' || field === 'degreeLevel');
     else {
-      const next = $element.next();
+      let next = $element.next();
+      if (!next.length) {
+        const parent = $element.parent();
+        if (parent.length && parent.children().length === 1 && clean(parent.text(), 40) === clean($element.text(), 40)) {
+          next = parent.next();
+        }
+      }
       if (!next.length || !VALUE_TAGS.has(next[0].tagName)) continue;
-      take(field, next.text());
+      take(field, next.text(), field === 'hasMinor' || field === 'gradeYear' || field === 'degreeLevel');
     }
   }
   const campus = values.get('eamsCampus');

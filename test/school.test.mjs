@@ -2080,3 +2080,43 @@ test('school login in progress does not execute a Blackboard operation or report
   assert.equal((await school.login({ manual: true })).state, 'pending');
   await assert.rejects(school.withSchoolContext(() => assert.fail('no Blackboard read during login'), bbAccess), { code: 'SCHOOL_LOGIN_PENDING' });
 });
+
+test('readIdentity follows /for-std/student-info redirect to /info/<id> and rejects unexpected paths', async t => {
+  const dir = tempDir(t);
+  const infoPage = 'https://jw.ustc.edu.cn/for-std/student-info/info/123456';
+  const studentHtml = `<ul><li>院系：少年班学院</li><li>专业：物理学</li><li>年级：2025</li><li>学历层次：本科</li><li>校区：东区</li></ul>`;
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: routedRequest({
+        [SCHOOL_SOURCE]: response(INFO_URL, CONTEXT_HTML),
+        [DATA_URL]: response(DATA_URL, LESSONS),
+        [PRINT_URL]: response(PRINT_URL, ACTIVITIES),
+        'https://jw.ustc.edu.cn/for-std/student-info': redirect(infoPage),
+        [infoPage]: response(infoPage, studentHtml)
+      })
+    })
+  });
+  const school = createSchool({ dir, launcher, requestTimeoutMs: 500 });
+  t.after(() => school.close());
+  assert.equal((await school.summary()).state, 'connected');
+  assert.deepEqual(await school.readIdentity(), {
+    kind: 'connected',
+    identity: { college: '少年班学院', major: '物理学', gradeYear: 2025, degreeLevel: 'undergrad', hasMinor: false, eamsCampus: 'main' }
+  });
+
+  const dirBad = tempDir(t);
+  const badLauncher = makeLauncher({
+    context: () => fakeContext({
+      request: routedRequest({
+        [SCHOOL_SOURCE]: response(INFO_URL, CONTEXT_HTML),
+        [DATA_URL]: response(DATA_URL, LESSONS),
+        [PRINT_URL]: response(PRINT_URL, ACTIVITIES),
+        'https://jw.ustc.edu.cn/for-std/student-info': redirect('https://jw.ustc.edu.cn/for-std/other/123456')
+      })
+    })
+  });
+  const badSchool = createSchool({ dir: dirBad, launcher: badLauncher, requestTimeoutMs: 500 });
+  t.after(() => badSchool.close());
+  assert.equal((await badSchool.summary()).state, 'connected');
+  assert.deepEqual(await badSchool.readIdentity(), { kind: 'unavailable', reason: 'incompatible' });
+});

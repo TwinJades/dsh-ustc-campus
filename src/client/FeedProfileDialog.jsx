@@ -3,17 +3,10 @@ import { campusApi } from './api.mjs';
 import { CloseIcon } from './icons.jsx';
 import { MdBadge, MdButton, MdChip, MdDialog, MdStatusBanner } from './ui.jsx';
 
-const DEGREE_OPTIONS = [
-  { value: '', label: '未指定（跟随自动/不限）' },
-  { value: 'undergrad', label: '本科生' },
-  { value: 'master', label: '硕士研究生' },
-  { value: 'phd', label: '博士研究生' }
-];
-
 const DEGREE_LABELS = Object.freeze({
   undergrad: '本科生',
-  master: '硕士',
-  phd: '博士'
+  master: '硕士研究生',
+  phd: '博士研究生'
 });
 
 const FOCUS_STAGE_OPTIONS = [
@@ -25,53 +18,8 @@ const FOCUS_STAGE_OPTIONS = [
   { value: 'career', label: '实习就业' }
 ];
 
-const COMMON_COLLEGES = [
-  '少年班学院',
-  '数学科学学院',
-  '物理学院',
-  '化学与材料科学学院',
-  '生命科学与医学部',
-  '工程科学学院',
-  '信息科学技术学院',
-  '计算机科学与技术学院',
-  '网络空间安全学院',
-  '人工智能与数据科学学院',
-  '地球和空间科学学院',
-  '管理学院',
-  '公共事务学院',
-  '人文与社会科学学院',
-  '环境科学与工程系',
-  '微电子学院',
-  '软件学院'
-];
-
-const GRADE_YEARS = [2027, 2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018];
-
-function formatIdentitySummary(fields) {
-  if (!fields) return '';
-  const parts = [];
-  if (fields.colleges?.length) parts.push(fields.colleges.join('、'));
-  if (fields.major) parts.push(fields.major);
-  if (fields.gradeYear) parts.push(`${fields.gradeYear}级`);
-  if (fields.degreeLevel) parts.push(DEGREE_LABELS[fields.degreeLevel] ?? fields.degreeLevel);
-  if (fields.hasMinor) parts.push('含辅修/双学位');
-  if (fields.campusZones?.length) {
-    parts.push(fields.campusZones.map((z) => (z === 'gaoxin' ? '高新园区' : '本部')).join(' / '));
-  }
-  return parts.join(' · ');
-}
-
 function hasManualOverride(manual) {
-  if (!manual) return false;
-  return Boolean(
-    manual.degreeLevel
-    || manual.gradeYear !== null
-    || manual.colleges?.length
-    || manual.major
-    || manual.hasMinor
-    || manual.campusZones?.length
-    || manual.focusStages?.length
-  );
+  return Boolean(manual?.focusStages?.length);
 }
 
 export function FeedProfileDialog({
@@ -85,7 +33,6 @@ export function FeedProfileDialog({
   const [profile, setProfile] = useState(null);
   const [tags, setTags] = useState(localInterests);
   const [newTag, setNewTag] = useState('');
-  const [customCollege, setCustomCollege] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
@@ -209,23 +156,9 @@ export function FeedProfileDialog({
   };
 
   const identity = profile?.identity;
-  const manual = identity?.manual ?? {
-    degreeLevel: null,
-    gradeYear: null,
-    colleges: [],
-    major: null,
-    hasMinor: false,
-    campusZones: [],
-    focusStages: []
-  };
-  const autoSummary = identity?.autoEnabled && identity?.auto ? formatIdentitySummary(identity.auto) : '';
+  const manual = identity?.manual ?? { focusStages: [] };
+  const auto = identity?.autoEnabled !== false ? identity?.auto : null;
   const sourceLabelOf = (id) => profile?.sourceLabels?.[id] ?? id;
-
-  const toggleManualZone = (zone) => {
-    const current = manual.campusZones ?? [];
-    const next = current.includes(zone) ? current.filter((z) => z !== zone) : [...current, zone];
-    void updateIdentity({ manual: { campusZones: next } });
-  };
 
   const toggleManualStage = (stage) => {
     const current = manual.focusStages ?? [];
@@ -233,15 +166,16 @@ export function FeedProfileDialog({
     void updateIdentity({ manual: { focusStages: next } });
   };
 
-  const toggleManualCollege = (college) => {
-    const cleaned = college.trim().slice(0, 80);
-    if (!cleaned) return;
-    const current = manual.colleges ?? [];
-    const next = current.includes(cleaned)
-      ? current.filter((c) => c !== cleaned)
-      : [...current, cleaned].slice(0, 8);
-    void updateIdentity({ manual: { colleges: next } });
-  };
+  const degreeText = auto?.degreeLevel ? (DEGREE_LABELS[auto.degreeLevel] ?? auto.degreeLevel) : '待教务自动读取';
+  const gradeText = auto?.gradeYear ? `${auto.gradeYear} 级` : '待教务自动读取';
+  const collegeMajorText = [
+    auto?.colleges?.length ? auto.colleges.join('、') : '',
+    auto?.major || '',
+    auto?.hasMinor ? '含辅修/双学位' : ''
+  ].filter(Boolean).join(' · ') || '待教务自动读取';
+  const campusText = auto?.campusZones?.length
+    ? auto.campusZones.map((z) => (z === 'gaoxin' ? '高新园区' : '本部（东/西/中/南/北）')).join(' / ')
+    : '按课表自动判断';
 
   return (
     <MdDialog
@@ -278,32 +212,12 @@ export function FeedProfileDialog({
               variant="text"
               size="sm"
               disabled={busy}
-              onClick={() => void updateIdentity({ resetManual: true }, '已清除手动身份覆盖')}
+              onClick={() => void updateIdentity({ resetManual: true }, '已清除当前关注阶段')}
             >
-              清除手动覆盖
+              清除关注阶段
             </MdButton>
           ) : null}
         </div>
-
-        {autoSummary ? (
-          <div style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-            <span>已从本机教务/校务自动识别：{autoSummary}</span>
-            {identity.auto?.youthGapModules?.length ? (
-              <span className="uc-muted"> · 五育缺口：{identity.auto.youthGapModules.join('、')}</span>
-            ) : null}
-            {identity.autoSources?.length ? (
-              <div className="uc-muted" style={{ marginTop: 2 }}>
-                来源：{identity.autoSources.join('、')}（仅脱敏粗粒度标签）
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-            {identity?.autoEnabled === false
-              ? '自动身份识别已暂停，可手动填写或在下方恢复。'
-              : '未登录校务或暂无自动识别结果时，可直接手动设置以下选项（手动设置优先覆盖自动识别）。'}
-          </div>
-        )}
 
         <div className="uc-switch-row">
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
@@ -326,113 +240,45 @@ export function FeedProfileDialog({
           </label>
         </div>
 
-        <div className="uc-identity-grid">
-          <label className="uc-field">
-            <span className="uc-field-label">学历层次</span>
-            <select
-              className="uc-select"
-              disabled={busy}
-              value={manual.degreeLevel ?? ''}
-              onChange={(e) => void updateIdentity({ manual: { degreeLevel: e.target.value || null } })}
-            >
-              {DEGREE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>{opt.label}</option>
-              ))}
-            </select>
-          </label>
-
-          <label className="uc-field">
-            <span className="uc-field-label">入学年份 / 年级</span>
-            <select
-              className="uc-select"
-              disabled={busy}
-              value={manual.gradeYear ?? ''}
-              onChange={(e) => void updateIdentity({ manual: { gradeYear: e.target.value ? Number(e.target.value) : null } })}
-            >
-              <option value="">未指定（跟随自动/不限）</option>
-              {GRADE_YEARS.map((y) => (
-                <option key={y} value={y}>{y} 级</option>
-              ))}
-            </select>
-          </label>
-        </div>
-
-        <div className="uc-field">
-          <span className="uc-field-label">常驻校区（可多选，不选为不限）</span>
-          <div className="uc-chip-row">
-            <MdChip
-              selected={manual.campusZones?.includes('main')}
-              disabled={busy}
-              onClick={() => toggleManualZone('main')}
-            >
-              本部（东/西/中/南/北）
-            </MdChip>
-            <MdChip
-              selected={manual.campusZones?.includes('gaoxin')}
-              disabled={busy}
-              onClick={() => toggleManualZone('gaoxin')}
-            >
-              高新园区
-            </MdChip>
+        {identity?.autoEnabled === false ? (
+          <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+            自动身份识别已暂停，可在下方重新启用。
           </div>
-        </div>
-
-        <div className="uc-field">
-          <span className="uc-field-label">学院（可多选，最多 8 个）</span>
-          <div className="uc-account-row">
-            <select
-              className="uc-select"
-              style={{ flex: 1 }}
-              disabled={busy}
-              value=""
-              onChange={(e) => {
-                if (e.target.value) toggleManualCollege(e.target.value);
-              }}
-            >
-              <option value="">选择学院添加…</option>
-              {COMMON_COLLEGES.map((col) => (
-                <option key={col} value={col}>
-                  {manual.colleges?.includes(col) ? `✓ ${col}` : col}
-                </option>
-              ))}
-            </select>
-            <input
-              className="uc-input"
-              style={{ flex: 1 }}
-              placeholder="或输入其他学院回车添加"
-              maxLength={80}
-              disabled={busy}
-              value={customCollege}
-              onChange={(e) => setCustomCollege(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  if (customCollege.trim()) {
-                    toggleManualCollege(customCollege);
-                    setCustomCollege('');
-                  }
-                }
-              }}
-            />
-          </div>
-          {manual.colleges?.length ? (
-            <div className="uc-chip-row">
-              {manual.colleges.map((col) => (
-                <button
-                  key={col}
-                  type="button"
-                  className="uc-chip uc-chip--selected"
-                  disabled={busy}
-                  title="点击移除"
-                  onClick={() => toggleManualCollege(col)}
-                >
-                  <span>{col}</span>
-                  <CloseIcon size={13} />
-                </button>
-              ))}
+        ) : (
+          <>
+            <div className="uc-identity-grid">
+              <div className="uc-field">
+                <span className="uc-field-label">学历层次</span>
+                <div className="uc-surface-card" style={{ padding: '8px 10px', fontSize: 'var(--md-sys-typescale-body-medium-size)' }}>
+                  {degreeText}
+                </div>
+              </div>
+              <div className="uc-field">
+                <span className="uc-field-label">入学年份 / 年级</span>
+                <div className="uc-surface-card" style={{ padding: '8px 10px', fontSize: 'var(--md-sys-typescale-body-medium-size)' }}>
+                  {gradeText}
+                </div>
+              </div>
+              <div className="uc-field">
+                <span className="uc-field-label">学院 / 专业</span>
+                <div className="uc-surface-card" style={{ padding: '8px 10px', fontSize: 'var(--md-sys-typescale-body-medium-size)' }}>
+                  {collegeMajorText}
+                </div>
+              </div>
+              <div className="uc-field">
+                <span className="uc-field-label">常驻校区</span>
+                <div className="uc-surface-card" style={{ padding: '8px 10px', fontSize: 'var(--md-sys-typescale-body-medium-size)' }}>
+                  {campusText}
+                </div>
+              </div>
             </div>
-          ) : null}
-        </div>
+            <div className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+              {auto?.youthGapModules?.length ? `五育缺口：${auto.youthGapModules.join('、')} · ` : ''}
+              {identity?.autoSources?.length ? `来源：${identity.autoSources.join('、')} · ` : ''}
+              学历、年级与学院由教务系统自动读取，常驻校区按本学期课表自动判断，均仅保存脱敏标签于本机。
+            </div>
+          </>
+        )}
 
         <div className="uc-field">
           <span className="uc-field-label">当前关注阶段</span>
@@ -559,7 +405,7 @@ export function FeedProfileDialog({
             </MdButton>
           )}
         >
-          已停止自动识别身份，推荐仅按固定兴趣词与手动填写的身份排序。
+          已停止自动识别身份，推荐仅按固定兴趣词与关注阶段排序。
         </MdStatusBanner>
       ) : null}
 
@@ -592,7 +438,7 @@ export function FeedProfileDialog({
         )}
       >
         <p style={{ margin: 0 }}>
-          将清除本机的学习信号、固定兴趣词、屏蔽来源与话题，以及手动填写和自动识别到的身份（年级、学院、校区等）。收藏与本地待办不受影响。
+          将清除本机的学习信号、固定兴趣词、关注阶段、屏蔽来源与话题，以及自动识别到的校园身份（年级、学院、校区等）。收藏与本地待办不受影响。
         </p>
         <p className="uc-muted" style={{ margin: 0 }}>
           清除后不再自动识别身份，可在本窗口中恢复。此操作无法撤销。

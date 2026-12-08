@@ -647,7 +647,7 @@ test('NotifAiView patches bookmarks preserving score/reason, sends open feedback
   assert.equal(runner.textOf(tree).includes('暂用本机缓存'), false);
 });
 
-test('FeedProfileDialog supports campus identity overrides without youthGapModules, shows Chinese sourceLabels, and requires confirmation before reset', async () => {
+test('FeedProfileDialog displays read-only auto campus identity without manual selectors, toggles focusStages, shows Chinese sourceLabels, and requires confirmation before reset', async () => {
   const runner = createHookRunner();
   const code = await bundleClientModule('src/client/FeedView.jsx', 'export { FeedProfileDialog };');
   const calls = [];
@@ -679,17 +679,25 @@ test('FeedProfileDialog supports campus identity overrides without youthGapModul
   await runner.flushEffects();
   await runner.settle();
   tree = runner.render(FeedProfileDialog, base);
-  assert.ok(runner.textOf(tree).includes('NotifAI · 教务处'), 'muted source must show Chinese label');
-  assert.equal(runner.textOf(tree).includes('notifai:teach'), false, 'raw notifai:teach slug must not be exposed');
+  const renderedText = runner.textOf(tree);
+  assert.ok(renderedText.includes('NotifAI · 教务处'), 'muted source must show Chinese label');
+  assert.equal(renderedText.includes('notifai:teach'), false, 'raw notifai:teach slug must not be exposed');
+  assert.ok(renderedText.includes('本科生'), 'read-only degreeLevel must render');
+  assert.ok(renderedText.includes('2024 级'), 'read-only gradeYear must render');
+  assert.ok(renderedText.includes('少年班学院'), 'read-only college must render');
+  assert.ok(renderedText.includes('高新园区'), 'read-only campus zone must render');
+  assert.equal(runner.find(tree, (n) => n.type === 'select').length, 0, 'no manual select inputs for campus identity');
+  assert.equal(runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '高新园区').length, 0, 'no manual campus zone toggle button');
   assert.equal(runner.find(tree, (n) => runner.textOf(n) === '恢复自动识别').length, 0);
 
-  // Manual zone click sends strict manual payload without youthGapModules
-  const gaoxinChip = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '高新园区')[0];
-  gaoxinChip.props.onClick();
+  // Focus stage click sends strict manual payload with focusStages only
+  const stageChip = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '科研与竞赛')[0];
+  stageChip.props.onClick();
   await runner.settle();
   const idCall = calls.find((c) => c.op === 'feed-profile-identity');
-  assert.deepEqual(idCall.data.manual, { campusZones: ['gaoxin'] });
+  assert.deepEqual(idCall.data.manual, { focusStages: ['research_competition'] });
   assert.equal(Object.hasOwn(idCall.data.manual, 'youthGapModules'), false);
+  assert.equal(Object.hasOwn(idCall.data.manual, 'campusZones'), false);
 
   // Reset confirmation flow
   runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '清除画像')[0].props.onClick();

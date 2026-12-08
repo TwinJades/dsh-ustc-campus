@@ -26,10 +26,6 @@ const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
 const identityChanges = z.strictObject({
   autoEnabled: z.boolean().optional(), youthGapBoostEnabled: z.boolean().optional(), resetManual: z.boolean().optional(),
   manual: z.strictObject({
-    degreeLevel: z.enum(['undergrad', 'master', 'phd']).nullable().optional(),
-    gradeYear: z.number().int().min(2000).max(2100).nullable().optional(),
-    colleges: z.array(z.string().max(80)).max(8).optional(), major: z.string().max(100).nullable().optional(),
-    hasMinor: z.boolean().optional(), campusZones: z.array(z.enum(['main', 'gaoxin'])).max(2).optional(),
     focusStages: z.array(z.enum(['course_credits', 'youth_credits', 'research_competition', 'grad_admission', 'abroad', 'career'])).max(6).optional()
   }).optional()
 });

@@ -94,11 +94,16 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
     assert.equal((await post('notifai-feedback', { id: notice.id, action: 'like' })).ok, true);
     assert.equal((await post('feed-profile', {})).stats.totalPositive, 2);
     assert.equal((await post('feed-profile', {})).identity.auto?.major, '数学与应用数学');
-    const profile = await post('feed-profile-identity', { manual: { degreeLevel: 'undergrad', colleges: ['少年班学院'], campusZones: ['gaoxin'] } });
+    const profile = await post('feed-profile-identity', { manual: { focusStages: ['research_competition'] } });
     assert.equal(profile.status, 'saved');
-    assert.deepEqual(profile.profile.identity.effective.colleges, ['少年班学院']);
+    assert.deepEqual(profile.profile.identity.effective.major, '数学与应用数学');
+    assert.deepEqual(profile.profile.identity.effective.focusStages, ['research_competition']);
     assert.equal(profile.profile.sourceLabels['notifai:teach'], 'NotifAI · 教务处');
     assert.match(await post('feed-profile-identity', { manual: { studentId: 'PB00000001' } }, 400), /无效/);
+    assert.match(await post('feed-profile-identity', { manual: { colleges: ['少年班学院'] } }, 400), /无效/);
+    assert.match(await post('feed-profile-identity', { manual: { campusZones: ['gaoxin'] } }, 400), /无效/);
+    assert.match(await post('feed-profile-identity', { manual: { degreeLevel: 'undergrad' } }, 400), /无效/);
+    assert.match(await post('feed-profile-identity', { manual: { gradeYear: 2024 } }, 400), /无效/);
     const { todoItem } = await post('notifai-to-todo', { id: notice.id, date: null });
     assert.equal((await post('item-mutate', { action: 'remove', id: todoItem.id })).status, 'removed');
     assert.equal((await post('notifai-list', { view: 'saved' })).items[0].todoItemId, null);
@@ -117,11 +122,11 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
     assert.equal((await post('notifai-list', { view: 'saved' })).items[0].todoItemId, todoItem.id);
     const signedOutProfile = await post('feed-profile', {});
     assert.equal(signedOutProfile.identity.auto.major, '数学与应用数学');
-    assert.deepEqual(signedOutProfile.identity.effective.campusZones, ['gaoxin']);
+    assert.deepEqual(signedOutProfile.identity.effective.focusStages, ['research_competition']);
     const storedProfile = JSON.parse(readFileSync(join(dir, 'recommender.json'), 'utf8'));
     assert.equal(storedProfile.accountScopedProfile.accountKey, ownerA);
     assert.equal(storedProfile.accountScopedProfile.fields.major, '数学与应用数学');
-    assert.deepEqual(storedProfile.manualProfile.colleges, ['少年班学院']);
+    assert.deepEqual(storedProfile.manualProfile.focusStages, ['research_competition']);
   } finally { await opened.close(); }
   const signedOut = host(root);
   try {
@@ -142,13 +147,13 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
     assert.equal((await switched.post('notifai-detail', { id: notice.id })).fromCache, true);
     assert.equal((await switched.post('notifai-to-todo', { id: notice.id })).status, 'exists');
     const profile = (await switched.post('feed-profile', {})).identity;
-    assert.deepEqual(profile.manual.colleges, ['少年班学院']);
+    assert.deepEqual(profile.manual.focusStages, ['research_competition']);
     assert.equal(profile.effective.major, null, 'never use another account\'s persisted identity');
     const cleared = await switched.post('feed-feedback', { action: 'reset', confirm: true });
     assert.equal(cleared.status, 'reset');
     assert.equal(cleared.profile.identity.autoEnabled, false);
     assert.equal(cleared.profile.identity.auto, null);
-    assert.deepEqual(cleared.profile.identity.manual.colleges, []);
+    assert.deepEqual(cleared.profile.identity.manual.focusStages, []);
     assert.equal((await switched.post('feed-profile', {})).identity.auto, null, 'profile reads do not refill after reset');
     assert.equal((await switched.post('notifai-list', { view: 'saved' })).total, 1);
   } finally { await switched.close(); }

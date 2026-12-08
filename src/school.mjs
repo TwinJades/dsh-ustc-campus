@@ -83,6 +83,7 @@ const READ_DATA_PATH = '/for-std/course-table/get-data';
 const INFO_PATH = /^\/for-std\/course-table\/info\/(\d+)$/;
 // Student record page: only the six whitelisted fields in parseStudentInfoPage are read from it.
 const STUDENT_INFO_PATH = '/for-std/student-info';
+const STUDENT_INFO_DETAIL_PATH = /^\/for-std\/student-info\/info\/\d+$/;
 const PRINT_PREFIX = /^\/for-std\/course-table\/semester\/(\d+)\/print-data\/(\d+)$/;
 const MAX_HTML_CHARS = 2_000_000;
 const STATUS_VERSION = 1;
@@ -1244,7 +1245,11 @@ export function createSchool({
   // The raw page never leaves this call and nothing is persisted here; the
   // owner-bound cache and TTL live in account-data.
   async function readIdentity(context) {
-    const read = await requestRead(context, new URL(STUDENT_INFO_PATH, SCHOOL_ORIGIN).href, path => path === STUDENT_INFO_PATH);
+    const read = await requestRead(
+      context,
+      new URL(STUDENT_INFO_PATH, SCHOOL_ORIGIN).href,
+      path => path === STUDENT_INFO_PATH || STUDENT_INFO_DETAIL_PATH.test(path)
+    );
     if (read.kind !== 'response') return readFailure(read, Boolean(record?.connectedAt));
     if (read.status === 401 || read.status === 403) return notConnected(Boolean(record?.connectedAt));
     if (read.status !== 200) return { kind: 'unavailable', reason: read.status >= 500 ? 'network' : 'incompatible' };

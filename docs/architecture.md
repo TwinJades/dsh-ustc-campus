@@ -31,7 +31,7 @@
 | `feed` / `refresh` | 桌面的 `feed` 只查询缓存；网络刷新走 `refresh`。`page` / `pageSize` 在筛选、去重和排序之后切片，返回 `total`、`totalPages` 等分页字段。MCP 的 `campus_public_search` 另用 `offset` / `limit`，公开源冷启动时可以刷新。 |
 | `notifai-list` / `notifai-sync` / `notifai-detail` | 列表和搜索只读本地缓存；显式同步及首次打开未缓存的正文才访问公开接口。截止日期是北京时间日历日。旧资讯仍走 `feed`。 |
 | `notifai-bookmark` / `notifai-to-todo` / `notifai-feedback` | 阅读收藏和本地待办独立；只有确认待办表单才写日程。有用、不感兴趣、阅读、收藏与主动搜索复用本地兴趣画像。 |
-| `feed-profile` / `feed-profile-identity` | 共用画像提供脱敏校园身份和中文来源名；仅桌面可改手动覆盖与自动识别开关。MCP 按需返回生效的粗粒度标签。 |
+| `feed-profile` / `feed-profile-identity` | 共用画像提供教务自动读取的脱敏校园身份（常驻校区由课表推导，不开放手动覆盖）和中文来源名；桌面可调整关注阶段与自动识别开关。MCP 按需返回生效的粗粒度标签。 |
 | `plugin-info` / `plugin-check-update` / `plugin-apply-update` | 信息读取不联网；检查和下载来自 GitHub Releases，下载失败不触碰旧版。不支持安全替换时提供已校验的本地安装包。 |
 | `campus-shuttle` | 桌面按日期自动选表，可手动覆盖；`autoScheduleType` 是自动判断，`dayType` 是本次实际用表，手动切换在 `dayBasis` 标记为 `manual_override`，标签读 `dayBadge`。MCP 不指定表型时可返回两套，不应擅自认定某套为当天运行。 |
 
