@@ -9,6 +9,7 @@ import {
 } from './public-fetch.mjs';
 import { createRecommender } from './recommender.mjs';
 import { mapLimited } from './concurrency.mjs';
+import { makeFault } from './faults.mjs';
 
 /**
  * Fixed public sources.  No caller-supplied URL is ever fetched.
@@ -1561,10 +1562,20 @@ export function createFeed(options = {}) {
       sorted = projected.sort(compareChronological);
     }
 
+    const selectedStatuses = statuses(selectedIds, matchedExtraSources);
+    const allBuiltInFailed = SOURCE_IDS.length > 0 && SOURCE_IDS.every((id) => {
+      const s = cache.sources[id];
+      return Boolean(s?.error) && (!Array.isArray(s?.items) || s.items.length === 0);
+    });
+    const fault = allBuiltInFailed && sorted.length === 0
+      ? makeFault('upstream', 'feed_sources_unavailable')
+      : null;
+
     return {
       items: sorted,
-      sources: statuses(selectedIds, matchedExtraSources),
-      availableSources: statuses(availableIds, availableExtraSources)
+      sources: selectedStatuses,
+      availableSources: statuses(availableIds, availableExtraSources),
+      ...(fault ? { fault } : {})
     };
   }
 

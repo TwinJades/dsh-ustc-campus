@@ -23,6 +23,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { makeFault } from './faults.mjs';
 import { load } from 'cheerio';
 import { mapLimited } from './concurrency.mjs';
 import { shanghaiEpoch } from './public-fetch.mjs';
@@ -731,10 +732,24 @@ async function readAssignmentAgenda(context, scope = null) {
   const stopAt = performance.now() + AGENDA_SCAN_MS;
   const portal = await fetchPage(context, BB_PORTAL_PATH, { stopAt });
   const portalCourses = parseCourses(portal.text);
-  if (!portalCourses.length) return { state: 'unavailable', complete: false, items: [], term: null };
+  if (!portalCourses.length) {
+    return {
+      state: 'unavailable',
+      complete: false,
+      items: [],
+      term: null,
+      fault: makeFault('parse', 'bb_portal_empty')
+    };
+  }
   const term = (scope && TERM_CODE.test(scope.term ?? '') ? scope.term : null) ?? parsePortalTerm(portal.text);
   if (!term || !portalCourses.some(course => course.term)) {
-    return { state: 'unavailable', complete: false, items: [], term: null };
+    return {
+      state: 'unavailable',
+      complete: false,
+      items: [],
+      term: null,
+      fault: makeFault('parse', 'bb_term_unrecognized')
+    };
   }
   const courses = portalCourses.filter(course => course.term === term);
   if (!courses.length) return { state: 'empty', complete: true, items: [], term };
@@ -814,11 +829,13 @@ async function readAssignmentAgenda(context, scope = null) {
     });
   }
   items.sort((a, b) => a.dueAt.localeCompare(b.dueAt) || a.id.localeCompare(b.id));
+  const state = items.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable';
   return {
-    state: items.length ? 'ok' : complete ? 'empty' : listed ? 'partial' : 'unavailable',
+    state,
     complete,
     items,
-    term
+    term,
+    ...(state === 'unavailable' ? { fault: makeFault('upstream', 'bb_agenda_unavailable') } : {})
   };
 }
 
@@ -1253,6 +1270,7 @@ function statusFor(job, durable, ownerBound = false) {
     canExecute,
     nextAction,
     durable: durable === true,
+    ...(job.state === 'uncertain' ? { fault: makeFault('uncertain', 'bb_receipt_uncertain') } : {}),
     ownerBound: ownerBound === true,
     note: ownerBound
       ? 'ready 只表示材料已冻结；最终操作需用户在宿主界面明确确认。提交只允许准备时的同一进程会话；重新启动或更换会话后不能执行旧记录。结果不明时只读核实，不能另建记录重试。'

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { campusApi, safeExternalUrl } from './api.mjs';
+import { campusApi, faultOf, safeExternalUrl } from './api.mjs';
 import { BookmarkIcon, DownloadIcon, RefreshIcon, TaskCheckIcon } from './icons.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import { SafeMarkdown } from './SafeMarkdown.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 
@@ -17,11 +18,13 @@ export function NotifAiDetailDialog({
   onClose,
   onBookmarkToggle,
   onOpenTodo,
-  bookmarkBusy = false
+  bookmarkBusy = false,
+  onReportFault
 }) {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const [upstreamError, setUpstreamError] = useState('');
+  const [detailFault, setDetailFault] = useState(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const loadedIdRef = useRef(null);
   const noticeId = notice?.id ?? null;
@@ -31,6 +34,7 @@ export function NotifAiDetailDialog({
       setDetail(null);
       setLoading(false);
       setUpstreamError('');
+      setDetailFault(null);
       setReloadNonce(0);
       loadedIdRef.current = null;
       return;
@@ -52,6 +56,7 @@ export function NotifAiDetailDialog({
   useEffect(() => {
     if (!open || !noticeId) return undefined;
     setUpstreamError('');
+    setDetailFault(null);
     if (notice?.upstreamMissing || (reloadNonce === 0 && (notice?.contentLoaded || loadedIdRef.current === noticeId))) {
       setLoading(false);
       return undefined;
@@ -67,10 +72,12 @@ export function NotifAiDetailDialog({
           setDetail(res.item);
         }
         if (res?.upstreamError) setUpstreamError(res.upstreamError);
+        setDetailFault(!res?.item?.contentLoaded ? faultOf(res) : null);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
         setUpstreamError(err.message);
+        setDetailFault(faultOf(err));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -160,14 +167,19 @@ export function NotifAiDetailDialog({
             <MdStatusBanner
               tone="warning"
               action={(
-                <MdButton
-                  variant="text"
-                  size="sm"
-                  icon={<RefreshIcon size={14} />}
-                  onClick={() => setReloadNonce((n) => n + 1)}
-                >
-                  重试
-                </MdButton>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <MdButton
+                    variant="text"
+                    size="sm"
+                    icon={<RefreshIcon size={14} />}
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    重试
+                  </MdButton>
+                  {!item.contentLoaded ? (
+                    <FaultReportButton fault={detailFault} tool="desktop_notifai" onReportFault={onReportFault} />
+                  ) : null}
+                </div>
               )}
             >
               正文加载受限：{upstreamError}

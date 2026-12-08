@@ -482,7 +482,8 @@ test('missing browser or launch failure is unavailable with a display message', 
 
   const result = await school.login({manual:true});
   assert.equal(result.state, 'unavailable');
-  assert.equal(result.reason, 'browser');
+  assert.equal(result.reason, 'browser_missing');
+  assert.equal(result.fault, undefined);
   assert.match(result.message, /Chrome 或 Edge/);
   assert.equal(result.count, null);
   assert.equal((await school.status()).state, 'unavailable');
@@ -2119,4 +2120,147 @@ test('readIdentity follows /for-std/student-info redirect to /info/<id> and reje
   t.after(() => badSchool.close());
   assert.equal((await badSchool.summary()).state, 'connected');
   assert.deepEqual(await badSchool.readIdentity(), { kind: 'unavailable', reason: 'incompatible' });
+});
+
+test('browser launch failures distinguish all 5 causes and retry transient profile locks', async (t) => {
+  const cases = [
+    {
+      error: Object.assign(new Error("Cannot find package 'playwright-core'"), { code: 'ERR_MODULE_NOT_FOUND' }),
+      reason: 'browser_module_failed',
+      messageRe: /浏览器驱动组件/,
+      reportable: true
+    },
+    {
+      error: Object.assign(new Error('executable doesn\'t exist at C:/Chrome/chrome.exe'), { code: 'ENOENT' }),
+      reason: 'browser_missing',
+      messageRe: /Chrome 或 Edge/,
+      reportable: false
+    },
+    {
+      error: new Error('ProcessSingleton: profile is already in use by another Chromium process'),
+      reason: 'browser_profile_locked',
+      messageRe: /占用|锁定/,
+      reportable: true
+    },
+    {
+      error: new Error('Target page, context or browser has been closed unexpectedly'),
+      reason: 'browser_launch_failed',
+      messageRe: /启动学校浏览器失败/,
+      reportable: true
+    }
+  ];
+
+  for (const item of cases) {
+    const dir = tempDir(t);
+    const school = createSchool({
+      dir,
+      launcher: makeLauncher({ error: item.error }),
+      launchRetryDelays: [1, 1]
+    });
+    const res = await school.login({ manual: true });
+    assert.equal(res.state, 'unavailable', item.reason);
+    assert.equal(res.reason, item.reason, item.reason);
+    assert.match(res.message, item.messageRe, item.reason);
+    if (item.reportable) {
+      assert.deepEqual(res.fault, { category: 'browser', code: item.reason, reportable: true }, item.reason);
+    } else {
+      assert.equal(res.fault, undefined, item.reason);
+    }
+    await school.close();
+  }
+
+  // Context launches, but page creation throws -> browser_page_unavailable
+  {
+    const dir = tempDir(t);
+    const brokenContext = fakeContext({ request: mockRequest() });
+    brokenContext.pages = () => [];
+    brokenContext.newPage = async () => { throw new Error('page crashed'); };
+    const school = createSchool({ dir, launcher: makeLauncher({ context: () => brokenContext }) });
+    const res = await school.login({ manual: true });
+    assert.equal(res.state, 'unavailable');
+    assert.equal(res.reason, 'browser_page_unavailable');
+    assert.deepEqual(res.fault, { category: 'browser', code: 'browser_page_unavailable', reportable: true });
+    assert.equal(brokenContext.closed, true);
+    await school.close();
+  }
+
+  // Transient profile lock succeeds after retry
+  {
+    const dir = tempDir(t);
+    let attempts = 0;
+    const page = fakePage();
+    const ctx = fakeContext({ page, request: mockRequest() });
+    const school = createSchool({
+      dir,
+      launchRetryDelays: [5, 5],
+      launcher: async () => {
+        attempts += 1;
+        if (attempts < 3) throw new Error('ProcessSingleton lock held during hot swap');
+        return ctx;
+      }
+    });
+    const res = await school.login({ manual: true });
+    assert.equal(attempts, 3);
+    assert.equal(res.state, 'pending');
+    await school.close();
+  }
+});
+
+test('withSchoolContext waits briefly for in-flight auto login while failing fast on manual or MFA login', async (t) => {
+  // 1. Headless auto login waits until connected and runs callback
+  {
+    const dir = tempDir(t);
+    const gate = Promise.withResolvers();
+    let authed = false;
+    const vault = fakeVault({ username: 'PB000011', password: 'synthetic-password' });
+    const page = fakeCasPage({
+      afterSubmit: async (current) => {
+        await gate.promise;
+        authed = true;
+        current.advance(INFO_URL);
+      }
+    });
+    const ctx = fakeContext({
+      page,
+      request: mockRequest({ infoStatus: () => (authed ? 200 : 302) })
+    });
+    const school = createSchool({
+      dir,
+      vault,
+      launcher: makeLauncher({ context: () => ctx }),
+      pollIntervalMs: 2,
+      loginTimeoutMs: 1_500,
+      autoLoginWaitMs: 2_000
+    });
+    t.after(() => school.close());
+
+    const loginRes = await school.login({ manual: false });
+    assert.equal(loginRes.state, 'pending');
+    const pendingOp = school.withSchoolContext(async (context) => {
+      assert.ok(context);
+      return 'ok-after-auto';
+    });
+    setTimeout(() => gate.resolve(), 30);
+    assert.equal(await pendingOp, 'ok-after-auto');
+  }
+
+  // 2. Manual/MFA login fails fast without waiting
+  {
+    const dir = tempDir(t);
+    const page = fakePage({ url: 'https://passport.ustc.edu.cn/mfa' });
+    const school = createSchool({
+      dir,
+      launcher: makeLauncher({ context: () => fakeContext({ page }) }),
+      pollIntervalMs: 2,
+      autoLoginWaitMs: 2_000
+    });
+    t.after(() => school.close());
+    assert.equal((await school.login({ manual: true })).state, 'pending');
+    const started = Date.now();
+    await assert.rejects(
+      school.withSchoolContext(() => assert.fail('must not run during manual login')),
+      { code: 'SCHOOL_LOGIN_PENDING' }
+    );
+    assert.ok(Date.now() - started < 500);
+  }
 });

@@ -3,12 +3,23 @@ import { bbResultLink, calendarReceiptLink } from './result-links.mjs';
 import { conversationApproval } from './approval.mjs';
 import { createIssueReporter } from './issue-report.mjs';
 import { bbFeedback, libraryFeedback } from './mcp-host.mjs';
+import { classifyError, classifyResultFault, FAULT_CATEGORIES, reportOffer } from './faults.mjs';
 
 export const inject = ['tools', 'ustcCampus', 'ustcBb', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouthActions'];
 const idParam = description => ({ type: 'string', required: true, description });
 const toolOutput = { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] };
 const optional = (description, values) => ({ type: 'string', enum: values, description });
-const reportable = tool => ({ tool: 'campus_report_issue', args: { mode: 'automatic', tool, kind: 'internal' } });
+function stripFaultAndAttachReport(name, result) {
+  if (!result || typeof result !== 'object') return result;
+  const fault = classifyResultFault(result);
+  const offer = fault ? reportOffer(name, fault) : null;
+  if ('fault' in result) {
+    const clean = { ...result };
+    delete clean.fault;
+    return offer ? { ...clean, report: offer } : clean;
+  }
+  return offer ? { ...result, report: offer } : result;
+}
 const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED',
   'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(code);
 export function apply(ctx) {
@@ -16,10 +27,11 @@ export function apply(ctx) {
   function register(name, description, parameters, run) {
     ctx.tools.register(defineTool({ name, description, parameters, output: toolOutput,
       async execute(args,exec) {
-        try { return JSON.stringify(await run(args,exec)); }
+        try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,exec))); }
         catch (error) {
           if (error?.name === 'CampusInputError') return JSON.stringify({ state: 'invalid', message: error.message });
-          return JSON.stringify({ state: 'unavailable', message: '当前操作失败，请稍后重试。', report: reportable(name) });
+          const offer = reportOffer(name, classifyError(error, 'internal'));
+          return JSON.stringify({ state: 'unavailable', message: '当前操作失败，请稍后重试。', ...(offer ? { report: offer } : {}) });
         }
       },
     }));
@@ -34,7 +46,7 @@ export function apply(ctx) {
       parameters:{
         mode:{ type:'string', required:true, enum:['automatic','bug','suggestion'], description:'automatic：工具失败后只凭工具名和类别生成；bug：用户描述的具体问题；suggestion：功能建议和一般反馈。' },
         tool:{ type:'string', description:'automatic 专用：真实运行失败的工具名，如 campus_shuttle。' },
-        kind:optional('automatic 专用：故障类别。', ['timeout','internal']),
+        kind:optional('automatic 专用：故障类别。', [...FAULT_CATEGORIES]),
         title:{ type:'string', description:'bug／suggestion 专用：1–120 字的标题。' },
         body:{ type:'string', description:'bug／suggestion 专用：1–4000 字的说明。' }
       },output:toolOutput,
@@ -54,12 +66,13 @@ export function apply(ctx) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
           if(!exec.agent || exec.agent.session.header.origin==='subagent') return JSON.stringify({state:'unavailable',message:'请在主对话中提交。'});
-          try { return JSON.stringify(await run(args,conversationApproval(scope,exec),exec.signal)); }
+          try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,conversationApproval(scope,exec),exec.signal))); }
           catch(error) {
             if (bbAuth(error?.code) || error?.name === 'CampusInputError' || error?.name === 'BbError' && error.code !== 'upstream_error') {
               return JSON.stringify({ state: 'incomplete', message: error.message });
             }
-            return JSON.stringify({ state: 'unavailable', message: '本次提交结果未核实，请先核对官方记录，不要重复提交。', report: reportable(name) });
+            const offer = reportOffer(name, classifyError(error, 'uncertain'));
+            return JSON.stringify({ state: 'unavailable', message: '本次提交结果未核实，请先核对官方记录，不要重复提交。', ...(offer ? { report: offer } : {}) });
           }
         }
       }));

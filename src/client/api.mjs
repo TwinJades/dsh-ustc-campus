@@ -167,37 +167,71 @@ export function safeExternalUrl(raw) {
   }
 }
 
-export async function campusApi(op, data = {}, signal) {
-  const response = await fetch('/api/ustc-campus', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ op, data }),
-    signal
-  });
+export function faultOf(value) {
+  const f = value?.fault;
+  return f && typeof f === 'object' && f.reportable === true && typeof f.category === 'string' ? f : null;
+}
+
+async function requestCampusJson(init, emptyLabel, shapeLabel) {
+  let response;
+  try {
+    response = await fetch('/api/ustc-campus', init);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.name !== 'AbortError' && !err.fault) {
+      err.fault = { category: 'network', code: 'network_error', reportable: true };
+    }
+    throw err;
+  }
   const result = await response.json().catch(() => {
-    throw new Error(`校园服务未返回有效结果（HTTP ${response.status}）`);
+    const err = new Error(`${emptyLabel}（HTTP ${response.status}）`);
+    if (response.status >= 500) {
+      err.fault = { category: 'parse', code: 'invalid_json', reportable: true };
+    }
+    throw err;
   });
   if (!result || typeof result !== 'object') {
-    throw new Error(`校园服务返回格式异常（HTTP ${response.status}）`);
+    const err = new Error(`${shapeLabel}（HTTP ${response.status}）`);
+    if (response.status >= 500) {
+      err.fault = { category: 'parse', code: 'invalid_payload', reportable: true };
+    }
+    throw err;
   }
-  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+  if (!response.ok) {
+    const err = new Error(result.error ?? `HTTP ${response.status}`);
+    const f = faultOf(result);
+    if (f) {
+      err.fault = f;
+    } else if (response.status >= 500) {
+      err.fault = { category: 'internal', code: 'http_5xx', reportable: true };
+    }
+    throw err;
+  }
   return result.value;
 }
 
+export async function campusApi(op, data = {}, signal) {
+  return requestCampusJson(
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ op, data }),
+      signal
+    },
+    '校园服务未返回有效结果',
+    '校园服务返回格式异常'
+  );
+}
+
 export async function campusUploadBb(formData, signal) {
-  const response = await fetch('/api/ustc-campus', {
-    method: 'POST',
-    body: formData,
-    signal
-  });
-  const result = await response.json().catch(() => {
-    throw new Error(`上传未返回有效结果（HTTP ${response.status}）`);
-  });
-  if (!result || typeof result !== 'object') {
-    throw new Error(`上传返回格式异常（HTTP ${response.status}）`);
-  }
-  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
-  return result.value;
+  return requestCampusJson(
+    {
+      method: 'POST',
+      body: formData,
+      signal
+    },
+    '上传未返回有效结果',
+    '上传返回格式异常'
+  );
 }
 
 /* ==========================================================================

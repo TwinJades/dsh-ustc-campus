@@ -982,3 +982,142 @@ test('ui primitives (MdSnackbar, MdDialog, MdMenu) & existing views satisfy audi
     assert.ok(runner.textOf(card).includes(`下一班 ${fmt(earlierMin)}`), 'ShuttleToolCard must sort departures across all routes');
   }
 });
+
+test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle reportable faults cleanly', async () => {
+  const runner = createHookRunner();
+
+  // 1. SchoolAccountDialog shows 报告问题 ONLY when schoolStatus.fault.reportable is true
+  const schoolCode = await bundleClientModule('src/client/SchoolAccountDialog.jsx');
+  const reported = [];
+  const { SchoolAccountDialog } = runBundled(schoolCode, runner.react, {
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ value: { available: true, saved: false, enabled: false } }) })
+  });
+
+  for (const status of [
+    { state: 'unavailable', reason: 'browser_profile_locked', message: '浏览器配置被占用', fault: { category: 'browser', code: 'browser_profile_locked', reportable: true } },
+    { state: 'unavailable', reason: 'browser_missing', message: '未找到浏览器' },
+    { state: 'signed_out' }
+  ]) {
+    const r = createHookRunner();
+    const { SchoolAccountDialog: Dlg } = runBundled(schoolCode, r.react, {
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ value: { available: true, saved: false, enabled: false } }) })
+    });
+    const tree = r.mount(Dlg, {
+      open: true,
+      schoolStatus: status,
+      onClose() {},
+      onReportFault: (tool, fault) => reported.push({ tool, fault })
+    });
+    const btns = r.find(tree, (n) => n.type?.name === 'FaultReportButton' && n.props?.fault?.reportable === true);
+    if (status.fault?.reportable) {
+      assert.ok(btns.length >= 1);
+      const renderedBtn = r.mount(btns[0].type, btns[0].props);
+      const innerBtn = r.find(renderedBtn, (n) => n.props?.onClick && r.textOf(n) === '报告问题')[0];
+      assert.ok(innerBtn);
+      innerBtn.props.onClick();
+    } else {
+      assert.equal(btns.length, 0, JSON.stringify(status));
+    }
+  }
+  assert.equal(reported.length, 1);
+  assert.equal(reported[0].tool, 'desktop_school_login');
+
+  // 2. PluginInfoDrawer shows 报告问题 on check.fault / job.fault
+  const drawerCode = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  const drawerReports = [];
+  const dRunner = createHookRunner();
+  const { PluginInfoDrawer } = runBundled(drawerCode, dRunner.react, {
+    fetch: async (_u, init) => {
+      const { op } = JSON.parse(init.body);
+      if (op === 'plugin-info') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            value: {
+              version: '0.4.1',
+              updateJob: { state: 'failed', message: '下载失败', fault: { category: 'update', code: 'update_download_failed', reportable: true } }
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            currentVersion: '0.4.1',
+            error: '检查更新失败',
+            fault: { category: 'update', code: 'update_check_failed', reportable: true }
+          }
+        })
+      };
+    }
+  });
+  let drawerTree = dRunner.mount(PluginInfoDrawer, { onReportFault: (tool, fault) => drawerReports.push({ tool, fault }) });
+  await dRunner.flushEffects();
+  await dRunner.settle();
+  drawerTree = dRunner.render(PluginInfoDrawer, { onReportFault: (tool, fault) => drawerReports.push({ tool, fault }) });
+  const drawerBtns = dRunner.find(drawerTree, (n) => n.type?.name === 'FaultReportButton' && n.props?.fault?.reportable === true);
+  assert.ok(drawerBtns.length >= 1);
+  const renderedDrawerBtn = dRunner.mount(drawerBtns[0].type, drawerBtns[0].props);
+  const clickDrawerBtn = dRunner.find(renderedDrawerBtn, (n) => n.props?.onClick && dRunner.textOf(n) === '报告问题')[0];
+  clickDrawerBtn.props.onClick();
+  assert.equal(drawerReports[0].tool, 'desktop_updater');
+
+  // 3. IssueReportDialog loads preview, cancel submits nothing, confirm submits with confirm: true
+  const dialogCode = await bundleClientModule('src/client/IssueReportDialog.jsx');
+  const calls = [];
+  const iRunner = createHookRunner();
+  const { IssueReportDialog } = runBundled(dialogCode, iRunner.react, {
+    fetch: async (_u, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.op === 'report-issue-preview') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            value: {
+              ok: true,
+              title: '[问题] desktop_updater 更新失败（v0.4.2）',
+              body: '工具：desktop_updater\n类别：插件更新失败'
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: { state: 'posted', url: 'https://github.com/TwinJades/dsh-ustc-campus/issues/100', message: '已发送' }
+        })
+      };
+    }
+  });
+  let closes = 0;
+  const target = { tool: 'desktop_updater', fault: { category: 'update', code: 'update_download_failed', reportable: true } };
+  let dlgTree = iRunner.mount(IssueReportDialog, { open: true, target, onClose: () => { closes++; } });
+  await iRunner.flushEffects();
+  await iRunner.settle();
+  dlgTree = iRunner.render(IssueReportDialog, { open: true, target, onClose: () => { closes++; } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].op, 'report-issue-preview');
+  assert.ok(iRunner.textOf(dlgTree).includes('[问题] desktop_updater 更新失败'));
+
+  const cancelBtn = iRunner.find(dlgTree, (n) => n.props?.onClick && iRunner.textOf(n) === '取消')[0];
+  cancelBtn.props.onClick();
+  assert.equal(closes, 1);
+  assert.equal(calls.length, 1, 'cancel must not call report-issue-submit');
+
+  const submitBtn = iRunner.find(dlgTree, (n) => n.props?.onClick && iRunner.textOf(n) === '确认发送')[0];
+  await submitBtn.props.onClick();
+  await iRunner.settle();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].op, 'report-issue-submit');
+  assert.equal(calls[1].data.confirm, true);
+  assert.equal(calls[1].data.tool, 'desktop_updater');
+  assert.equal(calls[1].data.kind, 'update');
+  dlgTree = iRunner.render(IssueReportDialog, { open: true, target, onClose() {} });
+  assert.ok(iRunner.textOf(dlgTree).includes('查看已发布的 GitHub Issue'));
+});

@@ -5,6 +5,7 @@ import {
   safeHttpUrl,
   sanitizeText
 } from './public-fetch.mjs';
+import { classifyError } from './faults.mjs';
 
 const BASE = 'https://twinjades.github.io/USTC_Study_Materials_Navigation';
 const HOST = 'twinjades.github.io';
@@ -168,7 +169,8 @@ function makeResult(status, message, extra = {}) {
     resources: extra.resources ?? [],
     cached: extra.cached === true,
     message,
-    source: extra.source ?? sourceMeta(null, null)
+    source: extra.source ?? sourceMeta(null, null),
+    ...(extra.fault ? { fault: extra.fault } : {})
   };
 }
 
@@ -477,7 +479,8 @@ export function createMaterials(options = {}) {
         ? '当前离线，且没有缓存的课程目录，无法检索。'
         : `课程目录读取失败：${errorText(error)}`;
       return makeResult(offline ? 'offline' : 'error', message, {
-        source: sourceMeta(null, null, error)
+        source: sourceMeta(null, null, error),
+        fault: classifyError(error, offline ? 'network' : 'upstream')
       });
     }
 
@@ -587,7 +590,8 @@ export function createMaterials(options = {}) {
       return makeResult(offline ? 'offline' : 'error', message, {
         courses: coursesOut,
         cached: false,
-        source: sourceMeta(indexInfo, null, error)
+        source: sourceMeta(indexInfo, null, error),
+        fault: classifyError(error, offline ? 'network' : 'upstream')
       });
     }
 

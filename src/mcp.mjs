@@ -42,6 +42,7 @@ import {
 } from './campus-contract.mjs';
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, BLACKBOARD_LOGIN_LINK, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
@@ -140,7 +141,14 @@ function safeStatus(raw) {
   const count = status === 'ok' && Number.isSafeInteger(raw.count) && raw.count >= 0 && raw.count <= MAX_COUNT
     ? raw.count
     : null;
-  return Object.freeze({ status, count, source: SOURCE_URL, message: STATUS_MESSAGES[status] });
+  const fault = raw && typeof raw === 'object' ? sanitizeFault(raw.fault) : null;
+  const rawMsg = raw && typeof raw === 'object' && typeof raw.message === 'string'
+    ? sanitizeText(raw.message, 200)
+    : '';
+  const message = (status === 'unavailable' || status === 'error') && rawMsg
+    ? rawMsg
+    : STATUS_MESSAGES[status];
+  return Object.freeze({ status, count, source: SOURCE_URL, message, ...(fault ? { fault } : {}) });
 }
 
 /** Validate an exact, bounded date range before any IPC request. */
@@ -200,13 +208,13 @@ function requestHost(op, args = {}) {
     try {
       socket = connect(address);
     } catch {
-      resolve({ ok: false, code: 'unavailable' });
+      resolve({ ok: false, code: 'unavailable', fault: makeFault('internal', 'ipc_unavailable') });
       return;
     }
 
     socket.setEncoding('utf8');
     const timeoutMs = op === 'bb-submit' ? 61_000 : op === 'bb-assignments' && args?.checkStatus === true ? 46_000 : IPC_TIMEOUT_MS;
-    timer = setTimeout(() => finish({ ok: false, code: 'unavailable', message: '请求超时，请稍后重试。' }), timeoutMs);
+    timer = setTimeout(() => finish({ ok: false, code: 'unavailable', message: '请求超时，请稍后重试。', fault: makeFault('timeout', 'ipc_timeout') }), timeoutMs);
     timer.unref?.();
 
     socket.on('connect', () => {
@@ -215,7 +223,7 @@ function requestHost(op, args = {}) {
     socket.on('data', (chunk) => {
       buffer += chunk;
       if (Buffer.byteLength(buffer) > IPC_MAX_BYTES) {
-        finish({ ok: false, code: 'too-large' });
+        finish({ ok: false, code: 'too-large', fault: makeFault('parse', 'ipc_too_large') });
         return;
       }
       const newline = buffer.indexOf('\n');
@@ -227,7 +235,7 @@ function requestHost(op, args = {}) {
         reply = null;
       }
       if (!reply || reply.v !== 1) {
-        finish({ ok: false, code: 'failed' });
+        finish({ ok: false, code: 'failed', fault: makeFault('parse', 'ipc_invalid_reply') });
         return;
       }
       if (reply.ok === true) {
@@ -237,15 +245,21 @@ function requestHost(op, args = {}) {
       const code = ['invalid', 'failed', 'forbidden', 'bad-request', 'too-large', 'timeout'].includes(reply.error)
         ? reply.error
         : 'failed';
+      const fault = sanitizeFault(reply.fault)
+        ?? (code === 'timeout' ? makeFault('timeout', 'ipc_timeout')
+          : code === 'too-large' ? makeFault('parse', 'ipc_too_large')
+            : code === 'failed' ? makeFault('internal', 'ipc_failed')
+              : null);
       finish({
         ok: false,
         code,
-        message: code === 'invalid' ? safePublicMessage(reply.message) : code === 'timeout' ? '请求超时，请稍后重试。' : null
+        message: code === 'invalid' ? safePublicMessage(reply.message) : code === 'timeout' ? '请求超时，请稍后重试。' : null,
+        ...(fault ? { fault } : {})
       });
     });
-    socket.on('error', () => finish({ ok: false, code: 'unavailable' }));
+    socket.on('error', () => finish({ ok: false, code: 'unavailable', fault: makeFault('internal', 'ipc_unavailable') }));
     socket.on('close', () => {
-      if (!settled) finish({ ok: false, code: 'unavailable' });
+      if (!settled) finish({ ok: false, code: 'unavailable', fault: makeFault('internal', 'ipc_unavailable') });
     });
   });
 }
@@ -267,20 +281,32 @@ function errorResult(message) {
 
 // Only explicit operational failures are reportable. Tool validation, auth,
 // an empty result and an offline fallback with usable data stay ordinary results.
-function reportOffer(tool, code) {
-  if (!['timeout', 'failed', 'unavailable'].includes(code)) return null;
-  return { tool: 'campus_report_issue', args: { mode: 'automatic', tool, kind: code === 'timeout' ? 'timeout' : 'internal' },
-    instruction: '可调用此工具直接请用户确认是否报告；不要把原请求、日志或账号数据交给报告工具。' };
+function reportOffer(tool, code, fault = null) {
+  const resolved = sanitizeFault(fault)
+    ?? (code === 'timeout'
+      ? makeFault('timeout', 'ipc_timeout')
+      : code === 'too-large'
+        ? makeFault('parse', 'ipc_too_large')
+        : ['failed', 'unavailable'].includes(code)
+          ? makeFault('internal', 'ipc_failed')
+          : null);
+  return buildReportOffer(tool, resolved);
 }
 
-function operationalError(message, tool, code) {
-  const offer = reportOffer(tool, code);
+function operationalError(message, tool, code, fault = null) {
+  const offer = reportOffer(tool, code, fault);
   return offer ? { ...errorResult(message), content: [{ type: 'text', text: message }, { type: 'text', text: JSON.stringify({ report: offer }) }] }
     : errorResult(message);
 }
 
-function withReport(result, tool, code) {
-  const offer = reportOffer(tool, code);
+function withReport(result, tool, code = null) {
+  const fault = classifyResultFault(result);
+  const offer = fault ? buildReportOffer(tool, fault) : (fault === null && result?.fault ? null : reportOffer(tool, code));
+  if (result && typeof result === 'object' && 'fault' in result) {
+    const clean = { ...result };
+    delete clean.fault;
+    return offer ? { ...clean, report: offer } : clean;
+  }
   return offer ? { ...result, report: offer } : result;
 }
 
@@ -604,13 +630,15 @@ function formatShuttleForMcp(raw) {
       ...(raw.message ? { message: raw.message } : {}),
       ...(raw.transferNotice ? { transferNotice: raw.transferNotice } : {}),
       ...(Array.isArray(raw.warnings) && raw.warnings.length ? { warnings: raw.warnings } : {}),
+      ...(raw.fault ? { fault: raw.fault } : {}),
       schedules: {
         workday: cleanShuttleBranch(raw.schedules.workday),
         holiday: cleanShuttleBranch(raw.schedules.holiday)
       }
     };
   }
-  return cleanShuttleBranch(raw);
+  const cleaned = cleanShuttleBranch(raw);
+  return raw.fault ? { ...cleaned, fault: raw.fault } : cleaned;
 }
 
 function materialsResult(result) {
@@ -878,8 +906,12 @@ function registerTools(server) {
     },
     async () => {
       const reply = await requestHost('school-status');
-      const status = safeStatus(reply.ok ? reply.value : null);
-      return textResult(withReport(status, 'school_timetable_status', reply.ok ? (status.status === 'error' ? 'failed' : null) : reply.code));
+      const status = safeStatus(reply.ok ? reply.value : { status: 'unavailable', fault: reply.fault });
+      const clean = 'fault' in status ? (({ fault: _f, ...rest }) => rest)(status) : status;
+      const offer = reply.ok
+        ? (status.fault ? buildReportOffer('school_timetable_status', status.fault) : (status.status === 'error' ? reportOffer('school_timetable_status', 'failed') : null))
+        : reportOffer('school_timetable_status', reply.code, reply.fault);
+      return textResult(offer ? { ...clean, report: offer } : clean);
     }
   );
 
@@ -905,7 +937,7 @@ function registerTools(server) {
       const reply = await requestHost('school-timetable', range);
       if (!reply.ok) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(withReport(normalizeTimetable({ state: 'unavailable' }, range.from, range.through), 'school_timetable', reply.code));
+        return textResult(withReport(normalizeTimetable({ state: 'unavailable', ...(reply.fault ? { fault: reply.fault } : {}) }, range.from, range.through), 'school_timetable', reply.code));
       }
       const timetable = normalizeTimetable(reply.value, range.from, range.through);
       return textResult(withReport(timetable, 'school_timetable', timetable.state === 'error' ? 'failed' : null), timetableLink);
@@ -936,7 +968,7 @@ function registerTools(server) {
       const reply = await requestHost('calendar-list', { ...range, keyword, includeDemo: includeDemo === true });
       if (!reply.ok) {
         if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(withReport(normalizeCalendarList({ state: 'unavailable' }, range.from, range.through), 'calendar_list', reply.code));
+        return textResult(withReport(normalizeCalendarList({ state: 'unavailable', ...(reply.fault ? { fault: reply.fault } : {}) }, range.from, range.through), 'calendar_list', reply.code));
       }
       return textResult(normalizeCalendarList(reply.value, range.from, range.through),localResultLink({date:range.from}));
     }
@@ -973,7 +1005,7 @@ function registerTools(server) {
         if (reply.code === 'invalid') {
           return errorResult(reply.message || '日程参数无效，未做任何修改。');
         }
-        return operationalError('本地日程暂时无法修改，请先核对日程再重试。', 'calendar_edit', reply.code);
+        return operationalError('本地日程暂时无法修改，请先核对日程再重试。', 'calendar_edit', reply.code, reply.fault);
       }
       return textResult(editResult(reply.value),calendarReceiptLink(reply.value,args.date));
     }
@@ -1000,11 +1032,11 @@ function registerTools(server) {
   },async args=>{
     const reply=await requestHost(op,args);
     const review=reviews[op];
-    if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code);
+    if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
     if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
     const out=transform?transform(reply.value):reply.value;
     const auth = op.startsWith('bb-') && /^(?:school_login_pending|school_mfa_required|bb_login_pending|bb_mfa_required|bb_session_expired)$/.test(out.state);
-    return textResult(out, auth ? BLACKBOARD_LOGIN_LINK : typeof review==='function'?review(reply.value):review);
+    return textResult(withReport(out, name), auth ? BLACKBOARD_LOGIN_LINK : typeof review==='function'?review(reply.value):review);
   });
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
@@ -1165,27 +1197,29 @@ function registerTools(server) {
               offset: Math.trunc(offset), pageSize: Math.trunc(limit)
             });
           const value = reply.ok ? reply.value : null;
-          if (!reply.ok && reportOffer('campus_public_search', reply.code)) {
-            return operationalError('NotifAI 暂时无法查询，请稍后重试。', 'campus_public_search', reply.code);
+          if (!reply.ok && reportOffer('campus_public_search', reply.code, reply.fault)) {
+            return operationalError('NotifAI 暂时无法查询，请稍后重试。', 'campus_public_search', reply.code, reply.fault);
           }
           if (noticeId !== undefined) {
             return (value && value.item)
-              ? textResult({
+              ? textResult(withReport({
                 timezone: 'Asia/Shanghai',
                 notifai: {
                   item: notifaiItem(value.item, true),
                   ...(value.bodyStatus ? { bodyStatus: value.bodyStatus } : {})
-                }
-              }, officialReview(value.item.originUrl, '查看通知原文（学校官网）'))
+                },
+                ...(value.fault ? { fault: value.fault } : {})
+              }, 'campus_public_search'), officialReview(value.item.originUrl, '查看通知原文（学校官网）'))
               : errorResult('本机没有这条通知的缓存，请先在校园页 NotifAI 页签打开它。');
           }
           if (!value || !Array.isArray(value.items)) {
-            return textResult({
+            return textResult(withReport({
               timezone: 'Asia/Shanghai',
-              notifai: { status: 'unavailable', items: [], total: 0, message: 'NotifAI 通知暂时无法查询，请稍后重试。' }
-            });
+              notifai: { status: 'unavailable', items: [], total: 0, message: 'NotifAI 通知暂时无法查询，请稍后重试。' },
+              ...(value?.fault ? { fault: value.fault } : {})
+            }, 'campus_public_search', value?.fault ? null : 'failed'));
           }
-          return textResult({
+          return textResult(withReport({
             timezone: 'Asia/Shanghai',
             notifai: {
               status: 'ok',
@@ -1198,8 +1232,9 @@ function registerTools(server) {
               sources: Array.isArray(value.sources) ? value.sources : [],
               categories: Array.isArray(value.categories) ? value.categories : [],
               sync: notifaiSync(value.sync)
-            }
-          });
+            },
+            ...(value.fault ? { fault: value.fault } : {})
+          }, 'campus_public_search'));
         }
         if (isNotifaiCategory || onlyDeadlines !== undefined || deadlineDays !== undefined || contentType !== undefined
           || noticeId !== undefined || sort === 'deadline') {
@@ -1210,6 +1245,8 @@ function registerTools(server) {
           feed: null,
           materials: null
         };
+        let feedFault = null;
+        let materialsFault = null;
         if (effectiveScope !== 'materials') {
           const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit,
             recordSearch: Boolean(keyword), searchChannel: 'chat' });
@@ -1223,6 +1260,7 @@ function registerTools(server) {
               sources: hostReply.value.sources,
               availableSources: hostReply.value.availableSources ?? hostReply.value.sources
             };
+            feedFault = sanitizeFault(hostReply.value.fault);
           } else {
             const store = getCampus();
             let feed = store.queryFeed({ source, category, intent, keyword, sort, interests,
@@ -1243,14 +1281,22 @@ function registerTools(server) {
               sources: feed.sources,
               availableSources: feed.availableSources ?? feed.sources
             };
+            feedFault = sanitizeFault(feed.fault);
           }
         }
         if (effectiveScope !== 'feed' && hasQuery) {
-          result.materials = materialsResult(await getCampus().lookup(query.trim()));
+          const matRaw = await getCampus().lookup(query.trim());
+          materialsFault = sanitizeFault(matRaw?.fault);
+          result.materials = materialsResult(matRaw);
         }
-        return textResult(result);
-      } catch {
-        return operationalError('公开资讯或资料暂时无法查询，请稍后重试。', 'campus_public_search', 'failed');
+        const searchFault = effectiveScope === 'materials'
+          ? materialsFault
+          : effectiveScope === 'feed'
+            ? feedFault
+            : (materialsFault ?? (hasQuery && result.materials?.resources?.length ? null : feedFault));
+        return textResult(withReport({ ...result, ...(searchFault ? { fault: searchFault } : {}) }, 'campus_public_search'));
+      } catch (error) {
+        return operationalError('公开资讯或资料暂时无法查询，请稍后重试。', 'campus_public_search', 'failed', classifyError(error, 'upstream'));
       }
     }
   );
@@ -1294,9 +1340,9 @@ function registerTools(server) {
         });
         if (result.state === 'invalid') return errorResult(result.message);
         const source = result.source && clickableUrl(result.source.url) ? result.source : null;
-        return textResult(result, source);
-      } catch {
-        return operationalError('评课社区暂时无法查询，请稍后重试。', 'course_reviews', 'failed');
+        return textResult(withReport(result, 'course_reviews'), source);
+      } catch (error) {
+        return operationalError('评课社区暂时无法查询，请稍后重试。', 'course_reviews', 'failed', classifyError(error, 'upstream'));
       }
     }
   );
@@ -1327,15 +1373,25 @@ function registerTools(server) {
         }
       },
       async (args) => {
-        if (args.action === 'profile') {
-          const reply = await requestHost('feed-profile', {});
-          if (reply.ok && reply.value) return textResult(mcpProfile(reply.value));
-          return textResult(mcpProfile(getCampus().feedProfile()));
+        try {
+          if (args.action === 'profile') {
+            const reply = await requestHost('feed-profile', {});
+            if (reply.ok && reply.value) return textResult(mcpProfile(reply.value));
+            if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+              return operationalError('暂时无法读取推荐偏好画像，请稍后重试。', 'campus_feed_feedback', reply.code, reply.fault);
+            }
+            return textResult(mcpProfile(getCampus().feedProfile()));
+          }
+          const reply = await requestHost('feed-feedback', args);
+          if (reply.ok && reply.value) return textResult(reply.value);
+          if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+          if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+            return operationalError('暂时无法记录反馈，请稍后重试。', 'campus_feed_feedback', reply.code, reply.fault);
+          }
+          return textResult(getCampus().recordFeedFeedback(args));
+        } catch (error) {
+          return operationalError('暂时无法处理推荐偏好操作，请稍后重试。', 'campus_feed_feedback', 'failed', classifyError(error));
         }
-        const reply = await requestHost('feed-feedback', args);
-        if (reply.ok && reply.value) return textResult(reply.value);
-        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(getCampus().recordFeedFeedback(args));
       }
     );
 
@@ -1360,17 +1416,27 @@ function registerTools(server) {
         }
       },
       async (args = {}) => {
-        if (args.action === 'undo') {
-          const reply = await requestHost('feed-tune', { action: 'undo', adjustmentId: args.adjustmentId });
+        try {
+          if (args.action === 'undo') {
+            const reply = await requestHost('feed-tune', { action: 'undo', adjustmentId: args.adjustmentId });
+            if (reply.ok && reply.value) return textResult(reply.value);
+            if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+            if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+              return operationalError('暂时无法撤销话题微调，请稍后重试。', 'campus_tune_feed_topic', reply.code, reply.fault);
+            }
+            return textResult(getCampus().undoFeedTopicAdjustment({ adjustmentId: args.adjustmentId }));
+          }
+          const payload = { action: 'adjust', topic: args.topic, direction: args.direction, strength: args.strength };
+          const reply = await requestHost('feed-tune', payload);
           if (reply.ok && reply.value) return textResult(reply.value);
           if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-          return textResult(getCampus().undoFeedTopicAdjustment({ adjustmentId: args.adjustmentId }));
+          if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+            return operationalError('暂时无法调整话题推荐，请稍后重试。', 'campus_tune_feed_topic', reply.code, reply.fault);
+          }
+          return textResult(getCampus().tuneFeedTopic(payload, { verifiedInstruction: false }));
+        } catch (error) {
+          return operationalError('暂时无法处理话题推荐微调，请稍后重试。', 'campus_tune_feed_topic', 'failed', classifyError(error));
         }
-        const payload = { action: 'adjust', topic: args.topic, direction: args.direction, strength: args.strength };
-        const reply = await requestHost('feed-tune', payload);
-        if (reply.ok && reply.value) return textResult(reply.value);
-        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(getCampus().tuneFeedTopic(payload, { verifiedInstruction: false }));
       }
     );
     }
@@ -1397,21 +1463,34 @@ function registerTools(server) {
         }
       },
       async (args) => {
-        if (args.action === 'list') {
-          const reply = await requestHost('feed-custom-list', {});
-          if (reply.ok) return textResult({ subscriptions: reply.value });
-          return textResult({ subscriptions: getCampus().listCustomFeeds() });
-        }
-        if (args.action === 'add') {
-          const reply = await requestHost('feed-custom-add', args);
+        try {
+          if (args.action === 'list') {
+            const reply = await requestHost('feed-custom-list', {});
+            if (reply.ok) return textResult({ subscriptions: reply.value });
+            if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+              return operationalError('暂时无法读取自定义订阅源，请稍后重试。', 'campus_custom_feeds', reply.code, reply.fault);
+            }
+            return textResult({ subscriptions: getCampus().listCustomFeeds() });
+          }
+          if (args.action === 'add') {
+            const reply = await requestHost('feed-custom-add', args);
+            if (reply.ok) return textResult(reply.value);
+            if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
+            if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+              return operationalError('暂时无法添加自定义订阅源，请稍后重试。', 'campus_custom_feeds', reply.code, reply.fault);
+            }
+            return textResult(getCampus().addCustomFeed(args));
+          }
+          const reply = await requestHost('feed-custom-remove', { id: args.id });
           if (reply.ok) return textResult(reply.value);
           if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-          return textResult(getCampus().addCustomFeed(args));
+          if (!reply.ok && (reply.code === 'timeout' || reply.code === 'failed')) {
+            return operationalError('暂时无法移除自定义订阅源，请稍后重试。', 'campus_custom_feeds', reply.code, reply.fault);
+          }
+          return textResult(getCampus().removeCustomFeed({ id: args.id }));
+        } catch (error) {
+          return operationalError('暂时无法处理自定义订阅源请求，请稍后重试。', 'campus_custom_feeds', 'failed', classifyError(error));
         }
-        const reply = await requestHost('feed-custom-remove', { id: args.id });
-        if (reply.ok) return textResult(reply.value);
-        if (reply.code === 'invalid' && reply.message) return errorResult(reply.message);
-        return textResult(getCampus().removeCustomFeed({ id: args.id }));
       }
     );
   }

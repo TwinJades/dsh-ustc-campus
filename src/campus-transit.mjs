@@ -28,6 +28,7 @@ import { createSnapshotCache } from './snapshot-cache.mjs';
 import { CAMPUSES } from './campus-contract.mjs';
 
 import { errorText, fetchText, sanitizeText } from './public-fetch.mjs';
+import { classifyError, makeFault } from './faults.mjs';
 
 export const TRANSIT_SOURCE = Object.freeze({
   id: 'ustc-campus-shuttle',
@@ -973,6 +974,7 @@ export function createCampusTransit(options = {}) {
           reason: 'source_unavailable',
           errorCode: error?.code ?? 'UNKNOWN',
           error: errorText(error),
+          fault: classifyError(error, 'upstream'),
           message: '官方高新园区班车时刻表暂时不可用，且没有可用的上次成功缓存'
         });
       }
@@ -1070,7 +1072,8 @@ export function createCampusTransit(options = {}) {
             source: emptySource(url, dayType, basis),
             reason: 'source_unavailable',
             errorCode: error?.code ?? 'UNKNOWN',
-            error: errorText(error)
+            error: errorText(error),
+            fault: classifyError(error, 'upstream')
           });
         }
       }));
@@ -1112,6 +1115,7 @@ export function createCampusTransit(options = {}) {
         reason: 'source_unavailable',
         errorCode: error?.code ?? 'UNKNOWN',
         error: errorText(error),
+        fault: classifyError(error, 'upstream'),
         message: '官方班车时刻表暂时不可用，且没有可用的上次成功缓存'
       });
     }
@@ -1268,6 +1272,7 @@ export function createCampusTransit(options = {}) {
         reason: 'source_unavailable',
         errorCode: sample?.errorCode ?? 'SOURCE_UNAVAILABLE',
         error: sample?.error ?? null,
+        fault: sample?.fault ?? makeFault('upstream', 'transit_source_unavailable'),
         message: '官方工作日和节假日时刻表均不可用，且没有可用的上次成功缓存'
       });
     }

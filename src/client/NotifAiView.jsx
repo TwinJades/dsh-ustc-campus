@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   campusApi,
   DAY_MS,
+  faultOf,
   readStoredInterests,
   safeExternalUrl,
   shClock,
@@ -12,6 +13,7 @@ import {
   writeStoredInterests
 } from './api.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import {
   BookmarkIcon,
   ChevronDownIcon,
@@ -336,7 +338,7 @@ function NotifAiTodoDialog({ draft, onClose, onSubmitted }) {
   );
 }
 
-export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
+export function NotifAiView({ active, accountVersion, onShowSnackbar, onReportFault }) {
   const [view, setView] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [deadlineDays, setDeadlineDays] = useState(30);
@@ -352,6 +354,8 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
+  const [syncFault, setSyncFault] = useState(null);
 
   const [detailNotice, setDetailNotice] = useState(null);
   const [todoDraft, setTodoDraft] = useState(null);
@@ -398,6 +402,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
     pendingSearchRecordRef.current = false;
     setLoading(true);
     setErrorMsg('');
+    setErrorFault(null);
     try {
       const data = await campusApi('notifai-list', buildQuery({ ...overrides, recordSearch }), controller.signal);
       if (controller.signal.aborted || seq !== listSeqRef.current) return;
@@ -408,6 +413,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
     } catch (err) {
       if (controller.signal.aborted || seq !== listSeqRef.current) return;
       setErrorMsg(err.message);
+      setErrorFault(faultOf(err));
     } finally {
       if (!controller.signal.aborted && seq === listSeqRef.current) setLoading(false);
     }
@@ -429,6 +435,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
       } else if (res?.sync) {
         setListData((prev) => (prev ? { ...prev, sync: res.sync } : prev));
       }
+      setSyncFault(res?.sync?.cachedCount === 0 ? faultOf(res) : null);
       if (force) {
         onShowSnackbar?.({
           message: res?.sync?.state === 'degraded'
@@ -438,6 +445,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
       }
     } catch (err) {
       if (controller.signal.aborted) return;
+      setSyncFault((prev) => faultOf(err) ?? prev);
       if (force) onShowSnackbar?.({ message: `同步失败：${err.message}` });
     } finally {
       if (!controller.signal.aborted) setSyncing(false);
@@ -648,16 +656,30 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
         <MdStatusBanner
           tone="error"
           action={(
-            <MdButton variant="text" size="sm" disabled={syncing} onClick={() => void runSync(true)}>
-              重试
-            </MdButton>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <MdButton variant="text" size="sm" disabled={syncing} onClick={() => void runSync(true)}>
+                重试
+              </MdButton>
+              <FaultReportButton
+                fault={syncFault ?? (sync?.state === 'error' || sync?.state === 'degraded' ? { category: 'degraded', code: 'notifai_cold_sync_failed', reportable: true } : null)}
+                tool="desktop_notifai"
+                onReportFault={onReportFault}
+              />
+            </div>
           )}
         >
           暂时无法连接 NotifAI，请检查网络后重试{sync.upstreamError ? `（${sync.upstreamError}）` : ''}
         </MdStatusBanner>
       ) : null}
 
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+      {errorMsg ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={errorFault} tool="desktop_notifai" onReportFault={onReportFault} />}
+        >
+          {errorMsg}
+        </MdStatusBanner>
+      ) : null}
 
       {/* Filters */}
       <div className="uc-feed-filters">
@@ -852,6 +874,7 @@ export function NotifAiView({ active, accountVersion, onShowSnackbar }) {
         onBookmarkToggle={handleBookmarkToggle}
         onOpenTodo={(item) => setTodoDraft(item)}
         bookmarkBusy={Boolean(detailNotice && pendingBookmarks.has(detailNotice.id))}
+        onReportFault={onReportFault}
       />
 
       <NotifAiTodoDialog

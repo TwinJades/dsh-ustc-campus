@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { DAY, shDate } from './calendar.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { CampusInputError } from './state.mjs';
+import { classifyError, makeFault } from './faults.mjs';
 import {
   createNotifAiUpstream, normalizeNotice, noticeContent, NOTIFAI_CONTENT_TYPES, sourceGroup, sourceKey, upstreamTime,
   UpstreamError, validNoticeId
@@ -549,7 +550,10 @@ export function createNotifAi({
     }
     if (task) result = await task;
     const sync = status();
-    return { sync, ...result, ...((query || sync.state === 'degraded') && { list: list({ ...query, recordSearch: false }) }) };
+    const fault = sync.state === 'degraded' && sync.total === 0
+      ? makeFault('degraded', 'notifai_cold_sync_failed')
+      : null;
+    return { sync, ...result, ...(fault ? { fault } : {}), ...((query || sync.state === 'degraded') && { list: list({ ...query, recordSearch: false }) }) };
   }
 
   function cachedDetail(data) {
@@ -585,7 +589,9 @@ export function createNotifAi({
             changed();
             item = { ...item, upstreamMissing: true };
           }
-          return { item, fromCache: true, upstreamError: error.status === 404 ? null : error.message };
+          const upstreamError = error.status === 404 ? null : error.message;
+          const fault = upstreamError && !item.contentLoaded ? classifyError(error, 'upstream') : null;
+          return { item, fromCache: true, upstreamError, ...(fault ? { fault } : {}) };
         }
       }).finally(() => details.delete(id));
       details.set(id, task);

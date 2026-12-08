@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { CampusInputError } from './state.mjs';
+import { makeFault } from './faults.mjs';
 
 export const PLUGIN_NAME = 'dsh-ustc-campus';
 export const REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-campus';
@@ -303,7 +304,7 @@ export function inspectTgz(file, expectedVersion) {
   });
 }
 
-export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fetch, manifest = readPackageInfo(), manager,
+export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fetch, manifest = readPackageInfo(), manager, beforeReplace = null,
   timeouts = { check: CHECK_TIMEOUT, download: DOWNLOAD_TIMEOUT }, pause = ms => new Promise(ok => { setTimeout(ok, ms); }) } = {}) {
   const host = () => managerOf(ctx, manager);
   const updatesDir = join(dir, UPDATES_DIR);
@@ -407,8 +408,9 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   }
 
   function checkResult(patch) {
+    const fault = patch?.error ? makeFault('update', 'update_check_failed') : null;
     return { checkedAt: now(), currentVersion: manifest.version, latestVersion: null, latestTag: null, hasUpdate: false,
-      releaseUrl: RELEASES_URL, tgzUrl: null, tgzAvailable: false, error: null, ...patch };
+      releaseUrl: RELEASES_URL, tgzUrl: null, tgzAvailable: false, error: null, ...patch, ...(fault ? { fault } : {}) };
   }
 
   /** The release tag address of this repository, and of no other. */
@@ -609,7 +611,11 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     } catch (error) {
       if (error instanceof CampusInputError) throw error;
       const target = version && compareVersions(version, manifest.version) > 0 ? version : null;
-      return job('failed', { toVersion: target, message: `更新失败，${touching ? '插件可能已被移除，请手动重新安装' : '旧版未受影响'}：${messageOf(error)}` });
+      return job('failed', {
+        toVersion: target,
+        fault: makeFault('update', 'update_failed'),
+        message: `更新失败，${touching ? '插件可能已被移除，请手动重新安装' : '旧版未受影响'}：${messageOf(error)}`
+      });
     }
   }
 
@@ -642,18 +648,23 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     // which looking it up again through the context is not reliable.
     const service = host();
     const previousSpec = await previousSourceOf(service);
+    if (typeof beforeReplace === 'function') {
+      await settled(() => Promise.race([Promise.resolve().then(() => beforeReplace()), pause(6000)]));
+    }
     let removed = null;
     const hmr = hasHmr();
     if (hmr) {
       const pending = { state: 'replacing', fromVersion: manifest.version, toVersion: version, localTgzPath,
         message: '正在替换插件', copyHint: null, restartRequired: false, updatedAt: now() };
       if (!writeJob(pending)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+        fault: makeFault('update', 'update_state_write_failed'),
         message: `无法保存更新状态，旧版未动。${MANUAL}` });
       removed = await settled(() => service.removeBundle(PLUGIN_NAME));
       if (!succeeded(removed) && removed.error?.code !== 'stop-profile') {
         const held = await installedBundle(service);
         if (held?.version === manifest.version && held.enabled !== false && !held.error) {
           return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+            fault: makeFault('update', 'update_remove_failed'),
             message: `无法替换旧版，已保留旧版：${diagnostic(removed)}。${MANUAL}` });
         }
         return unrecovered(version, localTgzPath, removed, null, '旧版移除失败');
@@ -665,6 +676,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     // so only the host's own listing says which version the profile holds now.
     const held = (await installedBundle(service))?.version;
     if (held === manifest.version) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+      fault: makeFault('update', 'update_install_failed'),
       message: `宿主安装新版失败，旧版未受影响：${diagnostic(installed)}。${MANUAL}` });
     if (previousSpec && held === version && hmr && succeeded(removed)) {
       const discarded = await settled(() => service.removeBundle(PLUGIN_NAME));
@@ -673,6 +685,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     const restoreAllowed = previousSpec && (held !== version || !hmr || succeeded(removed));
     const restored = restoreAllowed ? await settled(() => service.installBundle(previousSpec, wanted(manifest.version))) : null;
     if (succeeded(restored)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+      fault: makeFault('update', 'update_install_failed'),
       message: `宿主安装新版失败，已恢复旧版：${diagnostic(installed)}。${MANUAL}` });
     return unrecovered(version, localTgzPath, installed, restored);
   }
@@ -695,6 +708,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   function unrecovered(version, path, failed, restore, outcome = '旧版未能恢复') {
     const detail = restore ? `；恢复旧版也失败（${diagnostic(restore)}）` : '';
     return job('fallback_manual', { toVersion: version, localTgzPath: path, copyHint: path,
+      fault: makeFault('update', 'update_unrecovered'),
       message: `${outcome}（${diagnostic(failed)}）${detail}，插件当前不可用。${MANUAL}` });
   }
   function diagnostic(result) { return clean(result?.error?.diagnostic ?? result?.error?.code ?? result?.packageResult?.output ?? '未知原因'); }

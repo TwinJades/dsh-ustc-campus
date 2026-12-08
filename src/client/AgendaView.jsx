@@ -7,6 +7,7 @@ import {
 import {
   campusApi,
   DAY_MS,
+  faultOf,
   formatWeekRange,
   KIND_LABELS,
   mondayOf,
@@ -16,6 +17,7 @@ import {
   subscribeAgendaRefresh,
   utcDateIso
 } from './api.mjs';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -158,6 +160,7 @@ export function AgendaView({
   onWatchPending,
   onSchoolStateHint,
   onShowSnackbar,
+  onReportFault,
   focusTarget,
   onFocusHandled
 }) {
@@ -166,6 +169,7 @@ export function AgendaView({
   const [loading, setLoading] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
   const [narrowPane, setNarrowPane] = useState('calendar');
   const [sideCard, setSideCard] = useState(0);
   const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
@@ -211,6 +215,7 @@ export function AgendaView({
     if (!silent) {
       setLoading(true);
       setErrorMsg('');
+      setErrorFault(null);
     }
     const promise = campusApi('agenda', {
       from: utcDateIso(targetWeek),
@@ -224,7 +229,10 @@ export function AgendaView({
       }
       return data;
     }).catch((err) => {
-      if (id === seqRef.current && !silent) setErrorMsg(err.message);
+      if (id === seqRef.current && !silent) {
+        setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
+      }
       return null;
     }).finally(() => {
       if (flightRef.current?.promise === promise) flightRef.current = null;
@@ -445,11 +453,13 @@ export function AgendaView({
   const toggleDemoAgenda = async () => {
     setDemoBusy(true);
     setErrorMsg('');
+    setErrorFault(null);
     try {
       await campusApi('demo-agenda', { enabled: !demoVisible });
       await currentAgendaLoader.current(false, null, { replace: true });
     } catch (err) {
       setErrorMsg(err.message);
+      setErrorFault(faultOf(err));
     } finally {
       setDemoBusy(false);
     }
@@ -806,7 +816,14 @@ export function AgendaView({
       </div>
 
       {/* Sync Banners & Status Chips */}
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+      {errorMsg ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={errorFault} tool="desktop_agenda" onReportFault={onReportFault} />}
+        >
+          {errorMsg}
+        </MdStatusBanner>
+      ) : null}
       {schoolAlert ? (
         <MdStatusBanner
           tone={schoolAlert.tone}

@@ -3,6 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { BbError } from './bb.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
+import { makeFault } from './faults.mjs';
 
 const TTL = 30 * 60_000;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -56,7 +57,15 @@ export function createBbActions({bb}) {
     }
   }
   function item(id) { prune(); const row=drafts.get(id); if(!row) throw new BbError('找不到此 BB 请求，或请求已过期'); return row; }
-  const view = row => ({id:row.id,assignment:row.assignment,preparation:row.preparation??null,busy:row.busy});
+  const view = row => ({
+    id: row.id,
+    assignment: row.assignment,
+    preparation: row.preparation ?? null,
+    busy: row.busy,
+    ...(row.preparation?.state === 'uncertain'
+      ? { fault: row.preparation.fault ?? makeFault('uncertain', 'bb_receipt_uncertain') }
+      : {})
+  });
   async function request({courseId,contentId}) {
     prune();
     const epoch=generation;

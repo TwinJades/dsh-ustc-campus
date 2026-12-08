@@ -1774,3 +1774,102 @@ test('the host injects the NotifAI service and the child registers no NotifAI to
   assert.equal(inject.includes('ustcNotifAi'), true);
   assert.equal(inject.includes('profileContext'), true);
 });
+
+test('school_timetable_status and MCP tools emit sanitized report offers strictly on operational/uncertain faults', async (t) => {
+  // 1. Reportable browser faults emit report & preserve safe message
+  for (const reason of ['browser_profile_locked', 'browser_launch_failed', 'browser_module_failed', 'browser_page_unavailable']) {
+    const reg = await registrationFor(t, async () => ({
+      state: 'unavailable',
+      reason,
+      message: `${reason} safe text`,
+      fault: { category: 'browser', code: reason, reportable: true }
+    }));
+    const client = await connect(t, reg);
+    const out = parseText(await client.callTool({ name: 'school_timetable_status', arguments: {} }));
+    assert.equal(out.status, 'unavailable', reason);
+    assert.match(out.message, new RegExp(reason), reason);
+    assert.equal(out.fault, undefined, 'raw fault must not leak into MCP output');
+    assert.equal(out.report?.args?.kind, 'browser', reason);
+    assert.equal(out.report?.args?.tool, 'school_timetable_status', reason);
+  }
+
+  // 2. Non-reportable states (browser_missing, signed-out, pending, ok) emit no report
+  for (const raw of [
+    { state: 'unavailable', reason: 'browser_missing', message: '未找到可用的 Chrome 或 Edge 浏览器' },
+    { state: 'signed_out' },
+    { state: 'pending' },
+    { state: 'connected', count: 5 }
+  ]) {
+    const reg = await registrationFor(t, async () => raw);
+    const client = await connect(t, reg);
+    const out = parseText(await client.callTool({ name: 'school_timetable_status', arguments: {} }));
+    assert.equal(out.report, undefined, JSON.stringify(raw));
+  }
+
+  // 3. IPC timeout in school-status emits report with timeout kind
+  {
+    const reg = await registrationFor(t, async () => {
+      throw Object.assign(new Error('timeout'), { code: 'IPC_TIMEOUT' });
+    });
+    const client = await connect(t, reg);
+    const out = parseText(await client.callTool({ name: 'school_timetable_status', arguments: {} }));
+    assert.equal(out.status, 'unavailable');
+    assert.equal(out.report?.args?.kind, 'timeout');
+    assert.equal(out.report?.args?.tool, 'school_timetable_status');
+
+    const normalized = normalizeSchoolStatus({ status: 'unavailable', fault: { category: 'timeout', code: 'request_timeout', reportable: true } });
+    assert.equal(normalized.status, 'unavailable');
+    assert.deepEqual(normalized.fault, { category: 'timeout', code: 'request_timeout', reportable: true });
+  }
+
+  // 4. Returned uncertain/failure results vs non-reportable business outcomes in addHostTool
+  {
+    const reg = await registrationFor(t, async () => ({ state: 'connected', count: 1 }), {
+      libraryBooking: {
+        status: async () => ({
+          state: 'uncertain',
+          campus: '西区图书馆',
+          operation: 'reserve',
+          planId: '00000000-0000-4000-8000-000000000001',
+          requestSent: true,
+          accepted: null,
+          requiresUserAction: false,
+          untrustedContent: true,
+          fault: { category: 'uncertain', code: 'library_receipt_uncertain', reportable: true }
+        })
+      },
+      youthActions: {
+        status: async () => ({
+          state: 'verified',
+          planId: '00000000-0000-4000-8000-000000000002',
+          action: 'enroll',
+          channel: 'chat',
+          digest: 'd',
+          requestSent: true,
+          accepted: true,
+          untrustedContent: true
+        })
+      },
+      transit: {
+        read: async () => ({
+          state: 'unavailable',
+          reason: 'source_unavailable',
+          message: '不可用',
+          fault: { category: 'upstream', code: 'upstream_error', reportable: true }
+        })
+      }
+    });
+    const client = await connect(t, reg);
+    const lib = parseText(await client.callTool({ name: 'library_booking_status', arguments: { planId: '00000000-0000-4000-8000-000000000001' } }));
+    assert.equal(lib.state, 'uncertain');
+    assert.equal(lib.report?.args?.kind, 'uncertain');
+
+    const youth = parseText(await client.callTool({ name: 'youth_action_status', arguments: { planId: '00000000-0000-4000-8000-000000000002' } }));
+    assert.equal(youth.state, 'verified');
+    assert.equal(youth.report, undefined);
+
+    const shuttle = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { fromCampus: '东区', toCampus: '西区', date: '2026-12-08' } }));
+    assert.equal(shuttle.state, 'unavailable');
+    assert.equal(shuttle.report?.args?.kind, 'upstream');
+  }
+});

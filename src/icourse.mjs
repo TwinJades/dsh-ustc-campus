@@ -11,6 +11,7 @@
 import { load } from 'cheerio';
 
 import { fetchText, isNetworkFailure, sanitizeText } from './public-fetch.mjs';
+import { classifyError, makeFault } from './faults.mjs';
 
 export const ICOURSE_ORIGIN = 'https://icourse.club';
 export const ICOURSE_NOTICE =
@@ -472,18 +473,18 @@ function failureState(error) {
     return { state: 'rate_limited', message: '评课社区限制了请求频率，请稍后重试。' };
   }
   if (error?.code === 'TOO_LARGE') {
-    return { state: 'unavailable', message: '评课社区页面超过读取上限，未继续解析。' };
+    return { state: 'unavailable', message: '评课社区页面超过读取上限，未继续解析。', fault: makeFault('parse', 'icourse_too_large') };
   }
   if (error?.code === 'BAD_CONTENT_TYPE') {
-    return { state: 'unavailable', message: '评课社区返回了非页面内容，未继续解析。' };
+    return { state: 'unavailable', message: '评课社区返回了非页面内容，未继续解析。', fault: makeFault('parse', 'icourse_bad_content_type') };
   }
   if (error?.code === 'HOST_NOT_ALLOWED' || error?.code === 'BAD_REDIRECT') {
     return { state: 'restricted', message: '评课社区请求被重定向到其他站点，已停止读取。' };
   }
   if (isNetworkFailure(error)) {
-    return { state: 'unavailable', message: '评课社区暂时无法访问，请检查网络后重试。' };
+    return { state: 'unavailable', message: '评课社区暂时无法访问，请检查网络后重试。', fault: classifyError(error, 'network') };
   }
-  return { state: 'unavailable', message: '评课社区暂时无法查询，请稍后重试。' };
+  return { state: 'unavailable', message: '评课社区暂时无法查询，请稍后重试。', fault: classifyError(error, 'upstream') };
 }
 
 /**

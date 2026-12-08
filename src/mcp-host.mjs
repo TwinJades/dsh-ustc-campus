@@ -24,6 +24,7 @@ import { CampusInputError } from './state.mjs';
 import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
+import { classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
 import { libraryPlanLink } from './result-links.mjs';
 import {
   ITEM_KINDS,
@@ -289,7 +290,12 @@ function notifaiHandlers(service) {
         recordSearch: typeof args.keyword === 'string' && args.keyword.trim() !== ''
       }, { offset, deadlineDays, searchChannel: 'chat', publicOnly: true });
       if (!result || !Array.isArray(result.items)) {
-        return { items: [], total: 0, sync: notifaiSyncStatus(result?.sync) };
+        return {
+          items: [],
+          total: 0,
+          sync: notifaiSyncStatus(result?.sync),
+          ...(result?.fault ? { fault: sanitizeFault(result.fault) } : {})
+        };
       }
       return {
         items: result.items.map((item) => notifaiPublicItem(item)).filter(Boolean),
@@ -303,7 +309,8 @@ function notifaiHandlers(service) {
             description: sanitizeText(entry.description, 200),
             count: Number.isSafeInteger(entry?.count) && entry.count >= 0 ? entry.count : 0
           }))
-          : []
+          : [],
+        ...(result.fault ? { fault: sanitizeFault(result.fault) } : {})
       };
     },
     'notifai-detail': async (args = {}) => {
@@ -327,9 +334,20 @@ function notifaiHandlers(service) {
         );
         const fresh = notifaiPublicItem(fetched?.item ?? fetched, { detail: true });
         if (fresh?.contentLoaded) return { item: fresh };
+        if (fetched?.fault) {
+          return {
+            item: fresh ?? item,
+            bodyStatus: 'not_downloaded',
+            fault: sanitizeFault(fetched.fault)
+          };
+        }
         if (fresh?.upstreamMissing) return { item: fresh, bodyStatus: 'not_downloaded' };
-      } catch {
-        // Fall through: the cached summary is returned with an explicit body status.
+      } catch (error) {
+        return {
+          item,
+          bodyStatus: 'not_downloaded',
+          fault: classifyError(error, 'upstream')
+        };
       }
       return { item, bodyStatus: 'not_downloaded' };
     }
@@ -490,8 +508,16 @@ export function normalizeSchoolStatus(raw) {
   const count = status === 'ok' && Number.isSafeInteger(candidate) && candidate >= 0 && candidate <= MAX_COUNT
     ? candidate
     : null;
+  const rawFault = raw && typeof raw === 'object' ? sanitizeFault(raw.fault) : null;
+  const fault = rawFault ?? (status === 'error' ? makeFault('internal', 'school_status_error') : null);
+  const rawMsg = raw && typeof raw === 'object' && typeof raw.message === 'string'
+    ? sanitizeText(raw.message, 200)
+    : '';
+  const message = (status === 'unavailable' || status === 'error') && rawMsg
+    ? rawMsg
+    : STATUS_MESSAGES[status];
 
-  return { status, count, source: SOURCE_URL, message: STATUS_MESSAGES[status] };
+  return { status, count, source: SOURCE_URL, message, ...(fault ? { fault } : {}) };
 }
 
 function tokenMatches(expected, actual) {
@@ -588,6 +614,8 @@ export function normalizeSchoolTimetable(raw, from, through) {
   const state = TIMETABLE_STATES.get(
     raw && typeof raw === 'object' ? String(raw.state ?? '').trim().toLowerCase() : ''
   ) ?? 'unavailable';
+  const rawFault = raw && typeof raw === 'object' ? sanitizeFault(raw.fault) : null;
+  const fault = rawFault ?? (state === 'error' ? makeFault('upstream', 'timetable_error') : null);
   const base = {
     state,
     ...range,
@@ -596,7 +624,8 @@ export function normalizeSchoolTimetable(raw, from, through) {
     complete: false,
     entries: [],
     truncated: false,
-    warnings: []
+    warnings: [],
+    ...(fault ? { fault } : {})
   };
   if (state !== 'ok' || !raw || typeof raw !== 'object') return base;
 
@@ -619,8 +648,8 @@ export function normalizeSchoolTimetable(raw, from, through) {
   };
 }
 
-function emptyTimetable(from, through, state) {
-  return normalizeSchoolTimetable({ state }, from, through);
+function emptyTimetable(from, through, state, fault = null) {
+  return normalizeSchoolTimetable({ state, ...(fault ? { fault } : {}) }, from, through);
 }
 
 function calendarEntry(raw, from, through) {
@@ -851,8 +880,8 @@ async function schoolTimetable(ctx, raw) {
 
   try {
     return normalizeSchoolTimetable(await school.agenda({ from, through }), from, through);
-  } catch {
-    return emptyTimetable(from, through, 'error');
+  } catch (error) {
+    return emptyTimetable(from, through, 'error', classifyError(error, 'upstream'));
   }
 }
 
@@ -874,19 +903,27 @@ const bbStatusMessages = {
   stopped_before_write: '提交请求未发出。',
   uncertain: '提交状态暂未核实，请用 bb_submission_status 或查看 Blackboard 官方记录；不要重复提交。'
 };
-export function bbFeedback({ id, assignment, preparation: p, busy, state: status, message }) {
+export function bbFeedback({ id, assignment, preparation: p, busy, state: status, message, fault }) {
   if (status === 'not_found') return { state: status, id, message };
   const state = busy ? 'processing' : p?.state ?? 'awaiting_materials';
   const detail = (state === 'stopped_before_write' || state === 'uncertain') ? p.result?.message : null;
   const summary = bbStatusMessages[state];
-  return { id, assignment, state, message: detail ? `${summary} ${detail}` : summary, preparation: p ? {
-    state: p.state,
-    receipt: p.state === 'verified' ? {
-      attemptId: p.result.newAttemptId,
-      submittedAt: p.result.submittedAtText,
-      attachmentCount: p.result.attachmentCount
+  const resolvedFault = fault ?? p?.fault ?? (state === 'uncertain' ? makeFault('uncertain', 'bb_receipt_uncertain') : null);
+  return {
+    id,
+    assignment,
+    state,
+    message: detail ? `${summary} ${detail}` : summary,
+    ...(resolvedFault ? { fault: resolvedFault } : {}),
+    preparation: p ? {
+      state: p.state,
+      receipt: p.state === 'verified' ? {
+        attemptId: p.result.newAttemptId,
+        submittedAt: p.result.submittedAtText,
+        attachmentCount: p.result.attachmentCount
+      } : null
     } : null
-  } : null };
+  };
 }
 export function libraryFeedback(result) {
   const { plan, digest: _digest, ...output } = result;
@@ -1192,15 +1229,23 @@ export async function createCampusPipe({ handlers } = {}) {
         );
       } catch (error) {
         if (error?.code === 'IPC_TIMEOUT' && request.op !== 'school-status') {
-          reply({ v: 1, ok: false, error: 'timeout' });
+          reply({ v: 1, ok: false, error: 'timeout', fault: classifyError(error, 'timeout') });
           return;
         }
         if (request.op === 'school-status') {
-          reply({ v: 1, ok: true, result: normalizeSchoolStatus({ status: error?.code === 'IPC_TIMEOUT' ? 'unavailable' : 'error' }) });
+          const isTimeout = error?.code === 'IPC_TIMEOUT';
+          reply({
+            v: 1,
+            ok: true,
+            result: normalizeSchoolStatus({
+              status: isTimeout ? 'unavailable' : 'error',
+              fault: classifyError(error, isTimeout ? 'timeout' : 'internal')
+            })
+          });
           return;
         }
-        if (error?.code === 'upstream_error') {
-          reply({ v: 1, ok: false, error: 'failed' });
+        if (error?.code === 'upstream_error' || ((error instanceof GradesError || error instanceof ExamsError) && error.code === 'unavailable')) {
+          reply({ v: 1, ok: false, error: 'failed', fault: classifyError(error, 'upstream') });
           return;
         }
         const message = error instanceof BbError || error instanceof GradesError || error instanceof ExamsError ? error.message
@@ -1209,7 +1254,7 @@ export async function createCampusPipe({ handlers } = {}) {
         if (typeof message === 'string' && message.trim() && message.length <= 300) {
           reply({ v: 1, ok: false, error: 'invalid', message: sanitizeText(message, 300) });
         } else {
-          reply({ v: 1, ok: false, error: 'failed' });
+          reply({ v: 1, ok: false, error: 'failed', fault: classifyError(error, 'internal') });
         }
         return;
       }

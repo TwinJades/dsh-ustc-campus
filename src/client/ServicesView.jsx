@@ -3,10 +3,12 @@ import {
   addDaysIso,
   campusApi,
   CAMPUSES,
+  faultOf,
   isWeekendIso,
   shCurrentMinutes,
   shIsoDate
 } from './api.mjs';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import {
   AccountIcon,
   BusIcon,
@@ -82,7 +84,7 @@ function formatCountdown(diffMin) {
   return m ? `${h} 小时 ${m} 分钟后` : `${h} 小时后`;
 }
 
-export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoolDialog }) {
+export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
   const [gradesOpen, setGradesOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
 
@@ -91,7 +93,7 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
       <div className="uc-services-page">
         <div className="uc-services-grid">
           <div className="uc-services-main">
-            <ShuttleSection active={active} />
+            <ShuttleSection active={active} onReportFault={onReportFault} />
             <PersonalAcademicsSection
               onOpenGrades={() => setGradesOpen(true)}
               onOpenPlan={() => setPlanOpen(true)}
@@ -103,6 +105,7 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
               accountVersion={accountVersion}
               schoolStatus={schoolStatus}
               onOpenSchoolDialog={onOpenSchoolDialog}
+              onReportFault={onReportFault}
             />
           </div>
           <div className="uc-services-links">
@@ -119,6 +122,7 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
           setGradesOpen(false);
           onOpenSchoolDialog?.();
         }}
+        onReportFault={onReportFault}
       />
       <TrainingPlanDialog
         open={planOpen}
@@ -131,7 +135,7 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
   );
 }
 
-function ShuttleSection({ active }) {
+function ShuttleSection({ active, onReportFault }) {
   const [fromCampus, setFromCampus] = useState('东区');
   const [toCampus, setToCampus] = useState('西区');
   const [date, setDate] = useState(() => shIsoDate());
@@ -139,6 +143,7 @@ function ShuttleSection({ active }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
   const [nowMin, setNowMin] = useState(() => shCurrentMinutes());
   const [selectedDep, setSelectedDep] = useState(null);
 
@@ -163,12 +168,14 @@ function ShuttleSection({ active }) {
       setLoading(false);
       setData(null);
       setErrorMsg('起点和终点不能是同一校区');
+      setErrorFault(null);
       return;
     }
     const controller = new AbortController();
     shuttleCtrlRef.current = controller;
     setLoading(true);
     setErrorMsg('');
+    setErrorFault(null);
     try {
       const res = await campusApi('campus-shuttle', {
         fromCampus,
@@ -181,6 +188,7 @@ function ShuttleSection({ active }) {
     } catch (err) {
       if (controller.signal.aborted || seq !== shuttleSeqRef.current) return;
       setErrorMsg(err.message);
+      setErrorFault(faultOf(err));
     } finally {
       if (!controller.signal.aborted && seq === shuttleSeqRef.current) setLoading(false);
     }
@@ -287,7 +295,14 @@ function ShuttleSection({ active }) {
         </div>
       </div>
 
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+      {errorMsg ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+        >
+          {errorMsg}
+        </MdStatusBanner>
+      ) : null}
 
       {/* Next Departure Highlight */}
       {data?.state === 'ok' && isToday ? (
@@ -320,7 +335,10 @@ function ShuttleSection({ active }) {
       ) : null}
 
       {data && data.state !== 'ok' ? (
-        <MdStatusBanner tone={data.state === 'unavailable' ? 'error' : 'info'}>
+        <MdStatusBanner
+          tone={data.state === 'unavailable' ? 'error' : 'info'}
+          action={<FaultReportButton fault={faultOf(data)} tool="desktop_services" onReportFault={onReportFault} />}
+        >
           {data.message ?? '暂无匹配班次'}
         </MdStatusBanner>
       ) : null}
@@ -417,13 +435,14 @@ function ShuttleSection({ active }) {
   );
 }
 
-function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoolDialog }) {
+function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
   const [termsData, setTermsData] = useState(null);
   const [semesterId, setSemesterId] = useState('0');
   const [trainTypeId, setTrainTypeId] = useState('');
   const [gradeData, setGradeData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
   const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
@@ -442,6 +461,7 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
     ctrlRef.current = controller;
     setLoading(true);
     setErrorMsg('');
+    setErrorFault(null);
     setNotConnected(false);
     try {
       let currentTerms = (!forceTerms && termsAccountRef.current === accountVersion) ? termsData : null;
@@ -467,6 +487,7 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
       }
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
@@ -559,7 +580,14 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
             </MdIconButton>
           </div>
 
-          {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+          {errorMsg ? (
+            <MdStatusBanner
+              tone="error"
+              action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+            >
+              {errorMsg}
+            </MdStatusBanner>
+          ) : null}
           {loading ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
           {gradeData?.overview ? (
@@ -620,10 +648,11 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
   );
 }
 
-function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog }) {
+function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
   const [examsData, setExamsData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
   const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
@@ -642,6 +671,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
     const today = shIsoDate();
     setLoading(true);
     setErrorMsg('');
+    setErrorFault(null);
     setNotConnected(false);
     try {
       const res = await campusApi('school-exams', {
@@ -656,6 +686,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
       }
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
@@ -705,7 +736,14 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
         </div>
       ) : (
         <div className="uc-exams-body">
-          {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+          {errorMsg ? (
+            <MdStatusBanner
+              tone="error"
+              action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+            >
+              {errorMsg}
+            </MdStatusBanner>
+          ) : null}
           {loading ? <div className="uc-tool-progress"><div className="uc-tool-progress-bar" /></div> : null}
 
           {examsData?.warnings?.length ? (

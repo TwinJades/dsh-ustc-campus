@@ -33,6 +33,7 @@ import { createCipheriv } from 'node:crypto';
 import { load } from 'cheerio';
 import { shanghaiEpoch } from './public-fetch.mjs';
 import { mapLimited } from './concurrency.mjs';
+import { makeFault } from './faults.mjs';
 
 export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
 export const YOUTH_SERVICE = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/`;
@@ -1020,13 +1021,21 @@ async function listActivityPage(context, session, normalizedMode, kw, pageNo, si
       mode: normalizedMode,
       items: [],
       message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取青春科大活动列表，请稍后重试。',
+      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_activities_failed') }),
       untrustedContent: true
     };
   }
   const records = Array.isArray(res.value.records) ? res.value.records : null;
   const total = intOrNull(res.value.total);
   if (!records || records.length > MAX_RESPONSE_ROWS) {
-    return { state: 'failure', mode: normalizedMode, items: [], message: '暂时无法读取青春科大活动列表，请稍后重试。', untrustedContent: true };
+    return {
+      state: 'failure',
+      mode: normalizedMode,
+      items: [],
+      message: '暂时无法读取青春科大活动列表，请稍后重试。',
+      fault: makeFault('parse', 'youth_activities_invalid'),
+      untrustedContent: true
+    };
   }
   const ownParticipation = normalizedMode === 'enrolled';
   const items = records.map(record => mapActivitySummary(record, ownParticipation)).filter(Boolean).slice(0, size);
@@ -1060,6 +1069,7 @@ export async function getYouthActivityDetail({
       state: isNotConn ? 'not_connected' : 'failure',
       itemId: id,
       message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取活动详情，请稍后重试。',
+      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_detail_session_failed') }),
       untrustedContent: true
     };
   }
@@ -1070,13 +1080,20 @@ export async function getYouthActivityDetail({
       state: isNotConn ? 'not_connected' : 'failure',
       itemId: id,
       message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取活动详情，请稍后重试。',
+      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_detail_failed') }),
       untrustedContent: true
     };
   }
   const raw = res.value;
   const base = mapActivitySummary({ ...raw, id: raw.id ?? id }, false, true);
   if (!base) {
-    return { state: 'failure', itemId: id, message: '暂时无法读取活动详情，请稍后重试。', untrustedContent: true };
+    return {
+      state: 'failure',
+      itemId: id,
+      message: '暂时无法读取活动详情，请稍后重试。',
+      fault: makeFault('parse', 'youth_detail_invalid'),
+      untrustedContent: true
+    };
   }
   let children = [];
   if (base.isSeries) {
@@ -1128,6 +1145,7 @@ export async function readYouthCredits({
     return {
       state: isNotConn ? 'not_connected' : 'failure',
       message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取二课学时记录，请稍后重试。',
+      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_credits_session_failed') }),
       untrustedContent: true
     };
   }
@@ -1143,7 +1161,12 @@ export async function readYouthCredits({
     }
   }
   if (!userId) {
-    return { state: 'failure', message: '无法确定当前账号的二课用户标识。', untrustedContent: true };
+    return {
+      state: 'failure',
+      message: '无法确定当前账号的二课用户标识。',
+      fault: makeFault('upstream', 'youth_user_missing'),
+      untrustedContent: true
+    };
   }
 
   const summaryRes = await youthQuery(
@@ -1158,6 +1181,7 @@ export async function readYouthCredits({
     return {
       state: isNotConn ? 'not_connected' : 'failure',
       message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取二课学时记录，请稍后重试。',
+      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_credits_failed') }),
       untrustedContent: true
     };
   }

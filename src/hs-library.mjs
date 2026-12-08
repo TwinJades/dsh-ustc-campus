@@ -11,6 +11,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { approvalFailure, approvalText } from './approval.mjs';
+import { makeFault } from './faults.mjs';
 import { cleanText, isNotConnected } from './library-spaces.mjs';
 import { HS_LIBRARY_RESULT_LINK } from './result-links.mjs';
 
@@ -574,6 +575,12 @@ export function createHsLibrary({
   }
 
   function view(plan, extra = {}) {
+    const resolvedState = extra.state ?? plan.state;
+    const fault = extra.fault ?? (resolvedState === 'uncertain'
+      ? makeFault('uncertain', 'hs_library_receipt_uncertain')
+      : resolvedState === 'failure'
+        ? makeFault('upstream', 'hs_library_action_failed')
+        : null);
     return {
       state: plan.state,
       campus: CAMPUS,
@@ -591,6 +598,7 @@ export function createHsLibrary({
       ...(plan.reservation ? { reservation: plan.reservation } : {}),
       ...(plan.reason ? { reason: plan.reason } : {}),
       ...(plan.message ? { message: plan.message } : {}),
+      ...(fault ? { fault } : {}),
       untrustedContent: true,
       ...extra
     };
@@ -724,7 +732,14 @@ export function createHsLibrary({
       return { state: 'not_connected', campus: CAMPUS, groups: [], message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind !== 'ok') {
-      return { state: 'failure', campus: CAMPUS, groups: [], message: '暂时无法读取高新园区图书馆空间分类。', untrustedContent: true };
+      return {
+        state: 'failure',
+        campus: CAMPUS,
+        groups: [],
+        message: '暂时无法读取高新园区图书馆空间分类。',
+        fault: makeFault('upstream', 'hs_library_categories_failed'),
+        untrustedContent: true
+      };
     }
     return {
       state: res.groups.length > 0 ? 'ok' : 'empty',
@@ -772,7 +787,14 @@ export function createHsLibrary({
       return { state: 'failure', campus: CAMPUS, rooms: [], message: res.message, untrustedContent: true };
     }
     if (res.kind !== 'ok') {
-      return { state: 'failure', campus: CAMPUS, rooms: [], message: '暂时无法读取高新园区图书馆可用空间。', untrustedContent: true };
+      return {
+        state: 'failure',
+        campus: CAMPUS,
+        rooms: [],
+        message: '暂时无法读取高新园区图书馆可用空间。',
+        fault: makeFault('upstream', 'hs_library_availability_failed'),
+        untrustedContent: true
+      };
     }
     return {
       state: res.rooms.length > 0 ? 'ok' : 'empty',
@@ -812,7 +834,14 @@ export function createHsLibrary({
       return { state: 'not_connected', campus: CAMPUS, items: [], message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind !== 'ok') {
-      return { state: 'failure', campus: CAMPUS, items: [], message: '暂时无法读取高新园区图书馆预约记录。', untrustedContent: true };
+      return {
+        state: 'failure',
+        campus: CAMPUS,
+        items: [],
+        message: '暂时无法读取高新园区图书馆预约记录。',
+        fault: makeFault('upstream', 'hs_library_reservations_failed'),
+        untrustedContent: true
+      };
     }
     return {
       state: res.items.length > 0 ? 'ok' : 'empty',
@@ -1072,7 +1101,13 @@ export function createHsLibrary({
       return { state: 'failure', campus: CAMPUS, message: res.message, untrustedContent: true };
     }
     if (res.kind === 'failure') {
-      return { state: 'failure', campus: CAMPUS, message: res.message || '未能核实高新园区图书馆空间信息，请稍后重试。', untrustedContent: true };
+      return {
+        state: 'failure',
+        campus: CAMPUS,
+        message: res.message || '未能核实高新园区图书馆空间信息，请稍后重试。',
+        fault: makeFault('upstream', 'hs_library_prepare_failed'),
+        untrustedContent: true
+      };
     }
     if (res.kind === 'blocked') {
       return {
@@ -1162,7 +1197,13 @@ export function createHsLibrary({
       return { state: 'not_connected', campus: CAMPUS, message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure' || res.kind === 'rejected') {
-      return { state: 'failure', campus: CAMPUS, message: '未能核实预约记录状态，请稍后重试。', untrustedContent: true };
+      return {
+        state: 'failure',
+        campus: CAMPUS,
+        message: '未能核实预约记录状态，请稍后重试。',
+        ...(res.kind === 'failure' ? { fault: makeFault('upstream', 'hs_library_cancel_prepare_failed') } : {}),
+        untrustedContent: true
+      };
     }
     if (res.kind === 'blocked') {
       return {

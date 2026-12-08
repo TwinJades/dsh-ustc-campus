@@ -2,6 +2,7 @@ import { load } from 'cheerio';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { makeFault } from './faults.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
 
 /**
@@ -89,8 +90,9 @@ const MAX_HTML_CHARS = 2_000_000;
 const STATUS_VERSION = 1;
 const STATUS_STATES = new Set(['connected', 'signed_out', 'expired', 'unavailable', 'unknown']);
 const REASONS = new Set([
-  'auth', 'auto', 'browser', 'closed', 'credentials', 'incomplete', 'incompatible', 'logout',
-  'mfa', 'network', 'origin', 'profile_missing', 'timeout', 'window_closed'
+  'auth', 'auto', 'browser', 'browser_module_failed', 'browser_missing', 'browser_profile_locked',
+  'browser_launch_failed', 'browser_page_unavailable', 'closed', 'credentials', 'incomplete', 'incompatible',
+  'logout', 'mfa', 'network', 'origin', 'profile_missing', 'timeout', 'window_closed'
 ]);
 
 const CAS_USERNAME_SELECTOR = 'input[placeholder*="学工号"], input[placeholder*="GID"], input[name="username"], input#username';
@@ -116,7 +118,7 @@ const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CLOCK_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 class LaunchError extends Error {
-  constructor(reason = 'browser') {
+  constructor(reason = 'browser_launch_failed') {
     super('browser unavailable');
     this.reason = reason;
   }
@@ -219,8 +221,17 @@ function messageFor(state, reason) {
       return '尚未登录教务系统。保存账号密码可静默登录，也可主动选择网页登录。';
     case 'unavailable':
       switch (reason) {
-        case 'browser':
+        case 'browser_module_failed':
+          return '浏览器驱动组件加载失败，无法启动学校浏览器（请重启 DSH 或重新安装插件）。';
+        case 'browser_missing':
           return '未找到可用的 Chrome 或 Edge 浏览器，无法打开官方登录页。';
+        case 'browser_profile_locked':
+          return '学校浏览器配置目录正被旧会话占用（如刚完成热更新），请稍候重试或重启 DSH。';
+        case 'browser_launch_failed':
+        case 'browser':
+          return '已检测到 Chrome 或 Edge，但启动学校浏览器失败，请稍后重试或重启 DSH。';
+        case 'browser_page_unavailable':
+          return '学校浏览器已启动，但无法打开可用页面，请稍后重试。';
         case 'closed':
           return '校园会话已关闭。';
         case 'incompatible':
@@ -299,22 +310,40 @@ function usableVault(vault) {
   return vault;
 }
 
+const BROWSER_MODULE_RE = /ERR_MODULE_NOT_FOUND|cannot find (?:module|package).*playwright/i;
+const PROFILE_LOCK_RE = /singletonlock|processsingleton|user data directory is already in use|profile appears to be in use|opening in existing browser session|already running/i;
+const BROWSER_MISSING_RE = /ENOENT|executable doesn't exist|distribution .* is not found|failed to find|no chrome or edge|not installed|cannot find .*(?:chrome|edge)/i;
+
+function classifyBrowserLaunchError(error) {
+  if (error instanceof LaunchError && error.reason) return error.reason;
+  const text = `${String(error?.code ?? '')} ${String(error?.message ?? '')}`;
+  if (BROWSER_MODULE_RE.test(text)) return 'browser_module_failed';
+  if (PROFILE_LOCK_RE.test(text)) return 'browser_profile_locked';
+  if (BROWSER_MISSING_RE.test(text)) return 'browser_missing';
+  return 'browser_launch_failed';
+}
+
 async function launchChromium(options, profileDir) {
   let chromium;
   try {
     ({ chromium } = await import('playwright-core'));
   } catch {
-    throw new LaunchError('browser');
+    throw new LaunchError('browser_module_failed');
   }
-  if (!chromium || typeof chromium.launchPersistentContext !== 'function') throw new LaunchError('browser');
+  if (!chromium || typeof chromium.launchPersistentContext !== 'function') throw new LaunchError('browser_module_failed');
+  const reasons = [];
   for (const channel of ['chrome', 'msedge']) {
     try {
       return profileDir
         ? await chromium.launchPersistentContext(profileDir, { ...options, channel })
         : await chromium.launch({ ...options, channel });
-    } catch { /* try the next installed channel */ }
+    } catch (error) {
+      reasons.push(classifyBrowserLaunchError(error));
+    }
   }
-  throw new LaunchError('browser');
+  if (reasons.includes('browser_profile_locked')) throw new LaunchError('browser_profile_locked');
+  if (reasons.length && reasons.every((r) => r === 'browser_missing')) throw new LaunchError('browser_missing');
+  throw new LaunchError('browser_launch_failed');
 }
 
 const defaultLauncher = (dir, options) => launchChromium(options, dir);
@@ -553,6 +582,8 @@ export function createSchool({
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  autoLoginWaitMs = 12_000,
+  launchRetryDelays = [500, 1000, 1500],
   vault = null,
   invalidateAccountData = () => {}
 } = {}) {
@@ -570,6 +601,8 @@ export function createSchool({
   const requestMs = Math.max(1, Math.trunc(requestTimeoutMs));
   const loginMs = Math.max(1, Math.trunc(loginTimeoutMs));
   const autoMs = Math.max(1, Math.min(loginMs, DEFAULT_AUTO_LOGIN_TIMEOUT_MS));
+  const retryDelays = Array.isArray(launchRetryDelays) ? launchRetryDelays : [500, 1000, 1500];
+  const autoWaitMs = Math.max(0, Math.trunc(autoLoginWaitMs));
   const credentialsVault = usableVault(vault);
 
   mkdirSync(dir, { recursive: true });
@@ -665,12 +698,31 @@ export function createSchool({
     return (courseKeySeed = fresh);
   }
 
+  function launchFailureReason(error) {
+    if (error?.reason === 'network') return 'network';
+    return REASONS.has(error?.reason) ? error.reason : 'browser_launch_failed';
+  }
+
+  function faultForStatus(state, reason) {
+    if (state !== 'unavailable') return null;
+    if (reason === 'closed' || reason === 'browser_missing') return null;
+    if (['browser_module_failed', 'browser_profile_locked', 'browser_launch_failed', 'browser_page_unavailable'].includes(reason)) {
+      return makeFault('browser', reason);
+    }
+    if (reason === 'browser') return makeFault('browser', 'browser_launch_failed');
+    if (reason === 'network') return makeFault('network', 'school_network');
+    if (reason === 'timeout') return makeFault('timeout', 'school_timeout');
+    if (['incompatible', 'origin', 'date_mapping', 'incomplete'].includes(reason)) return makeFault('upstream', reason);
+    return makeFault('internal', 'school_unavailable');
+  }
+
   function view(state, { count = null, scheduleAvailable = null, checkedAt = null, reason = null } = {}) {
     const connected = state === 'connected' && Number.isInteger(count) && count >= 0;
     if (state === 'connected' && !connected) {
       state = 'unavailable';
       reason = 'incomplete';
     }
+    const fault = faultForStatus(state, reason);
     return {
       state,
       connected,
@@ -680,7 +732,8 @@ export function createSchool({
       source: SCHOOL_SOURCE,
       message: messageFor(state, reason),
       checkedAt: iso(checkedAt),
-      reason
+      reason,
+      ...(fault ? { fault } : {})
     };
   }
 
@@ -940,23 +993,33 @@ export function createSchool({
     return autoTask;
   }
 
-  async function launch(headless = true) {
+  async function launch(headless = true, { allowDuringLogout = false } = {}) {
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    let context;
-    try {
-      context = await launcher(profileDir, {
-        headless,
-        timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
-        locale: 'zh-CN',
-        timezoneId: 'Asia/Shanghai',
-        viewport: { width: 1100, height: 780 },
-        args: ['--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble']
-      });
-    } catch (error) {
-      throw new LaunchError(error?.reason === 'network' ? 'network' : 'browser');
+    const launchOptions = {
+      headless,
+      timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
+      viewport: { width: 1100, height: 780 },
+      args: ['--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble']
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      if (closed || (loggingOut && !allowDuringLogout)) throw new LaunchError('closed');
+      let context;
+      try {
+        context = await launcher(profileDir, launchOptions);
+      } catch (error) {
+        if (error?.reason === 'network') throw new LaunchError('network');
+        const reason = classifyBrowserLaunchError(error);
+        if (reason === 'browser_profile_locked' && attempt < retryDelays.length && !closed && (!loggingOut || allowDuringLogout)) {
+          await sleep(retryDelays[attempt]);
+          continue;
+        }
+        throw new LaunchError(reason);
+      }
+      if (!context || typeof context.close !== 'function') throw new LaunchError('browser_launch_failed');
+      return context;
     }
-    if (!context || typeof context.close !== 'function') throw new LaunchError('browser');
-    return context;
   }
 
   async function closeQuietly(context) {
@@ -990,8 +1053,15 @@ export function createSchool({
       try { pages = context.pages() ?? []; } catch { pages = []; }
     }
     let page = Array.isArray(pages) ? pages.find((candidate) => candidate && !candidate.isClosed?.()) : null;
-    if (!page && typeof context.newPage === 'function') page = await context.newPage();
-    if (!page) throw new LaunchError('browser');
+    if (!page && typeof context.newPage === 'function') {
+      try {
+        page = await context.newPage();
+      } catch (err) {
+        const mapped = classifyBrowserLaunchError(err);
+        throw new LaunchError(mapped === 'browser_profile_locked' ? mapped : 'browser_page_unavailable');
+      }
+    }
+    if (!page) throw new LaunchError('browser_page_unavailable');
     return page;
   }
 
@@ -1992,7 +2062,7 @@ export function createSchool({
       return view('pending', { reason: session.reason });
     } catch (error) {
       await closeQuietly(context);
-      return saveUnavailable(error?.reason === 'network' ? 'network' : 'browser');
+      return saveUnavailable(launchFailureReason(error));
     } finally {
       if (startingContext === context) startingContext = null;
     }
@@ -2076,7 +2146,7 @@ export function createSchool({
         return saveUnavailable(result.reason ?? 'incompatible');
       } catch (error) {
         if (closed) return view('unavailable', { reason: 'closed' });
-        return saveUnavailable(error?.reason === 'network' ? 'network' : 'browser');
+        return saveUnavailable(launchFailureReason(error));
       } finally {
         if (verifyContext === context) verifyContext = null;
         await closeQuietly(context);
@@ -2188,7 +2258,7 @@ export function createSchool({
         }
         return { state: 'unavailable', reason: result.reason ?? 'incompatible' };
       } catch (error) {
-        return { state: 'unavailable', reason: error?.reason === 'network' ? 'network' : 'browser' };
+        return { state: 'unavailable', reason: launchFailureReason(error) };
       } finally {
         if (temporary) {
           if (verifyContext === context) verifyContext = null;
@@ -2248,7 +2318,7 @@ export function createSchool({
     if (!existsSync(profileDir)) return true;
     let context;
     try {
-      context = await launch();
+      context = await launch(true, { allowDuringLogout: true });
       verifyContext = context;
       if (closed) return false;
       if (typeof context.clearCookies !== 'function') return false;
@@ -2303,7 +2373,7 @@ export function createSchool({
     autoWanted = false;
     if (activeLogin) activeLogin.stopped = true;
     await stopBlackboardLogin();
-    await waitForReaders();
+    await Promise.race([waitForReaders(), sleep(3_000)]);
     const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
     startingContext = null;
     activeLogin = null;
@@ -2340,6 +2410,14 @@ export function createSchool({
 
   async function withSchoolContext(operation, { refreshCas = true, blackboard = false, recover = false } = {}) {
     if (blackboard && manualBlackboard && !closed && !loggingOut) throw blackboardAuthError(manualBlackboard.phase);
+    if ((autoStarting || activeLogin?.reason === 'auto') && autoWaitMs > 0) {
+      const deadline = now() + autoWaitMs;
+      while ((autoStarting || activeLogin?.reason === 'auto') && !closed && !loggingOut && !changingAccount && now() < deadline) {
+        const waitMs = Math.min(pollMs, Math.max(1, deadline - now()));
+        if (autoTask) await Promise.race([autoTask, sleep(waitMs)]);
+        else await sleep(waitMs);
+      }
+    }
     if (activeLogin || loginStarting || autoStarting) throw currentAccessError();
     if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) {
       // A previous owner exists but this process has no browser yet: verify the

@@ -26,6 +26,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { approvalFailure, approvalText } from './approval.mjs';
 import { YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
+import { makeFault } from './faults.mjs';
 import {
   cleanId,
   cleanText,
@@ -174,6 +175,12 @@ export function createYouthActions({
   }
 
   function view(plan, extra = {}) {
+    const resolvedState = extra.state ?? plan.state;
+    const fault = extra.fault ?? (resolvedState === 'uncertain'
+      ? makeFault('uncertain', 'youth_receipt_uncertain')
+      : resolvedState === 'failure'
+        ? makeFault('upstream', 'youth_action_failed')
+        : null);
     return {
       state: plan.state,
       planId: plan.planId,
@@ -192,6 +199,7 @@ export function createYouthActions({
       review: YOUTH_ENROLLED_LINK,
       ...(plan.reason ? { reason: plan.reason } : {}),
       ...(plan.message ? { message: plan.message } : {}),
+      ...(fault ? { fault } : {}),
       untrustedContent: true,
       ...extra
     };
@@ -287,7 +295,12 @@ export function createYouthActions({
       return { state: 'not_connected', message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure') {
-      return { state: 'failure', message: '未能核实该二课活动信息，请稍后重试。', untrustedContent: true };
+      return {
+        state: 'failure',
+        message: '未能核实该二课活动信息，请稍后重试。',
+        fault: makeFault('upstream', 'youth_prepare_failed'),
+        untrustedContent: true
+      };
     }
     if (res.kind === 'blocked') {
       return {
@@ -302,7 +315,12 @@ export function createYouthActions({
 
     const content = summarizePlanContent('enroll', id, res.detail);
     if (!content.title) {
-      return { state: 'failure', message: '活动标题缺失，无法准备报名计划。', untrustedContent: true };
+      return {
+        state: 'failure',
+        message: '活动标题缺失，无法准备报名计划。',
+        fault: makeFault('parse', 'youth_title_missing'),
+        untrustedContent: true
+      };
     }
     const latest = findUnsettled('enroll', id, channel);
     if (latest) return view(latest);
@@ -366,7 +384,12 @@ export function createYouthActions({
       return { state: 'not_connected', message: '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', untrustedContent: true };
     }
     if (res.kind === 'failure') {
-      return { state: 'failure', message: '未能核实该二课报名状态，请稍后重试。', untrustedContent: true };
+      return {
+        state: 'failure',
+        message: '未能核实该二课报名状态，请稍后重试。',
+        fault: makeFault('upstream', 'youth_cancel_prepare_failed'),
+        untrustedContent: true
+      };
     }
     if (res.kind === 'blocked') {
       return {

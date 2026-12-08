@@ -104,6 +104,7 @@ import {
 } from './library-spaces.mjs';
 import { LIBRARY_RESULT_LINK } from './result-links.mjs';
 import { shDate } from './calendar.mjs';
+import { makeFault } from './faults.mjs';
 
 const CAMPUS = '西区图书馆';
 const TIME_ZONE = 'Asia/Shanghai';
@@ -917,6 +918,7 @@ function baseResult(state, fields = {}) {
   if (fields.message) result.message = fields.message;
   if (fields.plan) result.plan = fields.plan;
   if (fields.reservation) result.reservation = fields.reservation;
+  if (fields.fault) result.fault = fields.fault;
   if (fields.reservation || result.requestSent || state === 'manual_verification_required') result.review = LIBRARY_RESULT_LINK;
   return result;
 }
@@ -944,17 +946,29 @@ function planSummary(row) {
   };
 }
 
+function bookingFaultFor(state, reason) {
+  if (state === 'uncertain') return makeFault('uncertain', 'library_receipt_uncertain');
+  if (state !== 'failure') return null;
+  if (reason === 'persistence' || reason === 'durable_unreadable') return makeFault('storage', reason);
+  if (reason === 'records_unreadable') return makeFault('parse', reason);
+  return makeFault('upstream', reason || 'library_booking_failed');
+}
+
 function view(row, overrides = {}) {
-  return baseResult(overrides.state ?? row.state, {
+  const state = overrides.state ?? row.state;
+  const reason = overrides.reason !== undefined ? overrides.reason : row.reason;
+  const fault = overrides.fault ?? bookingFaultFor(state, reason);
+  return baseResult(state, {
     planId: row.id,
     digest: row.digest,
     plan: planSummary(row),
     requestSent: overrides.requestSent ?? row.requestSent,
     accepted: overrides.accepted !== undefined ? overrides.accepted : row.accepted,
     requiresUserAction: overrides.requiresUserAction ?? row.requiresUserAction,
-    reason: overrides.reason !== undefined ? overrides.reason : row.reason,
+    reason,
     message: overrides.message !== undefined ? overrides.message : row.message,
-    reservation: overrides.reservation !== undefined ? overrides.reservation : row.reservation
+    reservation: overrides.reservation !== undefined ? overrides.reservation : row.reservation,
+    fault
   });
 }
 
@@ -1472,7 +1486,8 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         },
         (state) => unresolvedResult(state, [], {
           reason: state,
-          message: state === 'not_connected' ? MESSAGES.notConnected : MESSAGES.failure
+          message: state === 'not_connected' ? MESSAGES.notConnected : MESSAGES.failure,
+          ...(state === 'failure' ? { fault: makeFault('upstream', 'library_unresolved_failed') } : {})
         }),
         isUnresolvedResult
       );
@@ -1486,7 +1501,8 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         return baseResult('failure', {
           planId: planId || null,
           reason: 'durable_unreadable',
-          message: MESSAGES.durableUnreadable
+          message: MESSAGES.durableUnreadable,
+          fault: makeFault('storage', 'durable_unreadable')
         });
       }
       const row = plans.get(planId);

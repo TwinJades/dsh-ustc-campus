@@ -3,6 +3,7 @@ import { sanitizeText } from './public-fetch.mjs';
 import {
   FOUR_HISTORY_CODES, catalogKind, fourHistoryCandidates, frozenFourHistoryCandidates, readCourseCatalog
 } from './course-catalog.mjs';
+import { classifyError, makeFault } from './faults.mjs';
 
 export const PERSONAL_PLAN_URL = 'https://jw.ustc.edu.cn/for-std/program';
 const ORIGIN = 'https://jw.ustc.edu.cn';
@@ -694,7 +695,11 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
         plan = await withSchoolContext(readAssignedPlan);
       } catch (error) {
         if (changed() || ['SCHOOL_NOT_CONNECTED', 'authentication_required'].includes(error?.code)) return disconnected;
-        return { state: 'unavailable', message: error instanceof PlanError ? error.message : '暂时无法读取本人培养方案，请稍后重试。' };
+        return {
+          state: 'unavailable',
+          message: error instanceof PlanError ? error.message : '暂时无法读取本人培养方案，请稍后重试。',
+          fault: error instanceof PlanError ? makeFault('upstream', 'training_plan_unavailable') : classifyError(error, 'upstream')
+        };
       }
       if (changed()) return disconnected;
       const [grades, selection] = await Promise.all([

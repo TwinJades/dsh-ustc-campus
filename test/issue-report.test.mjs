@@ -372,3 +372,93 @@ test('campus_report_issue waits for userQuestions and is bound to the live conse
   assert.deepEqual(events.slice(2, 5).map(e => [e.origin, e.state]), [['subagent', 'unavailable'], ['main', 'cancelled'], ['main', 'invalid']]);
   assert.deepEqual(events.at(-2), { step: 'questions', questions: ['issue_report'] });
 });
+
+test('all fault categories, desktop tools, preview/submitConfirmed, and native tool fault classification work uniformly', async (t) => {
+  const { FAULT_CATEGORIES } = await import('../src/faults.mjs');
+  const { composeReport } = await import('../src/issue-report.mjs');
+  const { reporter, calls } = fakeGh();
+
+  for (const kind of FAULT_CATEGORIES) {
+    const built = composeReport({ mode: 'automatic', tool: 'desktop_school_login', kind }, { version: '0.4.2', platform: 'win32', versions: { node: '22.0.0' } });
+    assert.equal(built.ok, true, kind);
+    assert.match(built.title, /^\[问题\] desktop_school_login /);
+    assert.match(built.body, /插件版本：0\.4\.2/);
+  }
+
+  const prev = reporter.preview({ mode: 'automatic', tool: 'desktop_updater', kind: 'update' });
+  assert.equal(prev.ok, true);
+  assert.match(prev.title, /^\[问题\] desktop_updater 更新失败/);
+  assert.equal(calls.length, 0, 'preview must not invoke gh');
+
+  const submitted = await reporter.submitConfirmed({ mode: 'automatic', tool: 'desktop_updater', kind: 'update' });
+  assert.equal(submitted.state, 'posted');
+  assert.equal(calls.length, 2);
+
+  // Verify native tool wrapper emits report on thrown operational error AND returned uncertain/failure, never on normal business states
+  const dir = mkdtempSync(join(tmpdir(), 'campus-tools-fault-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const toolsUrl = new URL('../src/tools.mjs', import.meta.url).href;
+  const stub = name => `data:text/javascript,${encodeURIComponent(name === 'dsh-tools' ? 'export const defineTool = tool => tool;' : 'export const inject = []; export function apply() {}')}`;
+  const hook = join(dir, 'hooks.mjs'), child = join(dir, 'child.mjs'), outPath = join(dir, 'out.json');
+  writeFileSync(hook, `export async function resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-tools') return { url: ${JSON.stringify(stub('dsh-tools'))}, shortCircuit: true };
+    if (specifier.startsWith('@deepseek-ai/')) return { url: ${JSON.stringify(stub('other'))}, shortCircuit: true };
+    return next(specifier, context);
+  }`);
+  writeFileSync(child, `
+    import { register } from 'node:module';
+    import { writeFileSync } from 'node:fs';
+    register(${JSON.stringify(pathToFileURL(hook).href)});
+    const { apply } = await import(${JSON.stringify(toolsUrl)});
+    const registered = new Map(), scopes = [];
+    const ctx = {
+      ustcCampus: {
+        saveEvent: ({ id }) => {
+          if (id === 'throw') throw new Error('disk fail');
+          if (id === 'not-found') return { state: 'not_found', message: 'not found' };
+          return { state: 'saved', item: { id, title: 'x', date: '2026-12-08' } };
+        }
+      },
+      ustcBb: {}, ustcLibraryBooking: {
+        confirm: async ({ planId }) => {
+          if (planId === 'uncertain-plan') return { state: 'uncertain', planId, message: '待核实', requestSent: true };
+          if (planId === 'rejected-plan') return { state: 'rejected', planId, message: '已满', requestSent: true };
+          if (planId === 'not-conn') return { state: 'not_connected', message: '请登录' };
+          return { state: 'verified', planId };
+        }
+      },
+      ustcHsLibrary: {}, ustcYouthActions: {},
+      tools: { register: tool => registered.set(tool.name, tool) },
+      inject(deps, callback) { if (deps.includes('userQuestions')) scopes.push(callback); },
+      get() { return null; }
+    };
+    apply(ctx);
+    for (const cb of scopes) cb({ ...ctx, tools: { register: tool => registered.set(tool.name, tool) } });
+    const exec = { agent: { session: { header: { origin: 'main' } } }, signal: new AbortController().signal };
+    const saveTool = registered.get('campus_save_event');
+    const libTool = registered.get('campus_submit_library_booking');
+    const results = {
+      saveThrown: JSON.parse(await saveTool.execute({ id: 'throw' }, exec)),
+      saveNotFound: JSON.parse(await saveTool.execute({ id: 'not-found' }, exec)),
+      libUncertain: JSON.parse(await libTool.execute({ planId: 'uncertain-plan' }, exec)),
+      libRejected: JSON.parse(await libTool.execute({ planId: 'rejected-plan' }, exec)),
+      libNotConn: JSON.parse(await libTool.execute({ planId: 'not-conn' }, exec)),
+      libVerified: JSON.parse(await libTool.execute({ planId: 'ok-plan' }, exec))
+    };
+    writeFileSync(${JSON.stringify(outPath)}, JSON.stringify(results));
+  `);
+  await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, ['--no-warnings', child], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    proc.stderr.on('data', chunk => { stderr += chunk; });
+    proc.on('error', reject);
+    proc.on('exit', code => code === 0 ? resolve() : reject(new Error(stderr)));
+  });
+  const res = JSON.parse(readFileSync(outPath, 'utf8'));
+  assert.ok(res.saveThrown.report?.args?.kind);
+  assert.equal(res.saveNotFound.report, undefined);
+  assert.equal(res.libUncertain.report?.args?.kind, 'uncertain');
+  assert.equal(res.libRejected.report, undefined);
+  assert.equal(res.libNotConn.report, undefined);
+  assert.equal(res.libVerified.report, undefined);
+});

@@ -20,6 +20,8 @@ import { createTrainingPlan } from './training-plan.mjs';
 import { approvalFailure, approvalText } from './approval.mjs';
 import { createNotifAi } from './notifai.mjs';
 import { createUpdater } from './updater.mjs';
+import { classifyError, makeFault } from './faults.mjs';
+import { createIssueReporter } from './issue-report.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
 
@@ -86,11 +88,18 @@ export function apply(ctx) {
     mutateItem: campus.mutateItem,
     findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
   });
-  const updater = createUpdater({ ctx, dir });
+  const updater = createUpdater({ ctx, dir, beforeReplace: () => school.close() });
+  const reporter = createIssueReporter();
   const localOps = new Map([
     ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
     ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
-    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate]
+    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate],
+    ['report-issue-preview', data => reporter.preview(data)],
+    ['report-issue-submit', data => {
+      if (data?.confirm !== true) throw new CampusInputError('请先确认要公开的内容再发送。');
+      const { confirm: _confirm, ...payload } = data;
+      return reporter.submitConfirmed(payload);
+    }]
   ]);
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
@@ -494,7 +503,10 @@ export function apply(ctx) {
         if (['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(error?.code)) {
           return Response.json({ error: error.message, code: error.code }, { status: 409, headers });
         }
-        return Response.json({ error: '校园操作失败；请检查本地存储或稍后重试' }, { status: 500, headers });
+        return Response.json({
+          error: '校园操作失败；请检查本地存储或稍后重试',
+          fault: classifyError(error) ?? makeFault('internal', 'host_error')
+        }, { status: 500, headers });
       }
     },
   }));

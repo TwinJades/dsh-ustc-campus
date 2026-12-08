@@ -16,6 +16,7 @@ import { AgendaView } from './AgendaView.jsx';
 import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
 import { FeedView } from './FeedView.jsx';
+import { IssueReportDialog } from './IssueReportDialog.jsx';
 import {
   CalendarIcon,
   NewspaperIcon,
@@ -51,6 +52,13 @@ export function CampusApp() {
   const [focusTarget, setFocusTarget] = useState(null);
   const [bbDialogState, setBbDialogState] = useState({ open: false, bbId: null });
   const [libDialogState, setLibDialogState] = useState({ open: false, planId: null });
+  const [reportTarget, setReportTarget] = useState(null);
+
+  const handleReportFault = useCallback((tool, fault) => {
+    if (tool && fault?.reportable === true) {
+      setReportTarget({ tool, fault });
+    }
+  }, []);
 
   // Snackbar & polling refs
   const [snackbar, setSnackbar] = useState(null);
@@ -206,7 +214,7 @@ export function CampusApp() {
           </div>
 
           <div className="uc-top-bar-actions">
-            <PluginInfoDrawer onShowSnackbar={showSnackbar} />
+            <PluginInfoDrawer onShowSnackbar={showSnackbar} onReportFault={handleReportFault} />
             <AppearanceSettings preference={themePreference} palette={palette} />
             <AccountStatusPill
               schoolStatus={schoolStatus}
@@ -226,6 +234,7 @@ export function CampusApp() {
                 onWatchPending={startWatchingPending}
                 onSchoolStateHint={handleSchoolStateHint}
                 onShowSnackbar={showSnackbar}
+                onReportFault={handleReportFault}
                 focusTarget={focusTarget}
                 onFocusHandled={handleFocusHandled}
               />
@@ -238,6 +247,7 @@ export function CampusApp() {
                 active={activeTab === 'feed'}
                 accountVersion={accountVersion}
                 onShowSnackbar={showSnackbar}
+                onReportFault={handleReportFault}
               />
             </div>
           ) : null}
@@ -249,6 +259,7 @@ export function CampusApp() {
                 accountVersion={accountVersion}
                 schoolStatus={schoolStatus}
                 onOpenSchoolDialog={openSchoolDialog}
+                onReportFault={handleReportFault}
               />
             </div>
           ) : null}
@@ -259,6 +270,7 @@ export function CampusApp() {
                 active={activeTab === 'notifai'}
                 accountVersion={accountVersion}
                 onShowSnackbar={showSnackbar}
+                onReportFault={handleReportFault}
               />
             </div>
           ) : null}
@@ -277,6 +289,15 @@ export function CampusApp() {
         }}
         onAccountChanged={() => setAccountVersion((v) => v + 1)}
         onWatchPending={startWatchingPending}
+        onReportFault={handleReportFault}
+      />
+
+      {/* Fault Report Dialog */}
+      <IssueReportDialog
+        open={Boolean(reportTarget)}
+        target={reportTarget}
+        onClose={() => setReportTarget(null)}
+        onShowSnackbar={showSnackbar}
       />
 
       {/* Hidden Deep-Link Compatibility Dialogs */}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   campusApi,
+  faultOf,
   FEED_CATEGORY_LABELS,
   readStoredInterests,
   shClock,
@@ -10,6 +11,7 @@ import {
   writeStoredInterests
 } from './api.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import {
   BookmarkIcon,
   ChevronLeftIcon,
@@ -108,7 +110,7 @@ function buildPageNumbers(current, total) {
   return result;
 }
 
-export function FeedView({ active, accountVersion, onShowSnackbar }) {
+export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault }) {
   const [intent, setIntent] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [category, setCategory] = useState('');
@@ -122,6 +124,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
   const [likedIds, setLikedIds] = useState(() => new Set());
   const [hiddenIds, setHiddenIds] = useState(() => new Set());
   const [savingIds, setSavingIds] = useState(() => new Set());
@@ -170,6 +173,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     const args = recordSearch ? { ...buildQueryArgs(), recordSearch: true } : buildQueryArgs();
     setLoading(true);
     setErrorMsg('');
+    setErrorFault(null);
     try {
       const data = await campusApi('feed', args, controller.signal);
       if (controller.signal.aborted || seq !== seqRef.current) return;
@@ -178,7 +182,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
         setPage(data.page);
       }
     } catch (err) {
-      if (!controller.signal.aborted && seq === seqRef.current) setErrorMsg(err.message);
+      if (!controller.signal.aborted && seq === seqRef.current) {
+        setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
+      }
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
@@ -191,7 +198,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
     const startArgs = latestArgsRef.current ?? buildQueryArgs();
     const startKey = JSON.stringify(startArgs);
     setRefreshing(true);
-    if (force) setErrorMsg('');
+    if (force) {
+      setErrorMsg('');
+      setErrorFault(null);
+    }
     try {
       const data = await campusApi('refresh', { force, ...startArgs }, controller.signal);
       if (controller.signal.aborted) return;
@@ -207,7 +217,10 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
         void loadFeed();
       }
     } catch (err) {
-      if (!controller.signal.aborted && force) setErrorMsg(err.message);
+      if (!controller.signal.aborted && force) {
+        setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
+      }
     } finally {
       if (!controller.signal.aborted) setRefreshing(false);
     }
@@ -586,7 +599,23 @@ export function FeedView({ active, accountVersion, onShowSnackbar }) {
         ) : null}
       </div>
 
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+      {errorMsg ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={errorFault} tool="desktop_feed" onReportFault={onReportFault} />}
+        >
+          {errorMsg}
+        </MdStatusBanner>
+      ) : null}
+
+      {!errorMsg && faultOf(feedData) ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={faultOf(feedData)} tool="desktop_feed" onReportFault={onReportFault} />}
+        >
+          校园资讯来源暂时不可用，请检查网络或稍后重试。
+        </MdStatusBanner>
+      ) : null}
 
       {/* Feed Stream */}
       {loading && !feedData ? (
@@ -933,7 +962,23 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
         </div>
       </form>
 
-      {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+      {errorMsg ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={errorFault} tool="desktop_feed" onReportFault={onReportFault} />}
+        >
+          {errorMsg}
+        </MdStatusBanner>
+      ) : null}
+
+      {!errorMsg && faultOf(feedData) ? (
+        <MdStatusBanner
+          tone="error"
+          action={<FaultReportButton fault={faultOf(feedData)} tool="desktop_feed" onReportFault={onReportFault} />}
+        >
+          校园资讯来源暂时不可用，请检查网络或稍后重试。
+        </MdStatusBanner>
+      ) : null}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>

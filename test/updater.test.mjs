@@ -504,3 +504,78 @@ test('startup cleanup removes only owned stale downloads and retains the install
   createUpdater({ dir, manifest });
   assert.deepEqual(readdirSync(updates).sort(), [current, manual, live, unrelated, 'last-update.json'].sort());
 });
+
+test('updater awaits beforeReplace before removing/installing and attaches update fault metadata on errors', async t => {
+  const order = [];
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-campus-upd-before-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const profile = join(dir, 'profile');
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': `github:TwinJades/dsh-ustc-campus#v${CURRENT}` } }));
+
+  const fake = host({ source: `github:TwinJades/dsh-ustc-campus#v${CURRENT}` });
+  const wrappedManager = {
+    ...fake.manager,
+    async removeBundle() {
+      order.push('remove');
+      return fake.manager.removeBundle();
+    },
+    async installBundle(spec, options) {
+      order.push('install');
+      return fake.manager.installBundle(spec, options);
+    }
+  };
+  const bytes = tgz('9.9.9');
+  const fetch = async (url, options = {}) => {
+    if (url === LATEST) {
+      return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } });
+    }
+    if (options.method === 'HEAD') {
+      return new Response(null, { status: 200 });
+    }
+    return new Response(bytes, { status: 200 });
+  };
+  const ctx = {
+    profileContext: { dir: profile },
+    get: name => (name === 'hmr' ? true : name === 'pluginManager' ? wrappedManager : undefined)
+  };
+  const updater = createUpdater({
+    ctx,
+    dir: join(dir, 'state'),
+    fetch,
+    manifest,
+    beforeReplace: async () => {
+      order.push('beforeReplace-start');
+      await new Promise((r) => setTimeout(r, 20));
+      order.push('beforeReplace-done');
+    }
+  });
+  const okRes = await updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(okRes.state, 'updated_hot');
+  assert.equal(okRes.fault, undefined);
+  assert.deepEqual(order, ['beforeReplace-start', 'beforeReplace-done', 'remove', 'install']);
+
+  // Check error & failed/fallback_manual jobs attach sanitized update faults
+  const failDir = mkdtempSync(join(tmpdir(), 'dsh-campus-upd-fault-'));
+  t.after(() => rmSync(failDir, { recursive: true, force: true }));
+  const failUpdater = createUpdater({
+    ctx,
+    dir: failDir,
+    manifest,
+    fetch: async () => { throw new Error('offline'); },
+    pause: async () => {}
+  });
+  const checkErr = await failUpdater.checkUpdate({ force: true });
+  assert.ok(checkErr.error);
+  assert.deepEqual(checkErr.fault, { category: 'update', code: 'update_check_failed', reportable: true });
+
+  const applyErr = await failUpdater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(applyErr.state, 'failed');
+  assert.deepEqual(applyErr.fault, { category: 'update', code: 'update_failed', reportable: true });
+
+  const fakeRecover = host({ install: () => failure('install boom') });
+  const hmFail = setup(t, { hmr: true, manager: fakeRecover.manager, bytes: tgz('9.9.9') });
+  const fallbackRes = await hmFail.updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(fallbackRes.state, 'fallback_manual');
+  assert.deepEqual(fallbackRes.fault, { category: 'update', code: 'update_unrecovered', reportable: true });
+});

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { campusApi, SOURCE_URL } from './api.mjs';
+import { campusApi, faultOf, SOURCE_URL } from './api.mjs';
 import { AccountIcon, RefreshIcon } from './icons.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 
 export function describeSchoolStatus(status) {
@@ -58,14 +59,16 @@ export function SchoolAccountDialog({
   schoolStatus,
   onStatusUpdate,
   onAccountChanged,
-  onWatchPending
+  onWatchPending,
+  onReportFault
 }) {
   const [credStatus, setCredStatus] = useState(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [credError, setCredError] = useState('');
-  const [statusBanner, setStatusBanner] = useState(null); // { tone, text }
+  const [credFault, setCredFault] = useState(null);
+  const [statusBanner, setStatusBanner] = useState(null); // { tone, text, fault? }
   const [editing, setEditing] = useState(false);
   const [confirmAction, setConfirmAction] = useState(null); // null | 'forget' | 'logout'
   const formId = useId();
@@ -80,7 +83,10 @@ export function SchoolAccountDialog({
       if (!signal?.aborted) setCredStatus(res);
       return res;
     } catch (err) {
-      if (!signal?.aborted) setCredError(err.message);
+      if (!signal?.aborted) {
+        setCredError(err.message);
+        setCredFault(faultOf(err));
+      }
       return null;
     }
   }, []);
@@ -93,6 +99,7 @@ export function SchoolAccountDialog({
       setPassword('');
       setStatusBanner(null);
       setCredError('');
+      setCredFault(null);
       setConfirmAction(null);
       return undefined;
     }
@@ -113,7 +120,7 @@ export function SchoolAccountDialog({
       if (next.state === 'pending') onWatchPending?.();
       if (next.state === 'connected') onAccountChanged?.();
     } catch (err) {
-      setStatusBanner({ tone: 'error', text: err.message });
+      setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
       setBusy(false);
     }
@@ -128,7 +135,7 @@ export function SchoolAccountDialog({
       setStatusBanner(null);
       if (next.blackboard?.interactive) onWatchPending?.();
     } catch (err) {
-      setStatusBanner({ tone: 'error', text: err.message });
+      setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
       setBusy(false);
     }
@@ -143,7 +150,7 @@ export function SchoolAccountDialog({
       setStatusBanner(null);
       onAccountChanged?.();
     } catch (err) {
-      setStatusBanner({ tone: 'error', text: err.message });
+      setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
       setBusy(false);
     }
@@ -154,6 +161,7 @@ export function SchoolAccountDialog({
     const payload = { username, password };
     setBusy(true);
     setCredError('');
+    setCredFault(null);
     try {
       const res = await campusApi('school-credentials-save', payload);
       setCredStatus(res);
@@ -169,6 +177,7 @@ export function SchoolAccountDialog({
       }
     } catch (err) {
       setCredError(err.message);
+      setCredFault(faultOf(err));
     } finally {
       setBusy(false);
     }
@@ -177,12 +186,14 @@ export function SchoolAccountDialog({
   const handleForgetCredentials = async () => {
     setBusy(true);
     setCredError('');
+    setCredFault(null);
     try {
       const res = await campusApi('school-credentials-forget');
       setCredStatus(res);
       setConfirmAction(null);
     } catch (err) {
       setCredError(err.message);
+      setCredFault(faultOf(err));
     } finally {
       setBusy(false);
     }
@@ -203,13 +214,14 @@ export function SchoolAccountDialog({
       await loadCredStatus();
       onAccountChanged?.();
     } catch (err) {
-      setStatusBanner({ tone: 'error', text: err.message });
+      setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
       setBusy(false);
     }
   };
 
   const detailLine = schoolStatus?.message ?? '';
+  const statusFault = faultOf(schoolStatus);
 
   const credNote = credStatus
     ? credStatus.requiresLogout
@@ -263,7 +275,19 @@ export function SchoolAccountDialog({
             {detailLine}
           </div>
         ) : null}
-        {statusBanner ? <MdStatusBanner tone={statusBanner.tone}>{statusBanner.text}</MdStatusBanner> : null}
+        {statusFault && !statusBanner ? (
+          <div className="uc-account-row">
+            <FaultReportButton fault={statusFault} tool="desktop_school_login" onReportFault={onReportFault} />
+          </div>
+        ) : null}
+        {statusBanner ? (
+          <MdStatusBanner
+            tone={statusBanner.tone}
+            action={<FaultReportButton fault={statusBanner.fault ?? (statusBanner.tone === 'error' ? statusFault : null)} tool="desktop_school_login" onReportFault={onReportFault} />}
+          >
+            {statusBanner.text}
+          </MdStatusBanner>
+        ) : null}
 
         {meta.needsMfa ? (
           <MdButton variant="filled" disabled={busy} onClick={() => signIn(true)}>
@@ -295,7 +319,14 @@ export function SchoolAccountDialog({
           {credNote}
         </div>
 
-        {credError ? <MdStatusBanner tone="error">{credError}</MdStatusBanner> : null}
+        {credError ? (
+          <MdStatusBanner
+            tone="error"
+            action={<FaultReportButton fault={credFault} tool="desktop_school_login" onReportFault={onReportFault} />}
+          >
+            {credError}
+          </MdStatusBanner>
+        ) : null}
 
         {showForm ? (
           <form id={formId} method="post" onSubmit={handleSaveCredentials} className="uc-account-fields">

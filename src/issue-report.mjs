@@ -7,6 +7,7 @@
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { approvalFailure } from './approval.mjs';
+import { FAULT_CATEGORIES } from './faults.mjs';
 
 export const REPOSITORY = 'TwinJades/dsh-ustc-campus';
 export const ISSUES_URL = `https://github.com/${REPOSITORY}/issues`;
@@ -22,9 +23,22 @@ const REPORTABLE_TOOLS = new Set([
   'youth_list_activities', 'youth_activity_detail', 'youth_credits_attendance', 'youth_request_enroll', 'youth_request_cancel', 'youth_action_status',
   'bb_list_courses', 'bb_list_assignments', 'bb_inspect_assignment', 'bb_submit_assignment', 'bb_request_submission', 'bb_submission_status',
   'campus_feed_feedback', 'campus_tune_feed_topic', 'campus_custom_feeds', 'campus_save_event',
-  'campus_submit_bb', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action'
+  'campus_submit_bb', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action',
+  'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_notifai', 'desktop_services',
+  'desktop_training_plan', 'desktop_updater', 'desktop_youth', 'desktop_bb_upload', 'desktop_library_booking'
 ]);
-const KINDS = Object.freeze({ timeout: '超时或没有响应', internal: '内部错误' });
+const KINDS = Object.freeze({
+  timeout: { label: '超时或没有响应', title: '超时' },
+  network: { label: '网络或上游异常', title: '网络异常' },
+  upstream: { label: '上游接口或页面异常', title: '上游异常' },
+  browser: { label: '浏览器组件或启动故障', title: '浏览器故障' },
+  parse: { label: '数据解析失败', title: '解析失败' },
+  storage: { label: '本地存储读写失败', title: '存储失败' },
+  update: { label: '插件更新失败', title: '更新失败' },
+  uncertain: { label: '提交后回执无法核实', title: '回执未核实' },
+  degraded: { label: '降级导致缺失请求结果', title: '降级缺失数据' },
+  internal: { label: '内部错误', title: '内部错误' }
+});
 const MODES = Object.freeze({
   automatic: { operation: 'issue_report', prefix: '[问题]' },
   bug: { operation: 'issue_report', prefix: '[问题]' },
@@ -78,12 +92,13 @@ export function scrubText(value) {
 
 function automaticReport({ tool, kind }, env) {
   const runtime = env.versions.electron ? `Electron ${env.versions.electron}（内置 Node ${env.versions.node}）` : `Node ${env.versions.node}`;
+  const meta = KINDS[kind];
   return {
-    title: `[问题] ${tool} ${kind === 'timeout' ? '超时' : '内部错误'}（v${env.version}）`,
+    title: `[问题] ${tool} ${meta.title}（v${env.version}）`,
     body: [
       '### 自动错误报告', '',
       `- 工具：${tool}`,
-      `- 情况：${KINDS[kind]}`,
+      `- 情况：${meta.label}`,
       `- 插件版本：${env.version}`,
       `- 操作系统：${PLATFORMS[env.platform] ?? '其他'}`,
       `- 运行时：${runtime}`,
@@ -102,7 +117,7 @@ export function composeReport(args, env) {
   if (args.mode === 'automatic') {
     if (!only(['tool', 'kind'])) return { ok: false, message: 'automatic 方式只接受 tool 和 kind，不接受标题、正文、参数、报错内容或日志。' };
     if (!REPORTABLE_TOOLS.has(args.tool) || !Object.hasOwn(KINDS, args.kind)) {
-      return { ok: false, message: 'automatic 方式需要本插件的工具名（如 campus_shuttle）和 kind（timeout 或 internal）。' };
+      return { ok: false, message: `automatic 方式需要本插件的工具名（如 campus_shuttle）和 kind（${FAULT_CATEGORIES.join(' / ')}）。` };
     }
     return { ok: true, ...MODES[args.mode], redactions: 0, ...automaticReport(args, env) };
   }
@@ -172,6 +187,25 @@ export function createIssueReporter({ command = 'gh', prefix = [], run = runGh, 
     return { state: 'unknown', message: `GitHub CLI 没有返回可确认的地址，无法确定是否已经发布。${CHECK_LIST}` };
   }
   return {
+    preview(args) {
+      const report = composeReport(args, env);
+      if (!report.ok) return { ok: false, state: 'invalid', message: report.message };
+      return {
+        ok: true,
+        operation: report.operation,
+        title: report.title,
+        body: report.body,
+        previewText: preview(report),
+        draft: withDraft({ title: report.title, body: report.body }).draft,
+        redactions: report.redactions
+      };
+    },
+    async submitConfirmed(args, signal) {
+      const report = composeReport(args, env);
+      if (!report.ok) return { state: 'invalid', message: report.message };
+      if (signal?.aborted) return { state: 'unavailable', message: approvalFailure('unavailable') };
+      return { ...await submit(report, signal), ...(report.redactions ? { redactions: report.redactions } : {}) };
+    },
     async report(args, approve, signal) {
       const report = composeReport(args, env);
       if (!report.ok) return { state: 'invalid', message: report.message };

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { CAMPUS_REPOSITORY_URL, campusApi, safeExternalUrl } from './api.mjs';
+import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl } from './api.mjs';
 import { CopyIcon, GitHubIcon, InfoIcon, RefreshIcon } from './icons.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 import { MdBadge, MdButton, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
 
 const POLL_INTERVAL_MS = 1500;
@@ -14,7 +15,7 @@ function isDisconnectError(err) {
   );
 }
 
-export function PluginInfoDrawer({ onShowSnackbar }) {
+export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const drawerId = useId();
   const triggerRef = useRef(null);
   const drawerRef = useRef(null);
@@ -27,6 +28,7 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorFault, setErrorFault] = useState(null);
 
   const syncPosition = useCallback(() => {
     const el = drawerRef.current;
@@ -131,6 +133,7 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
       if (Date.now() - startedAt >= POLL_TIMEOUT_MS) {
         setApplying(false);
         setErrorMsg('热替换耗时较长，请稍后刷新界面或重启 DSH 确认版本。');
+        setErrorFault({ category: 'update', code: 'hot_reload_timeout', reportable: true });
         return;
       }
       pollTimerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
@@ -141,13 +144,20 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
   const handleCheckUpdate = async () => {
     setChecking(true);
     setErrorMsg('');
+    setErrorFault(null);
     try {
       const next = await campusApi('plugin-check-update', { force: true });
       if (!mountedRef.current) return;
       setCheck(next);
-      if (next?.error) setErrorMsg(next.error);
+      if (next?.error) {
+        setErrorMsg(next.error);
+        setErrorFault(faultOf(next));
+      }
     } catch (err) {
-      if (mountedRef.current) setErrorMsg(err.message);
+      if (mountedRef.current) {
+        setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
+      }
     } finally {
       if (mountedRef.current) setChecking(false);
     }
@@ -157,6 +167,7 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
     const targetVersion = check?.latestVersion;
     setApplying(true);
     setErrorMsg('');
+    setErrorFault(null);
     setJob({
       state: 'replacing',
       fromVersion: info?.version ?? check?.currentVersion ?? '',
@@ -185,6 +196,7 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
       } else {
         setApplying(false);
         setErrorMsg(err.message);
+        setErrorFault(faultOf(err));
       }
     }
   };
@@ -202,6 +214,8 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
   const releaseHref = safeExternalUrl(check?.releaseUrl ?? info?.releasesUrl ?? `${CAMPUS_REPOSITORY_URL}/releases`);
   const versionText = info?.version ?? check?.currentVersion;
   const hasUpdate = Boolean(check?.hasUpdate && check?.latestVersion);
+  const checkFault = faultOf(check);
+  const jobFault = faultOf(job);
 
   return (
     <div className="uc-info-trigger-wrap">
@@ -259,7 +273,23 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
           </div>
         ) : null}
 
-        {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}
+        {errorMsg ? (
+          <MdStatusBanner
+            tone="error"
+            action={<FaultReportButton fault={errorFault ?? checkFault ?? jobFault} tool="desktop_updater" onReportFault={onReportFault} />}
+          >
+            {errorMsg}
+          </MdStatusBanner>
+        ) : null}
+
+        {!errorMsg && check?.error && checkFault ? (
+          <MdStatusBanner
+            tone="error"
+            action={<FaultReportButton fault={checkFault} tool="desktop_updater" onReportFault={onReportFault} />}
+          >
+            {check.error}
+          </MdStatusBanner>
+        ) : null}
 
         {job ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -278,7 +308,12 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
             ) : null}
             {job.state === 'fallback_manual' ? (
               <div className="uc-surface-card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <MdStatusBanner tone="warning">{job.message}</MdStatusBanner>
+                <MdStatusBanner
+                  tone="warning"
+                  action={<FaultReportButton fault={jobFault} tool="desktop_updater" onReportFault={onReportFault} />}
+                >
+                  {job.message}
+                </MdStatusBanner>
                 {job.localTgzPath ? (
                   <>
                     <code style={{ fontSize: 'var(--md-sys-typescale-body-small-size)', overflowWrap: 'anywhere' }}>
@@ -300,7 +335,12 @@ export function PluginInfoDrawer({ onShowSnackbar }) {
               </div>
             ) : null}
             {job.state === 'failed' ? (
-              <MdStatusBanner tone="error">{job.message}</MdStatusBanner>
+              <MdStatusBanner
+                tone="error"
+                action={<FaultReportButton fault={jobFault} tool="desktop_updater" onReportFault={onReportFault} />}
+              >
+                {job.message}
+              </MdStatusBanner>
             ) : null}
           </div>
         ) : null}
