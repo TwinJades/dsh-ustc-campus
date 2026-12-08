@@ -80,8 +80,8 @@ export function IssueReportDialog({ open, target, onClose, onShowSnackbar }) {
       if (res?.state === 'posted') {
         onShowSnackbar?.({ message: '已发送问题报告到 GitHub' });
       }
-    } catch (err) {
-      setErrorMsg(err?.message || '提交问题报告失败，请稍后重试。');
+    } catch {
+      setResult({ state: 'unknown', message: '未收到发送结果。请先到 GitHub Issues 确认是否已经发布，不要重复发送。' });
     } finally {
       setSubmitting(false);
     }

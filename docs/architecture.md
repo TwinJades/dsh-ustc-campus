@@ -69,7 +69,7 @@
 | 西区／高新图书馆 | 西区 [library-spaces.mjs](../src/library-spaces.mjs) 查空间，[library-booking.mjs](../src/library-booking.mjs) 管预约；高新 [hs-library.mjs](../src/hs-library.mjs) 管查询、预约与取消 | `library-spaces.test.mjs`、`library-booking.test.mjs`、`hs-library.test.mjs`；预约同步加 `owner-cache.test.mjs` |
 | 资讯、推荐、订阅 | [feed.mjs](../src/feed.mjs) 抓取公开源，[recommender.mjs](../src/recommender.mjs) 与 [ranking-v2.mjs](../src/ranking-v2.mjs)、[ranking-profile.mjs](../src/ranking-profile.mjs) 排序并维护画像，[custom-feeds.mjs](../src/custom-feeds.mjs) 管自定义源，[state.mjs](../src/state.mjs) 合并查询和保存反馈 | `public.test.mjs`、`extra-feeds.test.mjs`、`recommender.test.mjs`、`campus-identity.test.mjs`、`custom-feeds.test.mjs`、`state.test.mjs` |
 | NotifAI 公开通知 | [notifai.mjs](../src/notifai.mjs) 存本机 SQLite、搜索与转换待办；[notifai-upstream.mjs](../src/notifai-upstream.mjs) 只读取公开接口；`campus_public_search(scope: 'notifai')` 走既有 IPC，不复用旧资讯源 | `notifai.test.mjs`、`mcp.test.mjs`、`owner-cache.test.mjs` |
-| 插件版本与更新 | [updater.mjs](../src/updater.mjs) 查询 GitHub Release、下载并核验包，先经 `beforeReplace` 关闭学校浏览器上下文，再交宿主安装 | `updater.test.mjs`、`owner-cache.test.mjs` |
+| 插件版本与更新 | [updater.mjs](../src/updater.mjs) 查询 GitHub Release、下载并核验包，再交宿主安装。只在宿主支持热替换（HMR）时：先把 `replacing` 写入磁盘，再调用 `beforeReplace`（Host 传入 `school.prepareReplacement`）确认学校浏览器已释放并取得恢复函数，然后才移除旧版。准备被拒绝或 6 秒内没有答复时保留旧版并转为手动安装；旧版未被卸载的收尾（移除被拒、安装失败后恢复旧版、等重启生效）会调用恢复函数让旧版继续可用，已卸载的旧版不恢复；迟到的答复只用来恢复旧版，不再继续替换 | `updater.test.mjs`、`owner-cache.test.mjs` |
 | 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
 | 校园班车 | [campus-transit.mjs](../src/campus-transit.mjs) 解析时刻表、节假日与换乘 | `campus-transit.test.mjs`；工具输出变化加 `mcp.test.mjs` |
 

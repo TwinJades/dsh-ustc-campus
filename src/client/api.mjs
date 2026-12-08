@@ -198,6 +198,7 @@ async function requestCampusJson(init, emptyLabel, shapeLabel) {
   }
   if (!response.ok) {
     const err = new Error(result.error ?? `HTTP ${response.status}`);
+    if (typeof result.code === 'string') err.code = result.code;
     const f = faultOf(result);
     if (f) {
       err.fault = f;

@@ -88,7 +88,7 @@ export function apply(ctx) {
     mutateItem: campus.mutateItem,
     findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
   });
-  const updater = createUpdater({ ctx, dir, beforeReplace: () => school.close() });
+  const updater = createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
   const reporter = createIssueReporter();
   const localOps = new Map([
     ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
@@ -499,7 +499,12 @@ export function apply(ctx) {
         const value = await dispatchOwner(body.op, body.data ?? {});
         return Response.json({ value }, { headers });
       } catch (error) {
-        if (error instanceof CampusInputError || error instanceof BbError || error instanceof BbTodoError || error instanceof GradesError || error instanceof ExamsError) return Response.json({ error: error.message }, { status: 400, headers });
+        if (error instanceof GradesError || error instanceof ExamsError) {
+          return error.fault
+            ? Response.json({ error: error.message, fault: error.fault }, { status: 502, headers })
+            : Response.json({ error: error.message, code: error.code }, { status: 400, headers });
+        }
+        if (error instanceof CampusInputError || error instanceof BbTodoError || (error instanceof BbError && !classifyError(error))) return Response.json({ error: error.message }, { status: 400, headers });
         if (['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(error?.code)) {
           return Response.json({ error: error.message, code: error.code }, { status: 409, headers });
         }

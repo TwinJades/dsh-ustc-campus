@@ -284,6 +284,33 @@ test('Blackboard todos complete locally across restart and deadline changes, and
   assert.equal(existsSync(todoFile), false);
 });
 
+test('作业同步故障保留课表、提示上报且成功后清除提示', async t => {
+  const { dir } = setup(t);
+  const failure = { category: 'upstream', code: 'bb_agenda_unavailable', reportable: true };
+  let available = false;
+  const personal = createAccountData({ dir,
+    school: {
+      status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+      semesterAgenda: async () => schedule,
+      sliceAgenda: snapshot => ({ ...snapshot, entries: snapshot.entries.slice(0, 1) })
+    },
+    youth: { read: async () => empty },
+    bb: { agenda: async () => available
+      ? { state: 'empty', complete: true, term: '2026FA', entries: [] }
+      : { state: 'unavailable', complete: false, entries: [], fault: failure } },
+    createExams: () => ({ snapshot: async () => empty })
+  });
+  t.after(() => personal.close());
+  const firstSync = await personal.agenda({ ...week(first), refresh: true });
+  assert.deepEqual(firstSync.schoolEntries.map(row => row.title), ['First course']);
+  assert.equal(firstSync.assignments.complete, false);
+  assert.deepEqual(firstSync.fault, failure);
+  available = true;
+  const secondSync = await personal.agenda({ ...week(first), refresh: true });
+  assert.equal(secondSync.assignments.complete, true);
+  assert.equal(secondSync.fault, undefined);
+});
+
 test('stale slices return during coalesced network reads; manual refresh joins; logout fences all completions', { timeout: 4000 }, async t => {
   const { dir, file } = setup(t);
   let now = Date.now();

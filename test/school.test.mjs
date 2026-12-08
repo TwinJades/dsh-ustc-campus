@@ -2264,3 +2264,266 @@ test('withSchoolContext waits briefly for in-flight auto login while failing fas
     assert.ok(Date.now() - started < 500);
   }
 });
+
+const AUTO_WAIT_MS = 2_000;
+
+/** A saved owner whose profile has expired: one check of the profile, then a reconnect on `cas`. */
+function reconnectScenario(t, { cas, headed = null, onCheck = null } = {}) {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: null, scheduleAvailable: null,
+    checkedAt: 4_000_000, connectedAt: 4_000_000, reason: null, credentialPause: false, autoFor: null
+  }));
+  let clock = 5_000_000;
+  const loginContext = fakeContext({ page: cas, request: mockRequest() });
+  const launcher = makeLauncher({
+    context: index => {
+      if (index === 1) return loginContext;
+      if (index >= 2) return headed;
+      onCheck?.();
+      return expiredContext();
+    }
+  });
+  const school = createSchool({
+    dir, launcher, now: () => clock, pollIntervalMs: 1, loginTimeoutMs: 10_000, autoLoginWaitMs: AUTO_WAIT_MS,
+    vault: fakeVault({ username: 'PB000021', password: 'reconnect-password' })
+  });
+  t.after(() => school.close());
+  return { school, launcher, spend: (ms) => { clock += ms; } };
+}
+
+test('withSchoolContext spends one wait budget on the reconnect that the saved-profile check starts', { timeout: 4000 }, async t => {
+  // The reconnect finishes inside the budget: the operation runs on the restored session.
+  {
+    const cas = fakeCasPage();
+    const { school, launcher } = reconnectScenario(t, { cas });
+    const reading = school.withSchoolContext(() => 'read-after-reconnect');
+    await waitFor(() => school.status().reason === 'auto', 'the expiry check did not start a reconnect');
+    cas.advance(INFO_URL);
+    assert.equal(await reading, 'read-after-reconnect');
+    assert.equal(launcher.launches.length, 2, 'one check of the saved profile, one reconnect');
+    assert.equal(cas.clicks, 1);
+  }
+
+  // The check and the reconnect share the budget taken when the operation was called.
+  {
+    const cas = fakeCasPage();
+    const { school, spend } = reconnectScenario(t, { cas, onCheck: () => spend(AUTO_WAIT_MS / 2) });
+    const rejected = assert.rejects(
+      school.withSchoolContext(() => assert.fail('no operation while the reconnect is pending')),
+      { code: 'SCHOOL_LOGIN_PENDING' }
+    );
+    await waitFor(() => school.status().reason === 'auto', 'the expiry check did not start a reconnect');
+    spend(AUTO_WAIT_MS / 2);
+    await rejected;
+  }
+});
+
+test('a reconnect that turns into MFA ends the wait at once with the verification request', { timeout: 4000 }, async t => {
+  const cas = fakeCasPage({ afterSubmit: async () => cas.setBody('请输入验证码') });
+  const headed = fakeContext({ page: fakeCasPage() });
+  const { school } = reconnectScenario(t, { cas, headed });
+
+  await assert.rejects(
+    school.withSchoolContext(() => assert.fail('no operation while MFA is pending')),
+    { code: 'SCHOOL_MFA_REQUIRED' }
+  );
+  assert.equal(headed.closed, false, 'the verification window stays open for the person');
+  assert.equal(cas.clicks, 1);
+});
+
+test('withSchoolContext waits for a sign-in with saved credentials that is still starting', { timeout: 4000 }, async t => {
+  {
+    const dir = tempDir(t);
+    const gate = Promise.withResolvers();
+    const submitted = Promise.withResolvers();
+    const cas = fakeCasPage({ afterSubmit: async page => { await submitted.promise; page.advance(INFO_URL); } });
+    const context = fakeContext({ page: cas, request: mockRequest() });
+    const launcher = makeLauncher({ context: () => context });
+    let starting = false;
+    const school = createSchool({
+      dir, vault: fakeVault({ username: 'PB000022', password: 'sign-in-password' }),
+      pollIntervalMs: 1, loginTimeoutMs: 10_000, autoLoginWaitMs: 500,
+      launcher: async (profileDir, options) => { starting = true; await gate.promise; return launcher(profileDir, options); }
+    });
+    t.after(() => school.close());
+    const login = school.login({ manual: false });
+
+    const reading = school.withSchoolContext(() => 'read-after-sign-in');
+    await waitFor(() => starting, 'the sign-in did not reach its launch');
+    gate.resolve();
+    assert.equal((await login).state, 'pending');
+    await waitFor(() => cas.clicks === 1, 'the sign-in did not submit the login form');
+    submitted.resolve();
+    assert.equal(await reading, 'read-after-sign-in');
+    assert.equal(cas.clicks, 1);
+  }
+
+  // A window for the person is never waited for, not even while it is still opening.
+  {
+    const dir = tempDir(t);
+    const gate = Promise.withResolvers();
+    const launcher = makeLauncher({ context: () => fakeContext() });
+    const school = createSchool({
+      dir, autoLoginWaitMs: 60_000,
+      launcher: async (profileDir, options) => { await gate.promise; return launcher(profileDir, options); }
+    });
+    t.after(() => school.close());
+    void school.login({ manual: true });
+    const started = Date.now();
+    await assert.rejects(
+      school.withSchoolContext(() => assert.fail('no operation while a sign-in window opens')),
+      { code: 'SCHOOL_LOGIN_PENDING' }
+    );
+    assert.ok(Date.now() - started < 1_000);
+    gate.resolve();
+  }
+});
+
+async function connectedSchool(t) {
+  const dir = tempDir(t);
+  const first = fakeContext({ request: mockRequest() });
+  const launcher = makeLauncher({ context: index => (index === 0 ? first : fakeContext({ request: mockRequest() })) });
+  const school = createSchool({ dir, launcher, pollIntervalMs: 1 });
+  t.after(() => school.close());
+  assert.equal((await school.summary()).state, 'connected');
+  return { dir, school, launcher, first };
+}
+
+test('prepareReplacement refuses while a launch, a sign-in window or an operation is in flight', { timeout: 4000 }, async t => {
+  // A launch that has not produced its context yet.
+  {
+    const dir = tempDir(t);
+    const gate = Promise.withResolvers();
+    const launcher = makeLauncher({ context: () => fakeContext() });
+    let starting = false;
+    const school = createSchool({
+      dir, launcher: async (profileDir, options) => { starting = true; await gate.promise; return launcher(profileDir, options); }
+    });
+    t.after(() => school.close());
+    const checking = school.summary();
+    await waitFor(() => starting, 'the check did not reach its launch');
+    assert.throws(() => school.prepareReplacement(), { code: 'SCHOOL_BUSY' });
+    gate.resolve();
+    await checking;
+    assert.equal(launcher.launches.length, 1, 'the launch in flight is neither cancelled nor repeated');
+  }
+
+  // A Blackboard write in progress is neither interrupted nor replayed.
+  {
+    const release = Promise.withResolvers();
+    let writes = 0;
+    const { school, first } = await connectedSchool(t);
+    const writing = school.withSchoolContext(async () => {
+      writes += 1;
+      await release.promise;
+      return 'written';
+    }, { blackboard: true, recover: false });
+    await waitFor(() => writes === 1, 'the write did not start');
+    assert.throws(() => school.prepareReplacement(), { code: 'SCHOOL_BUSY' });
+    assert.equal(first.closed, false, 'the write keeps its session');
+    release.resolve();
+    assert.equal(await writing, 'written');
+    assert.equal(writes, 1);
+  }
+
+  // A sign-in window that waits for the person.
+  {
+    const dir = tempDir(t);
+    const page = fakePage();
+    const first = fakeContext({ page });
+    const school = createSchool({ dir, launcher: makeLauncher({ context: () => first }), pollIntervalMs: 1 });
+    t.after(() => school.close());
+    assert.equal((await school.login({ manual: true })).state, 'pending');
+    assert.throws(() => school.prepareReplacement(), { code: 'SCHOOL_BUSY' });
+    assert.equal(first.closed, false, 'the sign-in window stays open');
+  }
+});
+
+test('prepareReplacement releases the profile for the next copy and makes this copy usable again', { timeout: 4000 }, async t => {
+  const { dir, school, launcher, first } = await connectedSchool(t);
+  const statusBefore = readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8');
+
+  const resume = await school.prepareReplacement();
+  assert.equal(typeof resume, 'function');
+  assert.equal(first.closed, true, 'the profile is released before the hand-over resolves');
+  assert.equal(school.isLive(), false);
+  assert.equal((await school.summary()).state, 'unavailable', 'the yielded copy opens no browser');
+  assert.equal(launcher.launches.length, 1);
+  assert.equal(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'), statusBefore, 'the yielded copy leaves the shared status alone');
+
+  const next = createSchool({ dir, launcher, pollIntervalMs: 1 });
+  assert.equal((await next.summary()).state, 'connected', 'the next copy opens the released profile');
+  await next.close();
+
+  resume();
+  resume();
+  assert.equal((await school.summary()).state, 'connected');
+  assert.equal(school.isLive(), true);
+  assert.equal(launcher.launches.length, 3);
+  assert.equal(launcher.contexts[2].closed, false);
+});
+
+test('an unconfirmed close hands over nothing and this copy stays usable', { timeout: 4000 }, async t => {
+  const { dir, school, launcher, first } = await connectedSchool(t);
+  const normalClose = first.close;
+  first.close = async () => { throw new Error('browser process did not exit'); };
+  await assert.rejects(school.prepareReplacement(), { code: 'SCHOOL_BROWSER_RELEASE_FAILED' });
+  assert.equal(await school.withSchoolContext(context => context), first);
+  assert.equal(launcher.launches.length, 1);
+  first.close = normalClose;
+
+  const closed = createSchool({ dir, launcher });
+  await closed.close();
+  const resume = await closed.prepareReplacement();
+  assert.equal(typeof resume, 'function');
+  assert.equal(resume(), undefined);
+});
+
+test('close waits for a hand-over that is still releasing the profile', { timeout: 4000 }, async t => {
+  const { school, first } = await connectedSchool(t);
+  const release = Promise.withResolvers();
+  const actualClose = first.close.bind(first);
+  first.close = async () => { await release.promise; await actualClose(); };
+  const releasing = school.prepareReplacement();
+  let closed = false;
+  const closing = school.close().then(() => { closed = true; });
+  await sleep(10);
+  assert.equal(closed, false);
+  release.resolve();
+  const resume = await releasing;
+  assert.equal(typeof resume, 'function');
+  await closing;
+  resume();
+  assert.equal((await school.summary()).reason, 'closed');
+});
+
+test('logout waits for a hand-over to end so its pause is not lost', { timeout: 4000 }, async t => {
+  const { dir, school } = await connectedSchool(t);
+  const resume = await school.prepareReplacement();
+  let settled = false;
+  const out = school.logout().then((result) => { settled = true; return result; });
+  await sleep(20);
+  assert.equal(settled, false);
+  resume();
+  assert.equal((await out).state, 'signed_out');
+  assert.equal(JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8')).credentialPause, true);
+});
+
+test('an unavailable agenda carries the fault of its cause, an invalid range carries none', async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  const school = createSchool({
+    dir, pollIntervalMs: 1,
+    launcher: makeLauncher({ context: () => fakeContext({ request: { get: async () => { throw new Error('offline'); } } }) })
+  });
+  t.after(() => school.close());
+  const range = { from: '2026-09-07', through: '2026-09-13' };
+  const offline = await school.agenda(range);
+  assert.equal(offline.state, 'unavailable');
+  assert.equal(offline.reason, 'network');
+  assert.deepEqual(offline.fault, { category: 'network', code: 'school_network', reportable: true });
+  assert.equal('fault' in await school.agenda({ from: '2026-09-13', through: '2026-09-07' }), false);
+});

@@ -58,7 +58,7 @@ const pax = (records, type = 'x') => {
  * `tag` answers the request for `releases/latest`, `asset` the request for a package.
  * An answer is `{ status, location, body }`, a `Response`, or a function throwing.
  */
-function setup(t, { manager, bytes, hmr, latest = 'v9.9.9', tag, asset, spec, fetch: custom, timeouts } = {}) {
+function setup(t, { manager, bytes, hmr, latest = 'v9.9.9', tag, asset, spec, fetch: custom, timeouts, beforeReplace } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'updater-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'ustc-campus'); mkdirSync(dir);
@@ -75,8 +75,8 @@ function setup(t, { manager, bytes, hmr, latest = 'v9.9.9', tag, asset, spec, fe
     return answer instanceof Response ? answer : new Response(answer.body ?? null, { status: answer.status, headers: answer.location ? { location: answer.location } : {} });
   });
   const ctx = { profileContext: { dir: profile }, get: name => name === 'hmr' ? hmr : name === 'pluginManager' ? manager : undefined };
-  const updater = createUpdater({ ctx, dir, fetch, manifest, now: () => time, pause: async () => {}, ...(timeouts ? { timeouts } : {}) });
-  return { root, dir, profile, updater, requests, advance: ms => { time += ms; } };
+  const updater = createUpdater({ ctx, dir, fetch, manifest, now: () => time, pause: async () => {}, beforeReplace, ...(timeouts ? { timeouts } : {}) });
+  return { root, dir, profile, updater, requests, ctx, advance: ms => { time += ms; } };
 }
 
 /**
@@ -483,14 +483,16 @@ test('HMR removes a new package that failed to activate, then restores the previ
 });
 
 test('HMR leaves the old plugin in place when replacing state cannot be written', async t => {
+  let prepared = 0;
   const fake = host();
-  const { dir, updater } = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9') });
+  const { dir, updater } = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), beforeReplace: async () => { prepared += 1; return () => {}; } });
   mkdirSync(join(dir, 'updates', 'last-update.json'), { recursive: true });
   const result = await updater.applyUpdate({ targetVersion: '9.9.9' });
   assert.equal(result.state, 'fallback_manual');
   assert.match(result.message, /旧版未动/);
   assert.ok(existsSync(result.localTgzPath));
   assert.deepEqual(fake.log, []);
+  assert.equal(prepared, 0, 'the school browser is not released when nothing will be removed');
 });
 
 test('startup cleanup removes only owned stale downloads and retains the installed and manual artifacts', t => {
@@ -505,66 +507,47 @@ test('startup cleanup removes only owned stale downloads and retains the install
   assert.deepEqual(readdirSync(updates).sort(), [current, manual, live, unrelated, 'last-update.json'].sort());
 });
 
-test('updater awaits beforeReplace before removing/installing and attaches update fault metadata on errors', async t => {
+/** A promise settled by hand, standing in for a hook that answers later than the updater waits. */
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const MANUAL_MESSAGE = '请复制下方路径到「插件 → 添加插件」中粘贴安装。';
+
+test('updater awaits beforeReplace after recording replacing and resumes a copy the host did not unload', async t => {
   const order = [];
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-campus-upd-before-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const profile = join(dir, 'profile');
-  mkdirSync(profile, { recursive: true });
-  writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': `github:TwinJades/dsh-ustc-campus#v${CURRENT}` } }));
-
-  const fake = host({ source: `github:TwinJades/dsh-ustc-campus#v${CURRENT}` });
-  const wrappedManager = {
-    ...fake.manager,
-    async removeBundle() {
-      order.push('remove');
-      return fake.manager.removeBundle();
-    },
-    async installBundle(spec, options) {
+  let dir, resumed = 0;
+  // The removal is deferred and the new version fails to load, so this copy keeps running throughout.
+  const fake = host({ source: `github:TwinJades/dsh-ustc-campus#v${CURRENT}`,
+    remove: () => { order.push('remove'); return { stage: 'remove', application: 'restart-required' }; },
+    install: (spec, options) => {
       order.push('install');
-      return fake.manager.installBundle(spec, options);
-    }
-  };
-  const bytes = tgz('9.9.9');
-  const fetch = async (url, options = {}) => {
-    if (url === LATEST) {
-      return new Response(null, { status: 302, headers: { location: `${TAG_URL}v9.9.9` } });
-    }
-    if (options.method === 'HEAD') {
-      return new Response(null, { status: 200 });
-    }
-    return new Response(bytes, { status: 200 });
-  };
-  const ctx = {
-    profileContext: { dir: profile },
-    get: name => (name === 'hmr' ? true : name === 'pluginManager' ? wrappedManager : undefined)
-  };
-  const updater = createUpdater({
-    ctx,
-    dir: join(dir, 'state'),
-    fetch,
-    manifest,
-    beforeReplace: async () => {
+      if (options.expected.version === CURRENT) return applied(CURRENT, { application: 'restart-required' });
+      fake.installed.version = '9.9.9';
+      fake.installed.source = spec;
+      return { ...failure('load failed'), stage: 'enable', changed: true };
+    } });
+  const kit = setup(t, { hmr: true, bytes: tgz('9.9.9'), manager: fake.manager, spec: `github:TwinJades/dsh-ustc-campus#v${CURRENT}`,
+    beforeReplace: () => {
       order.push('beforeReplace-start');
-      await new Promise((r) => setTimeout(r, 20));
-      order.push('beforeReplace-done');
-    }
-  });
-  const okRes = await updater.applyUpdate({ targetVersion: '9.9.9' });
-  assert.equal(okRes.state, 'updated_hot');
-  assert.equal(okRes.fault, undefined);
-  assert.deepEqual(order, ['beforeReplace-start', 'beforeReplace-done', 'remove', 'install']);
+      // What follows may unload this copy, so the job on disk already says so.
+      assert.equal(JSON.parse(readFileSync(join(dir, 'updates', 'last-update.json'), 'utf8')).state, 'replacing');
+      return new Promise(ok => { setTimeout(() => { order.push('beforeReplace-done'); ok(() => { resumed += 1; }); }, 20); });
+    } });
+  dir = kit.dir;
+  const result = await kit.updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(result.state, 'fallback_manual');
+  assert.match(result.message, /已恢复旧版/);
+  assert.equal(result.fault.code, 'update_install_failed');
+  assert.deepEqual(order, ['beforeReplace-start', 'beforeReplace-done', 'remove', 'install', 'remove', 'install']);
+  assert.equal(resumed, 1);
+  assert.equal(fake.installed.version, CURRENT);
 
-  // Check error & failed/fallback_manual jobs attach sanitized update faults
+  // A failed download attaches the sanitized update fault; so does an unrecovered HMR replacement.
   const failDir = mkdtempSync(join(tmpdir(), 'dsh-campus-upd-fault-'));
   t.after(() => rmSync(failDir, { recursive: true, force: true }));
-  const failUpdater = createUpdater({
-    ctx,
-    dir: failDir,
-    manifest,
-    fetch: async () => { throw new Error('offline'); },
-    pause: async () => {}
-  });
+  const failUpdater = createUpdater({ ...kit.ctx, dir: failDir, manifest, fetch: async () => { throw new Error('offline'); }, pause: async () => {} });
   const checkErr = await failUpdater.checkUpdate({ force: true });
   assert.ok(checkErr.error);
   assert.deepEqual(checkErr.fault, { category: 'update', code: 'update_check_failed', reportable: true });
@@ -578,4 +561,84 @@ test('updater awaits beforeReplace before removing/installing and attaches updat
   const fallbackRes = await hmFail.updater.applyUpdate({ targetVersion: '9.9.9' });
   assert.equal(fallbackRes.state, 'fallback_manual');
   assert.deepEqual(fallbackRes.fault, { category: 'update', code: 'update_unrecovered', reportable: true });
+});
+
+test('a hot replacement does not resume the copy the host unloaded', async t => {
+  const order = [];
+  const fake = host();
+  const { updater } = setup(t, { hmr: true, bytes: tgz('9.9.9'), manager: fake.manager, beforeReplace: async () => () => { order.push('resume'); } });
+  assert.equal((await updater.applyUpdate({ targetVersion: '9.9.9' })).state, 'updated_hot');
+  assert.deepEqual(fake.log.map(row => row.op), ['remove', 'install']);
+  assert.deepEqual(order, []);
+});
+
+test('a refused preparation keeps the old plugin and falls back to a manual install', async t => {
+  for (const refuse of [() => { throw new Error('学校账号正在登录'); }, async () => { throw new Error('学校账号正在查询'); }]) {
+    const fake = host();
+    const { updater } = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), beforeReplace: refuse });
+    const result = await updater.applyUpdate({ targetVersion: '9.9.9' });
+    assert.equal(result.state, 'fallback_manual');
+    assert.equal(result.copyHint, result.localTgzPath);
+    assert.match(result.message, /已保留旧版：学校账号正在.*请等登录或查询结束后重试。/);
+    assert.ok(result.message.endsWith(MANUAL_MESSAGE));
+    assert.deepEqual(result.fault, { category: 'update', code: 'update_release_failed', reportable: true });
+    assert.deepEqual(fake.log, []);
+    assert.equal(fake.installed.version, CURRENT);
+  }
+});
+
+test('a preparation that does not answer in time is not waited for, and its late answer is released', async t => {
+  const fake = host();
+  const answer = deferred();
+  let resumed = 0;
+  const limits = { prepare: 40 };
+  const kit = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), timeouts: limits, beforeReplace: () => answer.promise });
+  const result = await kit.updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(result.state, 'fallback_manual');
+  assert.ok(result.message.startsWith('未能确认学校浏览器已关闭'), 'the reason is named first');
+  assert.ok(result.message.endsWith(MANUAL_MESSAGE), 'and the manual way out follows it');
+  assert.deepEqual(result.fault, { category: 'update', code: 'update_release_timeout', reportable: true });
+  assert.deepEqual(fake.log, []);
+  assert.equal(fake.installed.version, CURRENT);
+  assert.equal(resumed, 0);
+
+  // The hook answers after the update gave up: nothing is replaced, but the copy it kept waiting is resumed.
+  answer.resolve(() => { resumed += 1; });
+  await new Promise(ok => setTimeout(ok, 20));
+  assert.equal(resumed, 1);
+  assert.deepEqual(fake.log, []);
+
+  // A late refusal, or a hook that never answers, leaves the old plugin in place too.
+  const lateRefusal = deferred();
+  const refusing = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), timeouts: limits, beforeReplace: () => lateRefusal.promise });
+  assert.equal((await refusing.updater.applyUpdate({ targetVersion: '9.9.9' })).fault.code, 'update_release_timeout');
+  lateRefusal.reject(new Error('too late'));
+  const silent = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), timeouts: limits, beforeReplace: () => new Promise(() => {}) });
+  assert.equal((await silent.updater.applyUpdate({ targetVersion: '9.9.9' })).fault.code, 'update_release_timeout');
+  await new Promise(ok => setTimeout(ok, 20));
+  assert.deepEqual(fake.log, []);
+  assert.equal(fake.installed.version, CURRENT);
+  assert.equal(kit.updater.info().updateJob.state, 'fallback_manual');
+});
+
+test('without HMR the school browser is not released and the new version waits for a restart', async t => {
+  let prepared = 0;
+  const fake = host({ install: () => applied('9.9.9', { application: 'restart-required' }) });
+  const { updater } = setup(t, { manager: fake.manager, bytes: tgz('9.9.9'), beforeReplace: async () => { prepared += 1; return () => {}; } });
+  assert.equal((await updater.applyUpdate({ targetVersion: '9.9.9' })).state, 'restart_required');
+  assert.equal(prepared, 0);
+  assert.deepEqual(fake.log.map(row => row.op), ['install']);
+});
+
+test('a refused removal leaves the old plugin running and resumes it', async t => {
+  let resumed = 0;
+  const fake = host({ remove: () => failure('profile is busy') });
+  const { updater } = setup(t, { hmr: true, manager: fake.manager, bytes: tgz('9.9.9'), beforeReplace: async () => () => { resumed += 1; } });
+  const result = await updater.applyUpdate({ targetVersion: '9.9.9' });
+  assert.equal(result.state, 'fallback_manual');
+  assert.match(result.message, /已保留旧版/);
+  assert.deepEqual(fake.log.map(row => row.op), ['remove']);
+  assert.equal(fake.installed.version, CURRENT);
+  assert.equal(resumed, 1);
+  assert.equal(updater.info().updateJob.state, 'fallback_manual');
 });

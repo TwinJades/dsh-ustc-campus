@@ -32,6 +32,7 @@
  * checked against the signed-in official page before claiming production
  * verification.
  */
+import { classifyError } from './faults.mjs';
 
 import { load } from 'cheerio';
 import { localMidnight } from './calendar.mjs';
@@ -72,6 +73,7 @@ export class ExamsError extends Error {
     super(message);
     this.name = 'ExamsError';
     this.code = code;
+    this.fault = classifyError({ code }, 'upstream');
   }
 }
 
@@ -543,6 +545,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
       });
     } catch (error) {
       if (error instanceof ExamsError) throw error;
+      if (error?.code === 'SCHOOL_LOGIN_PENDING' || error?.code === 'SCHOOL_MFA_REQUIRED') throw error;
       const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
       if (error?.notConnected === true
         || code === 'school_not_connected'
@@ -602,7 +605,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
     return cache ? cache.refresh('exams', load, {
       maxAge: 2 * 60 * 60_000,
       force,
-      backoff: error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED'].includes(error?.code)
+      backoff: error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED'].includes(error?.code)
     }) : load();
   }
 

@@ -824,6 +824,11 @@ export function AgendaView({
           {errorMsg}
         </MdStatusBanner>
       ) : null}
+      {!errorMsg && faultOf(agenda) ? (
+        <MdStatusBanner tone="warning" action={<FaultReportButton fault={faultOf(agenda)} tool="desktop_agenda" onReportFault={onReportFault} />}>
+          部分日程未能同步，已显示可用记录。
+        </MdStatusBanner>
+      ) : null}
       {schoolAlert ? (
         <MdStatusBanner
           tone={schoolAlert.tone}

@@ -31,6 +31,9 @@ const NON_REPORTABLE_ERROR_CODES = new Set([
   'authentication_required',
   'not_connected',
   'invalid',
+  'invalid_input',
+  'access_denied',
+  'forbidden',
   'cancelled',
   'declined',
   'blocked',
@@ -114,9 +117,10 @@ export function classifyError(error, fallbackCategory = 'internal') {
   const reason = String(error?.reason ?? '');
   const msg = String(error?.message ?? '');
 
-  if (code === 'IPC_TIMEOUT' || code === 'timeout' || code === 'ETIMEDOUT' || error?.name === 'AbortError') {
+  if (code === 'IPC_TIMEOUT' || code === 'timeout' || code === 'ETIMEDOUT' || error?.name === 'TimeoutError') {
     return makeFault('timeout', 'request_timeout');
   }
+  if (error?.name === 'AbortError') return null;
   if (
     ['browser_module_failed', 'browser_profile_locked', 'browser_launch_failed', 'browser_page_unavailable'].includes(reason)
   ) {
@@ -126,12 +130,13 @@ export function classifyError(error, fallbackCategory = 'internal') {
     return makeFault('browser', 'browser_launch_failed');
   }
   if (
-    reason === 'network'
+    reason === 'network' || code === 'network'
     || ['ECONNRESET', 'ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)
     || /fetch failed|networkerror|socket hang up/i.test(msg)
   ) {
     return makeFault('network', 'network_error');
   }
+  if (code === 'incompatible' || code === 'too_large') return makeFault('parse', code);
   if (code === 'upstream_error' || ['incompatible', 'origin', 'date_mapping', 'upstream'].includes(reason)) {
     return makeFault('upstream', CODE_RE.test(reason) ? reason : 'upstream_error');
   }

@@ -5,6 +5,7 @@ import { enrollmentFromSummary, localTime, YOUTH_SERVICE } from './youth.mjs';
 import { DAY } from './calendar.mjs';
 import { BbTodoError, createBbTodos } from './bb-todos.mjs';
 import { submittedEpoch, termCodeFromLabel } from './bb.mjs';
+import { classifyError } from './faults.mjs';
 import {
   aggregateCampusZones, CAMPUS_ZONES, normalizeCampusZone, normalizeIdentityFields, normalizePlanSummary, youthGapModules
 } from './campus-identity.mjs';
@@ -212,8 +213,11 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     });
   }
 
-  const refreshExams = force => exams.snapshot({ force }).catch(error => ({ ...EMPTY,
-    state: ['not_connected', 'authentication_required'].includes(error?.code) ? 'not_connected' : 'unavailable' }));
+  const refreshExams = force => exams.snapshot({ force }).catch(error => {
+    const fault = classifyError(error);
+    const pending = ['SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED'].includes(error?.code);
+    return { ...EMPTY, state: pending ? 'pending' : fault ? 'unavailable' : 'not_connected', ...(fault ? { fault } : {}) };
+  });
   const refreshYouth = force => cache.refresh('enrolled', async () => {
     const owner = epoch;
     const previousKey = school.feedAccountKey?.();
@@ -237,12 +241,13 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
         const code = error?.code;
         const pending = ['SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED', 'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED'].includes(code);
         const disconnected = ['SCHOOL_NOT_CONNECTED', 'authentication_required', 'BB_SESSION_EXPIRED'].includes(code);
-        snapshot = { ...EMPTY, state: pending ? 'pending' : disconnected ? 'not_connected' : 'unavailable' };
+        const fault = pending || disconnected ? null : classifyError(error);
+        snapshot = { ...EMPTY, state: pending ? 'pending' : disconnected ? 'not_connected' : 'unavailable', ...(fault ? { fault } : {}) };
       }
       if (owner === epoch) {
         supplementStatus.delete(key);
         if (supplementStatus.size >= 64) supplementStatus.delete(supplementStatus.keys().next().value);
-        supplementStatus.set(key, { state: snapshot.state, complete: snapshot.complete });
+        supplementStatus.set(key, { state: snapshot.state, complete: snapshot.complete, fault: snapshot.fault });
       }
       return snapshot;
     }, { maxAge, force, accept: value => value?.complete || ((usable(value) || value?.state === 'partial')
@@ -596,7 +601,9 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       currentTerm ?? assignments.term, visible ? verifiedAssignments : new Set());
     const bookings = reservationSources.map(supplemental);
     const reservationRows = bookings.flatMap(snapshot => snapshot.entries.filter(entry => inRange(entry, from, through)));
+    const fault = course?.fault ?? exam.fault ?? enrolled.fault ?? cachedAssignments.fault ?? bookings.find(snapshot => snapshot.fault)?.fault;
     return {
+      ...(fault ? { fault } : {}),
       school: { state: course?.state ?? school.status().state, complete: course?.complete ?? false },
       exams: { state: usable(exam) ? examRows.length ? 'ok' : 'empty' : exam.state, complete: exam.complete },
       youth: { state: enrolled.state, complete: enrolled.complete, verifiedCount: youthRows.length },

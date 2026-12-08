@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { campusApi, campusUploadBb, shIsoDate } from './api.mjs';
+import { campusApi, campusUploadBb, faultOf, shIsoDate } from './api.mjs';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
+import { FaultReportButton } from './IssueReportDialog.jsx';
 
 const BB_STATES = {
   ready: { label: '等待本人确认', tone: 'primary' },
@@ -17,7 +18,7 @@ function formatFileSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-export function BbUploadDialog({ open, bbId, onClose }) {
+export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -198,6 +199,7 @@ export function BbUploadDialog({ open, bbId, onClose }) {
                       <MdButton variant="tonal" size="sm" disabled={busyId === item.id} onClick={() => void handleCheckStatus(item.id)}>
                         核对回执
                       </MdButton>
+                      <FaultReportButton fault={faultOf(item)} tool="desktop_bb_upload" onReportFault={onReportFault} />
                     </div>
                   ) : null}
                 </div>
@@ -210,7 +212,7 @@ export function BbUploadDialog({ open, bbId, onClose }) {
   );
 }
 
-export function LibraryBookingDialog({ open, planId, onClose }) {
+export function LibraryBookingDialog({ open, planId, onClose, onReportFault }) {
   const [date, setDate] = useState(() => shIsoDate());
   const [categories, setCategories] = useState([]);
   const [kindId, setKindId] = useState('');
@@ -448,6 +450,7 @@ export function LibraryBookingDialog({ open, planId, onClose }) {
               <MdButton variant="tonal" size="sm" disabled={busy} onClick={() => void checkBooking(bookingView.planId)}>
                 核对预约状态
               </MdButton>
+              <FaultReportButton fault={faultOf(bookingView)} tool="desktop_library_booking" onReportFault={onReportFault} />
             </div>
           ) : null}
         </div>

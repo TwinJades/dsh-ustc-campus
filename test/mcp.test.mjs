@@ -19,6 +19,8 @@ import {
 import { parseCalendar } from '../src/calendar.mjs';
 import { openCampus } from '../src/state.mjs';
 import { createBbActions } from '../src/bb-actions.mjs';
+import { GradesError } from '../src/grades.mjs';
+import { ExamsError } from '../src/exams.mjs';
 
 const SERVER_SOURCE = 'https://jw.ustc.edu.cn/for-std/course-table';
 
@@ -875,6 +877,72 @@ test('school_timetable reports an auth state without touching the upstream', asy
   assert.equal(payload.entries.length, 0);
   assert.match(payload.message, /尚未登录/);
   assert.equal(agendaCalls, 0);
+});
+
+test('课表读取保留浏览器及 IPC 超时的故障类别', async t => {
+  let timeout = false;
+  const client = await connect(t, await registrationFor(t, null, { school: {
+    status: () => ({ state: 'connected' }),
+    agenda: async () => {
+      if (timeout) throw Object.assign(new Error('internal connection detail'), { code: 'IPC_TIMEOUT' });
+      return { state: 'unavailable', fault: { category: 'browser', code: 'browser_launch_failed', reportable: true } };
+    }
+  } }));
+  for (const kind of ['browser', 'timeout']) {
+    timeout = kind === 'timeout';
+    const tool = await client.callTool({ name: 'school_timetable', arguments: { from: '2026-11-30', through: '2026-12-06' } });
+    const value = parseText(tool);
+    assert.equal(value.report?.args?.kind, kind);
+    assert.equal(value.fault, undefined);
+    assert.doesNotMatch(tool.content[0].text, /internal connection detail/);
+  }
+});
+
+test('教务结构变化可上报，权限与登录等待不误报', async t => {
+  let pending = false;
+  const client = await connect(t, await registrationFor(t, null, {
+    grades: {
+      terms: async () => { throw new GradesError('PRIVATE_UPSTREAM_BODY', 'incompatible'); },
+      read: async () => {
+        if (pending) throw Object.assign(new Error('请完成验证'), { code: 'SCHOOL_MFA_REQUIRED' });
+        throw new GradesError('当前账号无权限', 'access_denied');
+      }
+    },
+    exams: { read: async () => { throw new ExamsError('PRIVATE_UPSTREAM_BODY', 'network'); } }
+  }));
+  for (const [name, args, kind] of [
+    ['school_grade_terms', {}, 'parse'],
+    ['school_exams', { from: '2026-12-01', through: '2026-12-01' }, 'network']
+  ]) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_UPSTREAM_BODY/);
+    assert.equal(JSON.parse(result.content[1].text).report.args.kind, kind);
+  }
+  for (const isWaiting of [false, true]) {
+    pending = isWaiting;
+    const result = await client.callTool({ name: 'school_grades', arguments: {} });
+    assert.match(result.content[0].text, isWaiting ? /完成验证/ : /无权限/);
+    assert.equal(result.content.length, 1);
+  }
+});
+
+test('Blackboard 直交响应超时提示查官方回执而不重发', async t => {
+  let writes = 0;
+  const client = await connect(t, await registrationFor(t, null, { bb: {
+    submitDirect: async () => {
+      writes++;
+      throw Object.assign(new Error('IPC timeout'), { code: 'IPC_TIMEOUT' });
+    }
+  } }));
+  const result = parseText(await client.callTool({ name: 'bb_submit_assignment', arguments: {
+    courseId: '_1_1', contentId: '_2_1', filePaths: ['D:/tmp/lab.pdf']
+  } }));
+  assert.equal(result.state, 'uncertain');
+  assert.match(result.message, /不要重复提交/);
+  assert.equal(result.report?.args?.kind, 'uncertain');
+  assert.equal(new URL(result.review.url).searchParams.get('content_id'), '_2_1');
+  assert.equal(writes, 1);
 });
 
 test('calendar_list and calendar_edit perform real bounded writes over stdio', async (t) => {

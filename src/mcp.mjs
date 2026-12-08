@@ -192,9 +192,13 @@ function requestHost(op, args = {}) {
     let buffer = '';
     let socket;
     let timer;
+    let sent = false;
 
     const finish = (value) => {
       if (settled) return;
+      if (op === 'bb-submit' && sent && (value.code === 'unavailable' || value.code === 'timeout' || value.code === 'failed' || value.code === 'too-large')) {
+        value.outcomeUnknown = true;
+      }
       settled = true;
       clearTimeout(timer);
       try {
@@ -218,6 +222,7 @@ function requestHost(op, args = {}) {
     timer.unref?.();
 
     socket.on('connect', () => {
+      sent = true;
       socket.write(`${payload}\n`);
     });
     socket.on('data', (chunk) => {
@@ -692,6 +697,7 @@ function timetableEntry(raw) {
 function normalizeTimetable(raw, from, through) {
   const states = new Set(['ok', 'pending', 'signed-out', 'not-configured', 'unavailable', 'error']);
   const state = states.has(raw?.state) ? raw.state : 'unavailable';
+  const fault = sanitizeFault(raw?.fault);
   const base = {
     from,
     through,
@@ -703,7 +709,8 @@ function normalizeTimetable(raw, from, through) {
     total: 0,
     truncated: false,
     warnings: [],
-    message: TIMETABLE_MESSAGES[state]
+    message: TIMETABLE_MESSAGES[state],
+    ...(fault ? { fault } : {})
   };
   if (state !== 'ok' || !raw || typeof raw !== 'object') return base;
 
@@ -1032,6 +1039,12 @@ function registerTools(server) {
   },async args=>{
     const reply=await requestHost(op,args);
     const review=reviews[op];
+    if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && reply.value == null))) {
+      return textResult(withReport({
+        state: 'uncertain',
+        message: '未收到可核实的提交结果。请先到 Blackboard 查看该作业的官方提交记录，不要重复提交。'
+      }, name), bbResultLink({ reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${args.courseId}&content_id=${args.contentId}&mode=view` }));
+    }
     if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
     if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
     const out=transform?transform(reply.value):reply.value;

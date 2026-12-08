@@ -483,7 +483,7 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
       setGradeData(res);
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      if (/登录学校账号|未连接|已失效|SCHOOL_NOT_CONNECTED/.test(err.message)) {
+      if (['SCHOOL_NOT_CONNECTED', 'not_connected', 'authentication_required'].includes(err.code)) {
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);
@@ -682,7 +682,7 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
       setExamsData(res);
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      if (/登录学校账号|未连接|已失效|SCHOOL_NOT_CONNECTED/.test(err.message)) {
+      if (['SCHOOL_NOT_CONNECTED', 'not_connected', 'authentication_required'].includes(err.code)) {
         setNotConnected(true);
       } else {
         setErrorMsg(err.message);

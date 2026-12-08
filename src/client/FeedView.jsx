@@ -828,12 +828,13 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
         open={customOpen}
         onClose={() => setCustomOpen(false)}
         onChanged={() => void loadFeed()}
+        onReportFault={onReportFault}
       />
     </div>
   );
 }
 
-function CustomFeedsDialog({ open, onClose, onChanged }) {
+function CustomFeedsDialog({ open, onClose, onChanged, onReportFault }) {
   const [subs, setSubs] = useState([]);
   const [label, setLabel] = useState('');
   const [url, setUrl] = useState('');
@@ -841,17 +842,17 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
   const [defaultIntent, setDefaultIntent] = useState('auto');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [error, setError] = useState(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState(null);
 
   const loadList = useCallback(async (signal) => {
     setLoading(true);
-    setErrorMsg('');
+    setError(null);
     try {
       const list = await campusApi('feed-custom-list', {}, signal);
       if (!signal?.aborted) setSubs(Array.isArray(list) ? list : []);
     } catch (err) {
-      if (!signal?.aborted) setErrorMsg(err.message);
+      if (!signal?.aborted) setError(err);
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -870,7 +871,7 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
   const handleAdd = async (e) => {
     e.preventDefault();
     setBusy(true);
-    setErrorMsg('');
+    setError(null);
     try {
       const res = await campusApi('feed-custom-add', {
         label: label.trim(),
@@ -883,7 +884,7 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
       setUrl('');
       onChanged?.();
     } catch (err) {
-      setErrorMsg(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -891,14 +892,14 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
 
   const handleRemove = async (id) => {
     setBusy(true);
-    setErrorMsg('');
+    setError(null);
     try {
       const res = await campusApi('feed-custom-remove', { id });
       setSubs(Array.isArray(res?.subscriptions) ? res.subscriptions : []);
       setConfirmRemoveId(null);
       onChanged?.();
     } catch (err) {
-      setErrorMsg(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -962,24 +963,14 @@ function CustomFeedsDialog({ open, onClose, onChanged }) {
         </div>
       </form>
 
-      {errorMsg ? (
+      {error ? (
         <MdStatusBanner
           tone="error"
-          action={<FaultReportButton fault={errorFault} tool="desktop_feed" onReportFault={onReportFault} />}
+          action={<FaultReportButton fault={faultOf(error)} tool="desktop_feed" onReportFault={onReportFault} />}
         >
-          {errorMsg}
+          {error.message}
         </MdStatusBanner>
       ) : null}
-
-      {!errorMsg && faultOf(feedData) ? (
-        <MdStatusBanner
-          tone="error"
-          action={<FaultReportButton fault={faultOf(feedData)} tool="desktop_feed" onReportFault={onReportFault} />}
-        >
-          校园资讯来源暂时不可用，请检查网络或稍后重试。
-        </MdStatusBanner>
-      ) : null}
-
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <strong style={{ fontSize: 'var(--md-sys-typescale-title-small-size)' }}>
           已订阅源（{subs.length}/15）

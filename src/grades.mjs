@@ -20,6 +20,8 @@
  * returned to callers.
  */
 
+import { classifyError } from './faults.mjs';
+
 export const GRADE_ORIGIN = 'https://jw.ustc.edu.cn';
 
 const GRADE_HOST = 'jw.ustc.edu.cn';
@@ -44,6 +46,7 @@ export class GradesError extends Error {
     super(message);
     this.name = 'GradesError';
     this.code = code;
+    this.fault = classifyError({ code }, 'upstream');
   }
 }
 
@@ -410,6 +413,7 @@ export function createGrades({ withSchoolContext, cache } = {}) {
       });
     } catch (error) {
       if (error instanceof GradesError) throw error;
+      if (error?.code === 'SCHOOL_LOGIN_PENDING' || error?.code === 'SCHOOL_MFA_REQUIRED') throw error;
       const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
       if (error?.notConnected === true
         || code === 'school_not_connected'
@@ -436,7 +440,7 @@ export function createGrades({ withSchoolContext, cache } = {}) {
 
   async function cached(key, load) {
     const maxAge = 2 * 60 * 60_000;
-    const backoff = error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED'].includes(error?.code);
+    const backoff = error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED'].includes(error?.code);
     const snapshot = cache?.get(key);
     if (snapshot) {
       if (cache.due(key, maxAge)) cache.refresh(key, load, { maxAge, backoff }).catch(() => {});

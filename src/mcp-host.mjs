@@ -858,12 +858,13 @@ async function schoolTimetable(ctx, raw) {
     return emptyTimetable(from, through, 'not-configured');
   }
 
-  let state = null;
+  let status;
   try {
-    state = typeof school.status === 'function' ? school.status()?.state : null;
+    status = school.status?.();
   } catch {
-    state = null;
+    return emptyTimetable(from, through, 'error', classifyError(error));
   }
+  const state = status?.state;
   if (state === 'pending') return emptyTimetable(from, through, 'pending');
   if (state && state !== 'connected') {
     let enabled = false;
@@ -874,7 +875,7 @@ async function schoolTimetable(ctx, raw) {
     }
     if (!enabled) {
       const mapped = ['expired', 'signed_out', 'signed-out'].includes(state) ? 'signed-out' : 'unavailable';
-      return emptyTimetable(from, through, mapped);
+      return emptyTimetable(from, through, mapped, status.fault);
     }
   }
 
@@ -1244,11 +1245,12 @@ export async function createCampusPipe({ handlers } = {}) {
           });
           return;
         }
-        if (error?.code === 'upstream_error' || ((error instanceof GradesError || error instanceof ExamsError) && error.code === 'unavailable')) {
+        const academic = error instanceof GradesError || error instanceof ExamsError;
+        if (error?.code === 'upstream_error' || (academic && error.fault)) {
           reply({ v: 1, ok: false, error: 'failed', fault: classifyError(error, 'upstream') });
           return;
         }
-        const message = error instanceof BbError || error instanceof GradesError || error instanceof ExamsError ? error.message
+        const message = error instanceof BbError || academic ? error.message
           : error?.code === 'SCHOOL_NOT_CONNECTED' ? '请先登录学校账号。'
             : Object.hasOwn(BB_ACCESS_STATES, error?.code) ? error.message : error?.publicMessage;
         if (typeof message === 'string' && message.trim() && message.length <= 300) {

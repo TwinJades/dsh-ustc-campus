@@ -626,7 +626,13 @@ export function createSchool({
   let autoWanted = false;
   let resumeCheckedAt = -Infinity;
   let manualBlackboard = null;
-
+  let loginStartingManual = false;
+  let launching = 0;
+  let queuedReads = 0;
+  let replacing = false;
+  let closing = null;
+  let releasing = null;
+  const replacementWaiters = [];
   function releaseReaderWaiters() {
     if (activeReaders === 0) {
       while (readerWaiters.length) readerWaiters.shift()();
@@ -639,14 +645,19 @@ export function createSchool({
   }
 
   function serialized(task) {
-    const run = reading.then(task, task);
+    queuedReads += 1;
+    const run = reading.then(task, task).finally(() => {
+      queuedReads -= 1;
+    });
     reading = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  async function dropLive() {
+  // `strict` is the hand-over to a replacement copy: a close that fails there
+  // means the profile cannot be confirmed released.
+  async function dropLive({ strict = false } = {}) {
     const current = live;
-    live = null;
+    if (!strict) live = null;
     if (!current) return;
     let finishDrain;
     const prevDrain = draining;
@@ -655,7 +666,10 @@ export function createSchool({
     try {
       if (prevDrain) await prevDrain;
       await waitForReaders();
-      await closeQuietly(current.context);
+      if (strict) {
+        await current.context.close();
+        live = null;
+      } else await closeQuietly(current.context);
     } finally {
       if (draining === nextDrain) draining = null;
       finishDrain();
@@ -676,7 +690,7 @@ export function createSchool({
   }
 
   function persist(force = false) {
-    if (!record || (closed && !force)) return;
+    if (!record || replacing || (closed && !force)) return;
     const temporary = `${statusPath}.${randomUUID()}.tmp`;
     try {
       writeFileSync(temporary, JSON.stringify({ version: STATUS_VERSION, ...record }), { mode: 0o600 });
@@ -885,6 +899,8 @@ export function createSchool({
   }
 
   async function storeCredentials(data) {
+    // Account changes rewrite the shared status and vault; wait for a hand-over to end.
+    await replacementEnd();
     if (!credentialsVault || !vaultAvailable()) {
       return { saved: false, available: false, enabled: false, requiresLogout: false };
     }
@@ -945,6 +961,7 @@ export function createSchool({
   }
 
   async function forgetCredentials() {
+    await replacementEnd();
     record = record
       ? { ...record, credentialPause: true, autoFor: null }
       : { ...emptySignedOutRecord(), credentialPause: true };
@@ -1004,18 +1021,21 @@ export function createSchool({
       args: ['--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble']
     };
     for (let attempt = 0; ; attempt += 1) {
-      if (closed || (loggingOut && !allowDuringLogout)) throw new LaunchError('closed');
+      if (closed || replacing || (loggingOut && !allowDuringLogout)) throw new LaunchError('closed');
       let context;
+      launching += 1;
       try {
         context = await launcher(profileDir, launchOptions);
       } catch (error) {
         if (error?.reason === 'network') throw new LaunchError('network');
         const reason = classifyBrowserLaunchError(error);
-        if (reason === 'browser_profile_locked' && attempt < retryDelays.length && !closed && (!loggingOut || allowDuringLogout)) {
+        if (reason === 'browser_profile_locked' && attempt < retryDelays.length && !closed && !replacing && (!loggingOut || allowDuringLogout)) {
           await sleep(retryDelays[attempt]);
           continue;
         }
         throw new LaunchError(reason);
+      } finally {
+        launching -= 1;
       }
       if (!context || typeof context.close !== 'function') throw new LaunchError('browser_launch_failed');
       return context;
@@ -1700,7 +1720,7 @@ export function createSchool({
       try { await manualBlackboard.page?.bringToFront(); } catch { /* the login window is closing */ }
       return status();
     }
-    if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) await summary();
+    if (!live && !closed && !replacing && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) await summary();
     if (manualBlackboard) return status();
     const previous = live;
     const owner = record?.accountKey;
@@ -2069,7 +2089,7 @@ export function createSchool({
   }
 
   async function login({manual = false} = {}) {
-    if (closed) return view('unavailable', { reason: 'closed' });
+    if (closed || replacing) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (manualBlackboard && manual) await stopBlackboardLogin();
     if (activeLogin) {
@@ -2083,7 +2103,8 @@ export function createSchool({
     if (live && !manual) return summary();
     if (loginStarting) return loginStarting;
     if (manual) {
-      loginStarting = startLogin().finally(() => { loginStarting = null; });
+      loginStartingManual = true;
+      loginStarting = startLogin().finally(() => { loginStartingManual = false; loginStarting = null; });
       return loginStarting;
     }
     loginStarting = (async () => {
@@ -2095,13 +2116,14 @@ export function createSchool({
       }
       return startLogin(credentials);
     })().finally(() => {
+      loginStartingManual = false;
       loginStarting = null;
     });
     return loginStarting;
   }
 
   async function summary() {
-    if (closed) return view('unavailable', { reason: 'closed' });
+    if (closed || replacing) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
@@ -2169,6 +2191,7 @@ export function createSchool({
     reason = null
   } = {}) {
     const ok = state === 'ok';
+    const fault = state === 'unavailable' && reason !== 'invalid_range' ? faultForStatus(state, reason) : null;
     return {
       state,
       from,
@@ -2179,7 +2202,8 @@ export function createSchool({
       entries: ok ? entries : [],
       warnings: ok && Array.isArray(warnings) ? warnings : [],
       checkedAt: iso(checkedAt ?? now()),
-      reason
+      reason,
+      ...(fault ? { fault } : {})
     };
   }
 
@@ -2214,7 +2238,7 @@ export function createSchool({
 
   async function semesterAgenda() {
     const readyState = () => {
-      if (closed) return { state: 'unavailable', reason: 'closed' };
+      if (closed || replacing) return { state: 'unavailable', reason: 'closed' };
       if (loggingOut || changingAccount) return { state: 'signed_out', reason: 'logout' };
       if (activeLogin || loginStarting || autoStarting) return { state: 'pending', reason: activeLogin?.reason ?? 'auth' };
     };
@@ -2335,6 +2359,8 @@ export function createSchool({
   function logout() {
     if (loggingOut) return loggingOut;
     loggingOut = (async () => {
+      // Logout rewrites the shared status and vault; wait for a hand-over to end.
+      await replacementEnd();
       let cacheError;
       try { invalidateAccountData(); } catch (error) { cacheError = error; }
       if (savingCredentials) await savingCredentials.catch(() => {});
@@ -2367,19 +2393,80 @@ export function createSchool({
     return loggingOut;
   }
 
+  function replacementEnd() {
+    if (!replacing || closed) return Promise.resolve();
+    return new Promise((resolve) => replacementWaiters.push(resolve));
+  }
+
+  function endReplacementWait() {
+    while (replacementWaiters.length) replacementWaiters.shift()();
+  }
+
+  /** Why the dedicated profile cannot be handed over right now, or null when it can. */
+  function replacementBlocker() {
+    if (loggingOut || savingCredentials || changingAccount) return '账号操作正在进行';
+    if (manualBlackboard) return 'Blackboard 验证窗口尚未关闭';
+    if (activeLogin) {
+      if (activeLogin.reason === 'mfa') return '学校登录正在等待本人验证';
+      if (activeLogin.reason === 'auth') return '学校网页登录尚未完成';
+      return '学校正在静默登录';
+    }
+    if (verifying || loginStarting || autoStarting || autoTask || startingContext || verifyContext) return '学校正在启动浏览器或检查登录状态';
+    if (launching || queuedReads || activeReaders || draining) return '学校查询或 Blackboard 操作正在进行';
+    return null;
+  }
+
+  /**
+   * Hand the dedicated profile to a replacement copy of this plugin.  The gate
+   * is taken before the first await, so no launch can slip in between; school
+   * work in flight is never interrupted, the caller falls back instead.  Only a
+   * close that is confirmed counts as released: otherwise nothing may open the
+   * profile.  The resolved function makes this copy usable again, once, when the
+   * replacement does not unload it.
+   */
+  function prepareReplacement() {
+    const idle = () => undefined;
+    if (closed) return Promise.resolve(closing).then(() => idle);
+    if (replacing) throw accessError('SCHOOL_BUSY', '学校浏览器正在交给新版，请稍后重试。');
+    const blocker = replacementBlocker();
+    if (blocker) throw accessError('SCHOOL_BUSY', `${blocker}，为免打断，学校浏览器保持打开`);
+    replacing = true;
+    releasing = dropLive({ strict: true }).then(
+      () => resumeAfterReplacement,
+      () => {
+        resumeAfterReplacement();
+        throw accessError('SCHOOL_BROWSER_RELEASE_FAILED', '无法确认学校浏览器已关闭');
+      }
+    );
+    return releasing;
+  }
+
+  function resumeAfterReplacement() {
+    if (!replacing) return;
+    replacing = false;
+    // The copy that took over may have persisted a newer status.
+    if (!closed) record = loadRecord();
+    endReplacementWait();
+  }
+
   async function close() {
-    if (closed) return;
+    if (closed) return closing;
     closed = true;
     autoWanted = false;
+    endReplacementWait();
     if (activeLogin) activeLogin.stopped = true;
-    await stopBlackboardLogin();
-    await Promise.race([waitForReaders(), sleep(3_000)]);
-    const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
-    startingContext = null;
-    activeLogin = null;
-    verifyContext = null;
-    live = null;
-    await Promise.allSettled(contexts.map((context) => closeQuietly(context)));
+    closing = (async () => {
+      if (releasing) await Promise.allSettled([releasing]);
+      await stopBlackboardLogin();
+      await Promise.race([waitForReaders(), sleep(3_000)]);
+      const contexts = [startingContext, activeLogin?.context, verifyContext, live?.context].filter(Boolean);
+      startingContext = null;
+      activeLogin = null;
+      verifyContext = null;
+      live = null;
+      await Promise.allSettled(contexts.map((context) => closeQuietly(context)));
+    })();
+    return closing;
   }
 
   function status() {
@@ -2405,21 +2492,35 @@ export function createSchool({
     if (activeLogin || loginStarting || autoStarting) {
       return accessError('SCHOOL_LOGIN_PENDING', '学校正在连接或等待登录，请完成当前登录后再试。');
     }
+    if (replacing) return accessError('SCHOOL_LOGIN_PENDING', '学校会话正在交给新版，请稍后重试。');
     return accessError('SCHOOL_NOT_CONNECTED', '请先登录学校账号。');
+  }
+
+  /**
+   * Wait, within one budget, for a background sign-in that is already running:
+   * the reconnect after an expiry, or the start of a sign-in with saved
+   * credentials.  A sign-in that needs the person ends the wait at once.
+   */
+  async function waitForBackgroundLogin(deadline) {
+    const background = () => Boolean(autoStarting || autoTask
+      || (loginStarting && !loginStartingManual) || activeLogin?.reason === 'auto');
+    while (background() && !closed && !loggingOut && !changingAccount && now() < deadline) {
+      const waitMs = Math.min(pollMs, Math.max(1, deadline - now()));
+      const running = [autoTask, loginStarting, activeLogin?.task]
+        .filter(Boolean)
+        .map(task => task.then(() => undefined, () => undefined));
+      await Promise.race([...running, sleep(waitMs)]);
+    }
   }
 
   async function withSchoolContext(operation, { refreshCas = true, blackboard = false, recover = false } = {}) {
     if (blackboard && manualBlackboard && !closed && !loggingOut) throw blackboardAuthError(manualBlackboard.phase);
-    if ((autoStarting || activeLogin?.reason === 'auto') && autoWaitMs > 0) {
-      const deadline = now() + autoWaitMs;
-      while ((autoStarting || activeLogin?.reason === 'auto') && !closed && !loggingOut && !changingAccount && now() < deadline) {
-        const waitMs = Math.min(pollMs, Math.max(1, deadline - now()));
-        if (autoTask) await Promise.race([autoTask, sleep(waitMs)]);
-        else await sleep(waitMs);
-      }
-    }
+    // One budget per call, shared by every background sign-in phase it meets,
+    // including the one the saved-profile check below may start.
+    const waitDeadline = now() + autoWaitMs;
+    await waitForBackgroundLogin(waitDeadline);
     if (activeLogin || loginStarting || autoStarting) throw currentAccessError();
-    if (!live && !closed && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) {
+    if (!live && !closed && !replacing && !loggingOut && !changingAccount && Number.isFinite(record?.connectedAt)) {
       // A previous owner exists but this process has no browser yet: verify the
       // saved profile once (bounded by the same 60s backoff as agenda recovery).
       // An account-less profile never opens a browser from this path.
@@ -2429,11 +2530,12 @@ export function createSchool({
         resumeCheckedAt = now();
         await summary();
       }
+      await waitForBackgroundLogin(waitDeadline);
     }
     while (draining && !closed && !loggingOut) await draining;
     const liveRef = live;
     if (blackboard && manualBlackboard && !closed && !loggingOut) throw blackboardAuthError(manualBlackboard.phase);
-    if (closed || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting
+    if (closed || replacing || loggingOut || changingAccount || activeLogin || loginStarting || autoStarting
       || !liveRef || !contextUsable(liveRef.context)) throw currentAccessError();
     const context = liveRef.context;
     activeReaders += 1;
@@ -2504,6 +2606,7 @@ export function createSchool({
     saveCredentials,
     forgetCredentials,
     credentialStatus,
+    prepareReplacement,
     close
   };
 }

@@ -647,6 +647,49 @@ test('NotifAiView patches bookmarks preserving score/reason, sends open feedback
   assert.equal(runner.textOf(tree).includes('暂用本机缓存'), false);
 });
 
+test('资讯首屏渲染，自定义订阅只对运行故障提供报告入口', async () => {
+  const pageRunner = createHookRunner();
+  const dialogRunner = createHookRunner();
+  const reports = [];
+  let status = 200;
+  const fetch = async () => ({ ok: status === 200, status, json: async () => status === 200
+    ? { value: [] }
+    : { error: status === 400 ? '订阅地址无效' : '无法读取订阅',
+      ...(status === 500 ? { fault: { category: 'storage', reportable: true } } : {}) } });
+  const code = await bundleClientModule('src/client/FeedView.jsx');
+  const { FeedView } = runBundled(code, pageRunner.react, { fetch });
+  const pageProps = { active: true, accountVersion: 0, onReportFault: (tool, fault) => reports.push([tool, fault.category]) };
+  const page = pageRunner.mount(FeedView, pageProps);
+  const findDialog = tree => pageRunner.find(tree, node => node.type?.name === 'CustomFeedsDialog')[0];
+  const closed = findDialog(page);
+  const { FeedView: DialogParent } = runBundled(code, dialogRunner.react, { fetch });
+  const Dialog = findDialog(dialogRunner.mount(DialogParent, pageProps)).type;
+  assert.match(dialogRunner.textOf(dialogRunner.mount(Dialog, closed.props)), /已订阅源/);
+  pageRunner.find(page, node => node.props?.onClick && pageRunner.textOf(node) === '自定义订阅')[0].props.onClick();
+  const openProps = findDialog(pageRunner.render(FeedView, pageProps)).props;
+
+  const buttonRunner = createHookRunner();
+  for (const nextStatus of [400, 500, 200]) {
+    status = nextStatus;
+    assert.equal(openProps.open, true);
+    dialogRunner.mount(Dialog, openProps);
+    await dialogRunner.flushEffects();
+    await dialogRunner.settle();
+    const tree = dialogRunner.render(Dialog, openProps);
+    const marker = dialogRunner.find(tree, node => node.type?.name === 'FaultReportButton')[0];
+    const button = marker && buttonRunner.mount(marker.type, marker.props);
+    if (nextStatus === 500) {
+      assert.match(dialogRunner.textOf(tree), /无法读取订阅/);
+      assert.equal(buttonRunner.textOf(button), '报告问题');
+      button.props.onClick();
+    } else {
+      assert.equal(button == null, true);
+      if (nextStatus === 400) assert.match(dialogRunner.textOf(tree), /订阅地址无效/);
+    }
+  }
+  assert.deepEqual(reports, [['desktop_feed', 'storage']]);
+});
+
 test('FeedProfileDialog displays read-only auto campus identity without manual selectors, toggles focusStages, shows Chinese sourceLabels, and requires confirmation before reset', async () => {
   const runner = createHookRunner();
   const code = await bundleClientModule('src/client/FeedView.jsx', 'export { FeedProfileDialog };');
@@ -1120,4 +1163,23 @@ test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle report
   assert.equal(calls[1].data.kind, 'update');
   dlgTree = iRunner.render(IssueReportDialog, { open: true, target, onClose() {} });
   assert.ok(iRunner.textOf(dlgTree).includes('查看已发布的 GitHub Issue'));
+
+  const lostRunner = createHookRunner();
+  const { IssueReportDialog: LostReport } = runBundled(dialogCode, lostRunner.react, {
+    fetch: async (_url, init) => {
+      if (JSON.parse(init.body).op === 'report-issue-submit') throw new TypeError('connection lost');
+      return { ok: true, status: 200, json: async () => ({ value: { ok: true, title: '问题', body: '说明' } }) };
+    }
+  });
+  const lostProps = { open: true, target, onClose() {} };
+  lostRunner.mount(LostReport, lostProps);
+  await lostRunner.flushEffects();
+  await lostRunner.settle();
+  const confirm = lostRunner.find(lostRunner.render(LostReport, lostProps), n => lostRunner.textOf(n) === '确认发送' && n.props?.onClick)[0];
+  await confirm.props.onClick();
+  await lostRunner.settle();
+  const lostTree = lostRunner.render(LostReport, lostProps);
+  assert.match(lostRunner.textOf(lostTree), /不要重复发送/);
+  assert.match(lostRunner.textOf(lostTree), /打开项目 GitHub Issues 列表确认/);
+  assert.doesNotMatch(lostRunner.textOf(lostTree), /确认发送/);
 });

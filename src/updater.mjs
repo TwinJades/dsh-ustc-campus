@@ -18,6 +18,8 @@ const MAX_TGZ = 20 * 1024 * 1024;
 const MAX_UNPACKED = 64 * 1024 * 1024;
 const CHECK_TIMEOUT = 8000;
 const DOWNLOAD_TIMEOUT = 45_000;
+/** How long the running copy waits for the host to confirm that the school browser is released. */
+const PREPARE_TIMEOUT = 6000;
 /** Redirect statuses the updater follows; each hop must again be a public HTTPS address. */
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 4;
@@ -304,8 +306,14 @@ export function inspectTgz(file, expectedVersion) {
   });
 }
 
+/**
+ * `beforeReplace` is the host's `school.prepareReplacement`: called only once `replacing` is on disk
+ * and a removal is about to unload this copy, it resolves to a function that makes this copy usable
+ * again, and rejects while school work is in flight or the browser cannot be confirmed released.
+ */
 export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fetch, manifest = readPackageInfo(), manager, beforeReplace = null,
-  timeouts = { check: CHECK_TIMEOUT, download: DOWNLOAD_TIMEOUT }, pause = ms => new Promise(ok => { setTimeout(ok, ms); }) } = {}) {
+  timeouts = {}, pause = ms => new Promise(ok => { setTimeout(ok, ms); }) } = {}) {
+  const limits = { check: CHECK_TIMEOUT, download: DOWNLOAD_TIMEOUT, prepare: PREPARE_TIMEOUT, ...timeouts };
   const host = () => managerOf(ctx, manager);
   const updatesDir = join(dir, UPDATES_DIR);
   const state = { check: null, job: readJob() };
@@ -401,7 +409,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
 
   /** Status of the tarball at `url`, following redirects the same way the download does. */
   async function head(url) {
-    const { response } = await follow(url, { method: 'HEAD' }, timeouts.check);
+    const { response } = await follow(url, { method: 'HEAD' }, limits.check);
     const status = response.status;
     await discard(response);
     return status;
@@ -424,7 +432,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
    */
   async function runCheck() {
     try {
-      const response = await attempt(() => request(LATEST_URL, { method: 'GET' }, timeouts.check));
+      const response = await attempt(() => request(LATEST_URL, { method: 'GET' }, limits.check));
       const status = response.status;
       const location = response.headers.get('location');
       await discard(response);
@@ -522,7 +530,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     // Each download has a partial file of its own, so two updaters sharing this folder never remove
     // each other's work.
     const part = `${target}.${randomUUID()}.part`;
-    const { response, deadline } = await follow(url, { method: 'GET' }, timeouts.download);
+    const { response, deadline } = await follow(url, { method: 'GET' }, limits.download);
     if (response.status !== 200) { await discard(response); throw new UpdaterError(`下载失败（HTTP ${response.status}）`); }
     if (!response.body) { await discard(response); throw new UpdaterError('下载失败：响应没有内容'); }
     let size = 0;
@@ -640,54 +648,88 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
    *
    * Under HMR the host refuses to install over an existing dependency, so the running copy is removed
    * first; that removal unloads this plugin while the call is in flight, which is why `replacing` is on
-   * disk before it. Without HMR, or when the host answers `stop-profile` to the removal, the new version is
-   * installed directly and takes effect after a restart.
+   * disk before it. The school browser is released only for that removal: a host that refuses to prepare,
+   * or does not answer in time, keeps the running copy and the update falls back to a manual install.
+   * Without HMR, or when the host answers `stop-profile` to the removal, the new version is installed
+   * directly and takes effect after a restart.
    */
   async function replace(version, localTgzPath) {
     // One service object for the whole replacement: this plugin is unloaded part-way through, after
     // which looking it up again through the context is not reliable.
     const service = host();
     const previousSpec = await previousSourceOf(service);
-    if (typeof beforeReplace === 'function') {
-      await settled(() => Promise.race([Promise.resolve().then(() => beforeReplace()), pause(6000)]));
-    }
-    let removed = null;
     const hmr = hasHmr();
-    if (hmr) {
-      const pending = { state: 'replacing', fromVersion: manifest.version, toVersion: version, localTgzPath,
-        message: '正在替换插件', copyHint: null, restartRequired: false, updatedAt: now() };
-      if (!writeJob(pending)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
-        fault: makeFault('update', 'update_state_write_failed'),
-        message: `无法保存更新状态，旧版未动。${MANUAL}` });
-      removed = await settled(() => service.removeBundle(PLUGIN_NAME));
-      if (!succeeded(removed) && removed.error?.code !== 'stop-profile') {
-        const held = await installedBundle(service);
-        if (held?.version === manifest.version && held.enabled !== false && !held.error) {
-          return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
-            fault: makeFault('update', 'update_remove_failed'),
-            message: `无法替换旧版，已保留旧版：${diagnostic(removed)}。${MANUAL}` });
+    let removed = null, installed = null, restored = null, resume = null;
+    try {
+      if (hmr) {
+        const pending = { state: 'replacing', fromVersion: manifest.version, toVersion: version, localTgzPath,
+          message: '正在替换插件', copyHint: null, restartRequired: false, updatedAt: now() };
+        if (!writeJob(pending)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+          fault: makeFault('update', 'update_state_write_failed'),
+          message: `无法保存更新状态，旧版未动。${MANUAL}` });
+        if (typeof beforeReplace === 'function') {
+          const prepared = await prepare();
+          if (prepared.timedOut) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+            fault: makeFault('update', 'update_release_timeout'),
+            message: `未能确认学校浏览器已关闭，为免打断正在进行的学校操作，旧版未动。请等登录或查询结束后重试。${MANUAL}` });
+          if (prepared.error) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+            fault: makeFault('update', 'update_release_failed'),
+            message: `无法替换旧版，已保留旧版：${messageOf(prepared.error)}。请等登录或查询结束后重试。${MANUAL}` });
+          resume = typeof prepared.resume === 'function' ? prepared.resume : null;
         }
-        return unrecovered(version, localTgzPath, removed, null, '旧版移除失败');
+        removed = await settled(() => service.removeBundle(PLUGIN_NAME));
+        if (!succeeded(removed) && removed.error?.code !== 'stop-profile') {
+          const held = await installedBundle(service);
+          if (held?.version === manifest.version && held.enabled !== false && !held.error) {
+            return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+              fault: makeFault('update', 'update_remove_failed'),
+              message: `无法替换旧版，已保留旧版：${diagnostic(removed)}。${MANUAL}` });
+          }
+          return unrecovered(version, localTgzPath, removed, null, '旧版移除失败');
+        }
       }
+      installed = await settled(() => service.installBundle(localTgzPath, wanted(version)));
+      if (succeeded(installed)) return done(installed, version, localTgzPath);
+      // A failed enable keeps the new dependency on disk while a failed package step restores the old one,
+      // so only the host's own listing says which version the profile holds now.
+      const held = (await installedBundle(service))?.version;
+      if (held === manifest.version) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+        fault: makeFault('update', 'update_install_failed'),
+        message: `宿主安装新版失败，旧版未受影响：${diagnostic(installed)}。${MANUAL}` });
+      if (previousSpec && held === version && hmr && succeeded(removed)) {
+        const discarded = await settled(() => service.removeBundle(PLUGIN_NAME));
+        if (!succeeded(discarded)) return unrecovered(version, localTgzPath, installed, discarded);
+      }
+      const restoreAllowed = previousSpec && (held !== version || !hmr || succeeded(removed));
+      restored = restoreAllowed ? await settled(() => service.installBundle(previousSpec, wanted(manifest.version))) : null;
+      if (succeeded(restored)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+        fault: makeFault('update', 'update_install_failed'),
+        message: `宿主安装新版失败，已恢复旧版：${diagnostic(installed)}。${MANUAL}` });
+      return unrecovered(version, localTgzPath, installed, restored);
+    } finally {
+      // An answer of `applied` means the host swapped this copy out, or loaded another in its place;
+      // otherwise this copy keeps running and must not stay closed for school work.
+      const swapped = [removed, installed, restored].some(result => result?.application === 'applied');
+      if (resume && !swapped) await settled(resume);
     }
-    const installed = await settled(() => service.installBundle(localTgzPath, wanted(version)));
-    if (succeeded(installed)) return done(installed, version, localTgzPath);
-    // A failed enable keeps the new dependency on disk while a failed package step restores the old one,
-    // so only the host's own listing says which version the profile holds now.
-    const held = (await installedBundle(service))?.version;
-    if (held === manifest.version) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
-      fault: makeFault('update', 'update_install_failed'),
-      message: `宿主安装新版失败，旧版未受影响：${diagnostic(installed)}。${MANUAL}` });
-    if (previousSpec && held === version && hmr && succeeded(removed)) {
-      const discarded = await settled(() => service.removeBundle(PLUGIN_NAME));
-      if (!succeeded(discarded)) return unrecovered(version, localTgzPath, installed, discarded);
-    }
-    const restoreAllowed = previousSpec && (held !== version || !hmr || succeeded(removed));
-    const restored = restoreAllowed ? await settled(() => service.installBundle(previousSpec, wanted(manifest.version))) : null;
-    if (succeeded(restored)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
-      fault: makeFault('update', 'update_install_failed'),
-      message: `宿主安装新版失败，已恢复旧版：${diagnostic(installed)}。${MANUAL}` });
-    return unrecovered(version, localTgzPath, installed, restored);
+  }
+  /**
+   * The host's answer to `beforeReplace`: `{ resume }`, `{ error }` when it refuses, or `{ timedOut }`
+   * when it has not answered within `timeouts.prepare`. The deadline is dropped as soon as the hook
+   * answers. A late answer no longer replaces anything, but its resume function is still called, so a
+   * copy that waited on the hook is not left closed.
+   */
+  function prepare() {
+    return new Promise(resolve => {
+      let hook;
+      try { hook = beforeReplace(); } catch (error) { resolve({ error }); return; }
+      const answer = Promise.resolve(hook).then(resume => ({ resume }), error => ({ error }));
+      const timer = setTimeout(() => {
+        resolve({ timedOut: true });
+        answer.then(late => { if (typeof late.resume === 'function') settled(late.resume); });
+      }, limits.prepare);
+      answer.then(result => { clearTimeout(timer); resolve(result); });
+    });
   }
   const succeeded = result => result?.application === 'applied' || result?.application === 'restart-required';
   /** A host rejection, returned or thrown, in the shape the host uses for a failed operation; its code is kept. */

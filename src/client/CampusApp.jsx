@@ -305,11 +305,13 @@ export function CampusApp() {
         open={bbDialogState.open}
         bbId={bbDialogState.bbId}
         onClose={() => setBbDialogState({ open: false, bbId: null })}
+        onReportFault={handleReportFault}
       />
       <LibraryBookingDialog
         open={libDialogState.open}
         planId={libDialogState.planId}
         onClose={() => setLibDialogState({ open: false, planId: null })}
+        onReportFault={handleReportFault}
       />
 
       {/* Global Snackbar */}
