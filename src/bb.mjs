@@ -1627,6 +1627,18 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
       try {
         requireValue(!signal?.aborted, '确认已失效，没有提交。', 'confirmation_expired');
         requireValue(await approve() === true, '没有取得明确确认，没有提交。', 'confirmation_required');
+        const { assignment, current } = await run(async (context) => {
+          // Authentication may be retried here, before any submission attempt is started.
+          requireOwner(context);
+          const canonical = { ...job.plan };
+          delete canonical.sha256;
+          delete canonical.preparedAt;
+          requireValue(digest(canonical) === expectedSha256, '准备记录内容校验失败。', 'invalid_input');
+          const assignment = await locate(context, job.plan.assignment.courseId, job.plan.assignment.contentId);
+          requireValue(canonicalJson(assignment) === canonicalJson(job.plan.assignment),
+            '作业要求或入口已改变，请重新准备。', 'state_changed');
+          return { assignment, current: await readSnapshot(context, assignment) };
+        }, true);
         await run(async (context) => {
           requireOwner(context);
           store.claim(preparationId, token);
@@ -1634,10 +1646,6 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
           const preparedAt = Date.parse(job.plan.preparedAt);
           requireValue(Number.isFinite(preparedAt) && Date.now() - preparedAt < MAX_PREPARATION_MS,
             '准备记录已超过 24 小时，请重新准备。', 'expired');
-          const canonical = { ...job.plan };
-          delete canonical.sha256;
-          delete canonical.preparedAt;
-          requireValue(digest(canonical) === expectedSha256, '准备记录内容校验失败。', 'invalid_input');
           const stored = store.readFiles(job);
           const storedByName = new Map(stored.map((file) => [file.filename, file]));
           for (const file of job.plan.files) {
@@ -1646,10 +1654,6 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
               '准备材料已损坏或发生变化，请重新准备。', 'state_changed');
           }
 
-          const assignment = await locate(context, job.plan.assignment.courseId, job.plan.assignment.contentId);
-          requireValue(canonicalJson(assignment) === canonicalJson(job.plan.assignment),
-            '作业要求或入口已改变，请重新准备。', 'state_changed');
-          const current = await readSnapshot(context, assignment);
           requireValue(canonicalJson(baseline(current)) === canonicalJson(job.plan.baseline),
             '已有提交或截止条件发生变化，请重新准备。', 'state_changed');
           requireValue(job.plan.allowLate || !current.dueAt || Date.now() <= Date.parse(current.dueAt),
@@ -1697,7 +1701,7 @@ export function createBb({ withSchoolContext, dataDir } = {}) {
             const assignment = await locate(context, job.plan.assignment.courseId, job.plan.assignment.contentId);
             const current = await readSnapshot(context, assignment);
             return verifyFiles(context, job.plan, current);
-          });
+          }, true);
           if (result && result.__ownerMismatch === true) {
             verificationSkipped = 'owner_mismatch';
           } else {

@@ -1991,6 +1991,40 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   assert.equal(school.status().blackboard.state, 'connected');
 });
 
+test('each new Blackboard access can recover immediately after a failed login or a short session expiry', { timeout: 2500 }, async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000099', password: 'synthetic-secret' });
+  const context = fakeContext({ request: mockRequest() });
+  let launches = 0, submissions = 0, authenticated = false;
+  context.newPage = async () => {
+    if (++launches === 1) throw new Error('transient browser failure');
+    const page = fakeCasPage({ casUrl: bbTestCas, action: 'login', buttonText: '立即登录', afterSubmit: async current => {
+      ++submissions;
+      authenticated = true;
+      current.advance(BB_TEST_PORTAL);
+    } });
+    page.route = async () => {};
+    return page;
+  };
+  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1 });
+  t.after(() => school.close());
+  await school.summary();
+  assert.equal(launches, 0, '教务核对不触发 BB 登录');
+  const read = () => school.withSchoolContext(() => {
+    if (!authenticated) throw bbExpired();
+    return 'courses';
+  }, bbAccess);
+  await assert.rejects(read(), { code: 'BB_SESSION_EXPIRED' });
+  assert.equal(await read(), 'courses');
+  assert.equal(await read(), 'courses');
+  assert.equal(submissions, 1, '同一有效会话不反复提交密码');
+  authenticated = false;
+  assert.equal(await read(), 'courses');
+  assert.equal(submissions, 2);
+  assert.equal(school.status().state, 'connected');
+});
+
 test('a manual Blackboard click during silent recovery carries MFA into the verification window', { timeout: 2500 }, async t => {
   const dir = tempDir(t);
   writeConnectedStatus(dir);

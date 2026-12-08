@@ -1026,6 +1026,24 @@ test('ui primitives (MdSnackbar, MdDialog, MdMenu) & existing views satisfy audi
   }
 });
 
+test('plugin info opens a dismissible QQ group number panel before the GitHub link', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  const { PluginInfoDrawer } = runBundled(code, runner.react);
+  let tree = runner.mount(PluginInfoDrawer, {});
+  const links = runner.find(tree, n => n.props?.label === '查看 QQ 群号' || n.props?.title === '项目 GitHub 仓库');
+  assert.equal(links[0]?.props.label, '查看 QQ 群号');
+  assert.equal(links[1]?.props.title, '项目 GitHub 仓库');
+  links[0].props.onClick();
+  tree = runner.render(PluginInfoDrawer, {});
+  const dialog = runner.find(tree, n => n.props?.title === 'QQ交流群')[0];
+  assert.equal(dialog.props.open, true);
+  assert.equal(runner.textOf(dialog.children), '群号：1139146562');
+  dialog.props.onClose();
+  tree = runner.render(PluginInfoDrawer, {});
+  assert.equal(runner.find(tree, n => n.props?.title === 'QQ交流群')[0].props.open, false);
+});
+
 test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle reportable faults cleanly', async () => {
   const runner = createHookRunner();
 

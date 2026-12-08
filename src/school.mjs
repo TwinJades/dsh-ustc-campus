@@ -51,12 +51,14 @@ bbCallback.searchParams.set('authProviderId', '_103_1');
 const bbLoginUrl = new URL('https://passport.ustc.edu.cn/login');
 bbLoginUrl.searchParams.set('service', bbCallback.href);
 const BB_RECOVERY_TIMEOUT_MS = 10_000;
-const BB_RECOVERY_BACKOFF_MS = 60_000;
+const BB_REJECTED_CREDENTIALS_BACKOFF_MS = 60_000;
 
 const bbAuthMessages = {
   pending: '正在连接 Blackboard，请稍后再试。',
   mfa: 'Blackboard 需要本人完成学校验证。请在校园页的「学号登录」里打开 Blackboard 验证窗口。',
-  expired: 'Blackboard 会话已失效，教务登录不受影响。请在校园页的「学号登录」里重新连接 Blackboard。'
+  expired: '本次未能自动连接 Blackboard；下次使用时会再试，教务登录不受影响。',
+  credentials: '学校未接受保存的凭据，无法自动连接 Blackboard。请核对保存的学号和密码。',
+  manual: '没有可用的自动登录凭据。可在校园页手动连接 Blackboard。'
 };
 
 function isBlackboardPortal(url) {
@@ -78,7 +80,7 @@ function accessError(code, message) {
 }
 
 function blackboardAuthError(state) {
-  return accessError({ pending: 'BB_LOGIN_PENDING', mfa: 'BB_MFA_REQUIRED', expired: 'BB_SESSION_EXPIRED' }[state], bbAuthMessages[state]);
+  return accessError({ pending: 'BB_LOGIN_PENDING', mfa: 'BB_MFA_REQUIRED' }[state] ?? 'BB_SESSION_EXPIRED', bbAuthMessages[state]);
 }
 const READ_CONTEXT_PATH = '/for-std/course-table';
 const READ_DATA_PATH = '/for-std/course-table/get-data';
@@ -1672,7 +1674,8 @@ export function createSchool({
   async function recoverBlackboard(liveRef) {
     if (liveRef.bbRecovery) return liveRef.bbRecovery;
     const last = liveRef.blackboard;
-    if (last && last.state !== 'connected' && now() - last.at < BB_RECOVERY_BACKOFF_MS) return last.state;
+    if (last?.state === 'mfa') return 'mfa';
+    if (last?.state === 'credentials' && now() - last.at < BB_REJECTED_CREDENTIALS_BACKOFF_MS) return 'credentials';
     const alive = () => !closed && !loggingOut && !changingAccount && !activeLogin && !loginStarting && !manualBlackboard && live === liveRef;
     liveRef.blackboard = { state: 'pending', at: now() };
     liveRef.bbRecovery = (async () => {
@@ -1691,11 +1694,11 @@ export function createSchool({
           if (isBlackboardCas(url)) {
             const text = await pageBodyText(page, remaining());
             if (CAS_MFA.test(text) && (submitted || /图形验证码|滑块/.test(text))) return 'mfa';
-            if (submitted && CAS_BAD_CREDENTIALS.test(text)) break;
+            if (submitted && CAS_BAD_CREDENTIALS.test(text)) return 'credentials';
             if (!submitted) {
-              if (record?.credentialPause === true || !vaultAvailable()) break;
+              if (record?.credentialPause === true || !vaultAvailable()) return 'manual';
               credentials ??= await readStoredCredentials() ?? false;
-              if (!credentials) break;
+              if (!credentials) return 'manual';
               const canSubmit = () => alive() && record?.credentialPause !== true && isBlackboardCas(parseUrl(page.url()));
               if (!canSubmit() || performance.now() >= end) break;
               const result = await submitOfficialLoginForm(page, credentials, canSubmit, remaining());
@@ -2553,8 +2556,9 @@ export function createSchool({
           if (error?.code !== 'authentication_required') throw error;
           if (manualBlackboard) throw blackboardAuthError(manualBlackboard.phase);
           if (!recover) {
-            liveRef.blackboard ??= { state: 'expired', at: -Infinity };
-            if (liveRef.blackboard.state === 'connected') liveRef.blackboard = { state: 'expired', at: -Infinity };
+            if (!liveRef.blackboard || liveRef.blackboard.state === 'connected') {
+              liveRef.blackboard = { state: 'expired', at: now() };
+            }
             throw blackboardAuthError(liveRef.blackboard.state);
           }
           const state = await recoverBlackboard(liveRef);

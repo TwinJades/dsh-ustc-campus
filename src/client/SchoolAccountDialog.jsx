@@ -294,14 +294,12 @@ export function SchoolAccountDialog({
             打开学校验证窗口
           </MdButton>
         ) : null}
-        {schoolStatus?.state === 'connected' ? (
+        {schoolStatus?.state === 'connected' && blackboard && blackboard.state !== 'connected' ? (
           <>
-            <div role="status" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-              {blackboard?.state === 'connected' ? 'Blackboard 已连接。' : blackboard?.message}
-            </div>
-            {blackboard?.state !== 'connected' ? (
+            <div role="status" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>{blackboard.message}</div>
+            {blackboard.state === 'mfa' || blackboard.state === 'manual' ? (
               <MdButton variant="outlined" disabled={busy} onClick={connectBlackboard}>
-                {blackboard?.state === 'mfa' ? '打开 Blackboard 验证窗口' : '连接 Blackboard'}
+                {blackboard.state === 'mfa' ? '打开 Blackboard 验证窗口' : '手动连接 Blackboard'}
               </MdButton>
             ) : null}
           </>

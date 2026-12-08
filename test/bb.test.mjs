@@ -161,6 +161,32 @@ test('submits once, verifies a new attempt and never posts again', async (t) => 
   assert.equal(fake.sim.posts, 1, 'repeated submit must not POST again');
 });
 
+test('a Blackboard session expiring during confirmation is restored before sending the assignment once', async t => {
+  const fake = createFake();
+  let expired = false, recoveries = 0;
+  const request = fake.context.request.get;
+  fake.context.request.get = async (...args) => expired
+    ? { status: () => 401, headers: () => ({}) }
+    : request(...args);
+  const bb = createBb({ withSchoolContext: async (callback, { recover }) => {
+    try { return await callback(fake.context); }
+    catch (error) {
+      if (!recover || error.code !== 'authentication_required') throw error;
+      recoveries++;
+      expired = false;
+      return callback(fake.context);
+    }
+  } });
+  const prepared = await bb.prepareSubmission({ courseId: COURSE, contentId: CONTENT, files: [material()] });
+  const result = await bb.submitAssignment({ preparationId: prepared.preparationId, expectedSha256: prepared.contentSha256 }, async () => {
+    expired = true;
+    return true;
+  });
+  assert.equal(result.state, 'verified');
+  assert.equal(recoveries, 1);
+  assert.equal(fake.sim.posts, 1);
+});
+
 test('a nonempty picker placeholder is blocked before POST; a legacy false-uncertain record does not block a fresh submission', async (t) => {
   const { bb, fake, dir } = makeBb(t);
   const args = { courseId: COURSE, contentId: CONTENT, files: [material()] };

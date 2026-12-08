@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl } from './api.mjs';
-import { CopyIcon, GitHubIcon, InfoIcon, RefreshIcon } from './icons.jsx';
+import { CopyIcon, GitHubIcon, InfoIcon, QQIcon, RefreshIcon } from './icons.jsx';
 import { FaultReportButton } from './IssueReportDialog.jsx';
-import { MdBadge, MdButton, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
+import { MdBadge, MdButton, MdDialog, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
 
 const POLL_INTERVAL_MS = 1500;
 const POLL_TIMEOUT_MS = 20_000;
+const QQ_GROUP_NUMBER = '1139146562';
 
 function isDisconnectError(err) {
   const msg = String(err?.message ?? '');
@@ -29,6 +30,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const [applying, setApplying] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
+  const [qqOpen, setQqOpen] = useState(false);
 
   const syncPosition = useCallback(() => {
     const el = drawerRef.current;
@@ -244,17 +246,22 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
               {versionText ? `当前版本 v${versionText}` : '正在读取版本信息…'}
             </div>
           </div>
-          {repoHref ? (
-            <SafeLink
-              href={repoHref}
-              className="uc-icon-btn"
-              showIcon={false}
-              aria-label="打开项目 GitHub 仓库（新窗口）"
-              title="项目 GitHub 仓库"
-            >
-              <GitHubIcon />
-            </SafeLink>
-          ) : null}
+          <div className="uc-account-row">
+            <MdIconButton label="查看 QQ 群号" aria-haspopup="dialog" onClick={() => setQqOpen(true)}>
+              <QQIcon />
+            </MdIconButton>
+            {repoHref ? (
+              <SafeLink
+                href={repoHref}
+                className="uc-icon-btn"
+                showIcon={false}
+                aria-label="打开项目 GitHub 仓库（新窗口）"
+                title="项目 GitHub 仓库"
+              >
+                <GitHubIcon />
+              </SafeLink>
+            ) : null}
+          </div>
         </div>
 
         {check ? (
@@ -374,6 +381,15 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
           ) : null}
         </div>
       </div>
+      <MdDialog
+        open={qqOpen}
+        onClose={() => setQqOpen(false)}
+        title="QQ交流群"
+        size="sm"
+        footer={<MdButton variant="tonal" autoFocus onClick={() => setQqOpen(false)}>关闭</MdButton>}
+      >
+        <p className="uc-tabular" style={{ margin: 0 }}>群号：<strong>{QQ_GROUP_NUMBER}</strong></p>
+      </MdDialog>
     </div>
   );
 }
