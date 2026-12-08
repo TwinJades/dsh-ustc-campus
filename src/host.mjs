@@ -21,7 +21,6 @@ import { approvalFailure, approvalText } from './approval.mjs';
 import { createNotifAi } from './notifai.mjs';
 import { createUpdater } from './updater.mjs';
 import { classifyError, makeFault } from './faults.mjs';
-import { createIssueReporter } from './issue-report.mjs';
 
 const BB_UPLOAD_LIMIT = 51 * 1024 * 1024;
 
@@ -89,17 +88,10 @@ export function apply(ctx) {
     findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
   });
   const updater = createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
-  const reporter = createIssueReporter();
   const localOps = new Map([
     ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
     ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
-    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate],
-    ['report-issue-preview', data => reporter.preview(data)],
-    ['report-issue-submit', data => {
-      if (data?.confirm !== true) throw new CampusInputError('请先确认要公开的内容再发送。');
-      const { confirm: _confirm, ...payload } = data;
-      return reporter.submitConfirmed(payload);
-    }]
+    ['plugin-info', updater.info], ['plugin-check-update', updater.checkUpdate], ['plugin-apply-update', updater.applyUpdate]
   ]);
   const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
   const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});

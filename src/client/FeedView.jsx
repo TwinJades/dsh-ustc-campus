@@ -11,7 +11,7 @@ import {
   writeStoredInterests
 } from './api.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 import {
   BookmarkIcon,
   ChevronLeftIcon,

@@ -8,7 +8,7 @@ import {
   shCurrentMinutes,
   shIsoDate
 } from './api.mjs';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 import {
   AccountIcon,
   BusIcon,

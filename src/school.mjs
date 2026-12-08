@@ -50,13 +50,18 @@ bbCallback.searchParams.set('returnUrl', `${BB_ORIGIN}${BB_PORTAL_PATH}`);
 bbCallback.searchParams.set('authProviderId', '_103_1');
 const bbLoginUrl = new URL('https://passport.ustc.edu.cn/login');
 bbLoginUrl.searchParams.set('service', bbCallback.href);
+const bbPortalUrl = `${BB_ORIGIN}${BB_PORTAL_PATH}`;
+const BB_GATEWAY_PATH = '/nginx_auth/';
+const BB_GATEWAY_LOGIN_PATH = `${BB_GATEWAY_PATH}login.php`;
+// The official gateway's Login link encodes the original BB destination as hex.
+const bbGatewayLoginUrl = `${BB_ORIGIN}${BB_GATEWAY_LOGIN_PATH}?next=${Buffer.from(bbPortalUrl).toString('hex')}`;
 const BB_RECOVERY_TIMEOUT_MS = 10_000;
 const BB_REJECTED_CREDENTIALS_BACKOFF_MS = 60_000;
 
 const bbAuthMessages = {
   pending: '正在连接 Blackboard，请稍后再试。',
   mfa: 'Blackboard 需要本人完成学校验证。请在校园页的「学号登录」里打开 Blackboard 验证窗口。',
-  expired: '本次未能自动连接 Blackboard；下次使用时会再试，教务登录不受影响。',
+  expired: 'Blackboard 的官方认证未完成，本次操作没有完成。教务账号仍已连接。',
   credentials: '学校未接受保存的凭据，无法自动连接 Blackboard。请核对保存的学号和密码。',
   manual: '没有可用的自动登录凭据。可在校园页手动连接 Blackboard。'
 };
@@ -69,6 +74,7 @@ function isBlackboardPortal(url) {
 function isBlackboardCas(url) {
   if (!exactLoginUrl(url)) return false;
   const service = parseUrl(url.searchParams.get('service'));
+  if (service?.href === bbGatewayLoginUrl) return true;
   // The only credential-bearing service is Blackboard's configured provider.
   return service?.origin === BB_ORIGIN && service.pathname === BB_CALLBACK_PATH
     && service.searchParams.get('returnUrl') === `${BB_ORIGIN}${BB_PORTAL_PATH}`
@@ -1663,12 +1669,24 @@ export function createSchool({
     const page = await context.newPage();
     try {
       await restrictSchoolPage(page, BB_AUTH_ORIGINS);
-      await page.goto(bbLoginUrl.href, { waitUntil: 'domcontentloaded', timeout });
+      await page.goto(bbPortalUrl, { waitUntil: 'domcontentloaded', timeout });
       return page;
     } catch (error) {
       await closeQuietly(page);
       throw error;
     }
+  }
+
+  async function continueBlackboardLogin(page, url, followed, timeout) {
+    if (url.origin !== BB_ORIGIN) return false;
+    const gateway = url.pathname === BB_GATEWAY_PATH;
+    if (!gateway && url.pathname !== '/' && !url.pathname.startsWith('/webapps/login')
+      && !(isBlackboardPortal(url) && (await visibleItems(page, 'form#loginForm')).length)) return false;
+    const target = gateway ? bbGatewayLoginUrl : bbLoginUrl.href;
+    if (followed.has(target)) return false;
+    followed.add(target);
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout });
+    return true;
   }
 
   async function recoverBlackboard(liveRef) {
@@ -1686,16 +1704,21 @@ export function createSchool({
         const remaining = () => Math.max(1, Math.ceil(end - performance.now()));
         page = await blackboardPage(liveRef.context, remaining());
         let credentials;
-        let submitted = false;
+        const submitted = new Set();
+        const followed = new Set();
         while (alive() && !page.isClosed() && performance.now() < end) {
           const url = parseUrl(page.url());
           if (!url || !BB_AUTH_ORIGINS.has(url.origin)) break;
+          if (await continueBlackboardLogin(page, url, followed, remaining())) continue;
           if (isBlackboardPortal(url)) return 'connected';
           if (isBlackboardCas(url)) {
+            // The network gateway and Blackboard can each request a CAS ticket.
+            const service = url.searchParams.get('service');
+            const sent = submitted.has(service);
             const text = await pageBodyText(page, remaining());
-            if (CAS_MFA.test(text) && (submitted || /图形验证码|滑块/.test(text))) return 'mfa';
-            if (submitted && CAS_BAD_CREDENTIALS.test(text)) return 'credentials';
-            if (!submitted) {
+            if (CAS_MFA.test(text) && (sent || /图形验证码|滑块/.test(text))) return 'mfa';
+            if (sent && CAS_BAD_CREDENTIALS.test(text)) return 'credentials';
+            if (!sent) {
               if (record?.credentialPause === true || !vaultAvailable()) return 'manual';
               credentials ??= await readStoredCredentials() ?? false;
               if (!credentials) return 'manual';
@@ -1703,7 +1726,7 @@ export function createSchool({
               if (!canSubmit() || performance.now() >= end) break;
               const result = await submitOfficialLoginForm(page, credentials, canSubmit, remaining());
               if (result.kind === 'origin' || result.kind === 'unavailable') break;
-              submitted = result.kind === 'submitted';
+              if (result.kind === 'submitted') submitted.add(service);
             }
           } else if (url.hostname === CAS_HOST && CAS_MFA.test(await pageBodyText(page, remaining()))) {
             return 'mfa';
@@ -1754,9 +1777,11 @@ export function createSchool({
         const { context } = session.browser;
         session.page = await blackboardPage(context, requestMs);
         const end = now() + loginMs;
+        const followed = new Set();
         while (active() && now() < end && !session.page.isClosed()) {
           const url = parseUrl(session.page.url());
           if (!url || !BB_AUTH_ORIGINS.has(url.origin)) break;
+          if (await continueBlackboardLogin(session.page, url, followed, requestMs)) continue;
           if (isBlackboardPortal(url)) {
             const probe = await context.newPage();
             try {

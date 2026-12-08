@@ -8,7 +8,7 @@
 
 | 改什么 | 从哪里读 | 定向测试 |
 | --- | --- | --- |
-| 宿主槽位、侧栏、工作台导航、主题、共用组件 | [client.mjs](../src/client.mjs) 注册主区、侧栏和工具卡；[CampusApp.jsx](../src/client/CampusApp.jsx) 组装页面；[api.mjs](../src/client/api.mjs) 管主题偏好，[material.mjs](../src/material.mjs) 管样式，[ui.jsx](../src/client/ui.jsx) 管共用组件；[PluginInfoDrawer.jsx](../src/client/PluginInfoDrawer.jsx) 管顶栏信息与更新抽屉，[FeedProfileDialog.jsx](../src/client/FeedProfileDialog.jsx) 管共用兴趣画像与脱敏身份弹窗，[IssueReportDialog.jsx](../src/client/IssueReportDialog.jsx) 管桌面端故障预览与确认上报 | `client-v2.test.mjs`（先构建）、`theme.test.mjs` |
+| 宿主槽位、侧栏、工作台导航、主题、共用组件 | [client.mjs](../src/client.mjs) 注册主区、侧栏和工具卡；[CampusApp.jsx](../src/client/CampusApp.jsx) 组装页面；[api.mjs](../src/client/api.mjs) 管主题偏好，[material.mjs](../src/material.mjs) 管样式，[ui.jsx](../src/client/ui.jsx) 管共用组件；[PluginInfoDrawer.jsx](../src/client/PluginInfoDrawer.jsx) 管信息与更新，[FeedProfileDialog.jsx](../src/client/FeedProfileDialog.jsx) 管兴趣与脱敏身份；[fault-diagnosis.mjs](../src/client/fault-diagnosis.mjs) 从故障按钮启动独立宿主会话 | `client-v2.test.mjs`（先构建）、`theme.test.mjs` |
 | 周历叠课、重叠时段、截止点 | [AgendaView.jsx](../src/client/AgendaView.jsx) 渲染，[week-layout.mjs](../src/week-layout.mjs) 计算布局；自动同步的数据由 [account-data.mjs](../src/account-data.mjs) 汇集 | `week-layout.test.mjs`、`owner-cache.test.mjs` |
 | ICS 导入、本地待办／便笺、隐藏与恢复 | [AgendaView.jsx](../src/client/AgendaView.jsx) → [state.mjs](../src/state.mjs) → [calendar.mjs](../src/calendar.mjs) / [local-items.mjs](../src/local-items.mjs) | `calendar.test.mjs`、`state.test.mjs`、`local-items.test.mjs`；影响对话时加 `mcp.test.mjs` |
 | 未登录演示 | [demo-agenda.mjs](../src/demo-agenda.mjs) 按所看的北京时间周生成合成条目，[host.mjs](../src/host.mjs) 决定能否导入或显示。仅存导入开关，不写入本地事项或个人快照 | `demo-agenda.test.mjs`、`week-layout.test.mjs` |
@@ -17,7 +17,7 @@
 ## 账号与数据
 
 - **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 Windows 凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
-- **Blackboard 会话**：学校账号仍有效时，`school.mjs` 独立恢复 Blackboard，并通过 `school-status.blackboard` 区分处理中、等待验证和已失效。`bb-login` 只由桌面打开验证窗口；独立窗口必须重新核实教务账号归属，才把 Blackboard 的会话交回当前学校浏览器。不会重放已经开始的作业提交。
+- **Blackboard 会话**：业务调用需要时才从 Blackboard 官方入口恢复登录，兼容校外访问验证跳转。复用有效会话，不在后台保活；普通 Blackboard 过期不改写教务连接状态。`bb-login` 只由桌面打开本人验证窗口；独立窗口重新核实教务账号归属后才交回会话。不会重放已经开始的作业提交。
 - **个人快照与后台同步**：[account-data.mjs](../src/account-data.mjs) 和 [snapshot-cache.mjs](../src/snapshot-cache.mjs) 管个人缓存。退出或换号时，Host 撤销旧账号的在途任务和确认，再清理个人缓存；测试须覆盖旧请求晚到时不能把数据写回来。对应 `owner-cache.test.mjs`。
 - **校园身份画像**：[campus-identity.mjs](../src/campus-identity.mjs) 只保留白名单学籍字段，结合校务快照推导常用园区和五育缺口。退出学校账号清理个人校务快照，但保留已提取的粗粒度画像；另一学校账号不会继承。工作台的「清除画像」须二次确认，清空后暂停自动识别。
 - **本地日程和公开缓存**：[state.mjs](../src/state.mjs) 管导入日历、用户事项、收藏和资讯偏好；班车使用 [campus-transit.mjs](../src/campus-transit.mjs) 的独立公开缓存。不要把本地用户事项或公开班车缓存划入退出学校账号时清理的个人快照。对应 `state.test.mjs`、`local-items.test.mjs`、`owner-cache.test.mjs` 和 `campus-transit.test.mjs`。
@@ -41,7 +41,7 @@
 2. 对话中的西区／高新预约、高新取消预约和二课报名／取消先准备草稿，再由 [tools.mjs](../src/tools.mjs) 通过 [approval.mjs](../src/approval.mjs) 发起主对话确认。校园页二课入口复用同一套资格校验与结果核对，但在自己的确认界面提交，不接收对话草稿。**Blackboard 有两条路径**：用户明确指定完整本机路径时走 `bb_submit_assignment`；手动选附件时先准备、在校园页核对并冻结附件，再用 `campus_submit_bb` 确认提交。
 3. 写入结果应区分已核实、待核实和未提交；保留官方复查入口或可定位的本地深链。待核实时查状态，不自动重发写请求。校方写入、核实和本地同步是不同步骤。
 4. 改工具名、参数、结果或注册条件时，沿 `mcp.mjs` → `mcp-host.mjs` → `host.mjs` 查调用链；有原生确认的再查 `tools.mjs`，有对话卡的再查 `client.mjs` 和 `ToolCards.jsx`。用 `mcp.test.mjs` 验证 stdio 行为，再按业务补测；改卡片时加 `client-v2.test.mjs` 和实际桌面验收。
-5. [faults.mjs](../src/faults.mjs) 统一将各模块、Host、MCP、原生工具与桌面的运行故障归一化为脱敏类别；[issue-report.mjs](../src/issue-report.mjs) 从白名单字段构造自动报错，或为用户描述的问题、建议准备公开草稿；只有 `tools.mjs` 收到主对话确认或桌面在 `IssueReportDialog.jsx` 明确点「确认发送」后才调用 GitHub CLI。`mcp.mjs` 的故障提示不传工具参数或原始错误。对应 `issue-report.test.mjs` 和 `mcp.test.mjs`。
+5. [faults.mjs](../src/faults.mjs) 在业务、Host、MCP、原生工具与桌面之间传递结构化故障。桌面只把允许的入口名和故障类别带入新会话，不附原始错误、工具参数或日志。AI 可以在本机只读排查。对外发布统一走 `tools.mjs` 的 `campus_report_issue`：[issue-report.mjs](../src/issue-report.mjs) 再脱敏并生成完整预览，主对话本人确认后才调用 GitHub CLI。对应 `client-v2.test.mjs`、`issue-report.test.mjs`、`mcp.test.mjs`。
 
 ### 对话工具索引
 

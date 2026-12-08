@@ -373,7 +373,7 @@ test('campus_report_issue waits for userQuestions and is bound to the live conse
   assert.deepEqual(events.at(-2), { step: 'questions', questions: ['issue_report'] });
 });
 
-test('all fault categories, desktop tools, preview/submitConfirmed, and native tool fault classification work uniformly', async (t) => {
+test('desktop faults can be reported from the main conversation and native tools classify faults uniformly', async (t) => {
   const { FAULT_CATEGORIES } = await import('../src/faults.mjs');
   const { composeReport } = await import('../src/issue-report.mjs');
   const { reporter, calls } = fakeGh();
@@ -385,12 +385,15 @@ test('all fault categories, desktop tools, preview/submitConfirmed, and native t
     assert.match(built.body, /插件版本：0\.4\.2/);
   }
 
-  const prev = reporter.preview({ mode: 'automatic', tool: 'desktop_updater', kind: 'update' });
-  assert.equal(prev.ok, true);
-  assert.match(prev.title, /^\[问题\] desktop_updater 更新失败/);
-  assert.equal(calls.length, 0, 'preview must not invoke gh');
+  const args = { mode: 'automatic', tool: 'desktop_updater', kind: 'update' };
+  const cancelled = await reporter.report(args, (_operation, preview) => {
+    assert.match(preview, /\[问题\] desktop_updater 更新失败/);
+    return 'cancelled';
+  });
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(calls.length, 0);
 
-  const submitted = await reporter.submitConfirmed({ mode: 'automatic', tool: 'desktop_updater', kind: 'update' });
+  const submitted = await reporter.report(args, () => 'approved');
   assert.equal(submitted.state, 'posted');
   assert.equal(calls.length, 2);
 

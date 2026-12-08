@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { campusApi, faultOf, safeExternalUrl } from './api.mjs';
 import { BookmarkIcon, DownloadIcon, RefreshIcon, TaskCheckIcon } from './icons.jsx';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 import { SafeMarkdown } from './SafeMarkdown.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 

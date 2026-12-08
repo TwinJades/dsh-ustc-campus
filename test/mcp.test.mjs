@@ -1242,7 +1242,7 @@ test('BB tools keep scoped authentication separate and offer an issue only for o
     const result = parseText(await list({}));
     assert.equal(result.state, state);
     assert.equal(result.report, undefined);
-    assert.equal(result.review.url, 'https://ustc-campus.invalid/school');
+    assert.equal(result.review?.url, reason.endsWith('_MFA_REQUIRED') ? 'https://ustc-campus.invalid/school' : undefined);
   }
   const invalid = await list({ term: 'wrong' });
   assert.equal(invalid.isError, true);

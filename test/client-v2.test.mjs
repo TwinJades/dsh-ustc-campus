@@ -97,7 +97,7 @@ test('dist/client.js bundles cleanly with react external only and registers all 
     throw new Error(`Unexpected external require: ${id}`);
   });
   assert.deepEqual([...requiredModules], ['react']);
-  assert.deepEqual(Array.from(exports.inject), ['slots', 'layout']);
+  assert.deepEqual(Array.from(exports.inject), ['slots', 'layout', 'sessions', 'uiWorkspace']);
 
   const registered = [];
   const effects = [];
@@ -1044,7 +1044,7 @@ test('plugin info opens a dismissible QQ group number panel before the GitHub li
   assert.equal(runner.find(tree, n => n.props?.title === 'QQ交流群')[0].props.open, false);
 });
 
-test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle reportable faults cleanly', async () => {
+test('SchoolAccountDialog and PluginInfoDrawer surface reportable faults', async () => {
   const runner = createHookRunner();
 
   // 1. SchoolAccountDialog shows 报告问题 ONLY when schoolStatus.fault.reportable is true
@@ -1082,6 +1082,13 @@ test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle report
   }
   assert.equal(reported.length, 1);
   assert.equal(reported[0].tool, 'desktop_school_login');
+
+  const bbStatus = state => ({ state: 'connected', blackboard: { state, message: 'BB 后台诊断文字' } });
+  for (const state of ['expired', 'pending', 'mfa']) {
+    const tree = runner.mount(SchoolAccountDialog, { open: true, schoolStatus: bbStatus(state) });
+    assert.doesNotMatch(runner.textOf(tree), /BB 后台诊断文字/);
+    assert.equal(runner.textOf(tree).includes('打开 Blackboard 验证窗口'), state === 'mfa');
+  }
 
   // 2. PluginInfoDrawer shows 报告问题 on check.fault / job.fault
   const drawerCode = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
@@ -1126,78 +1133,42 @@ test('SchoolAccountDialog, PluginInfoDrawer, and IssueReportDialog handle report
   clickDrawerBtn.props.onClick();
   assert.equal(drawerReports[0].tool, 'desktop_updater');
 
-  // 3. IssueReportDialog loads preview, cancel submits nothing, confirm submits with confirm: true
-  const dialogCode = await bundleClientModule('src/client/IssueReportDialog.jsx');
-  const calls = [];
-  const iRunner = createHookRunner();
-  const { IssueReportDialog } = runBundled(dialogCode, iRunner.react, {
-    fetch: async (_u, init) => {
-      const body = JSON.parse(init.body);
-      calls.push(body);
-      if (body.op === 'report-issue-preview') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            value: {
-              ok: true,
-              title: '[问题] desktop_updater 更新失败（v0.4.2）',
-              body: '工具：desktop_updater\n类别：插件更新失败'
-            }
-          })
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          value: { state: 'posted', url: 'https://github.com/TwinJades/dsh-ustc-campus/issues/100', message: '已发送' }
-        })
-      };
-    }
-  });
-  let closes = 0;
-  const target = { tool: 'desktop_updater', fault: { category: 'update', code: 'update_download_failed', reportable: true } };
-  let dlgTree = iRunner.mount(IssueReportDialog, { open: true, target, onClose: () => { closes++; } });
-  await iRunner.flushEffects();
-  await iRunner.settle();
-  dlgTree = iRunner.render(IssueReportDialog, { open: true, target, onClose: () => { closes++; } });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].op, 'report-issue-preview');
-  assert.ok(iRunner.textOf(dlgTree).includes('[问题] desktop_updater 更新失败'));
+});
 
-  const cancelBtn = iRunner.find(dlgTree, (n) => n.props?.onClick && iRunner.textOf(n) === '取消')[0];
-  cancelBtn.props.onClick();
-  assert.equal(closes, 1);
-  assert.equal(calls.length, 1, 'cancel must not call report-issue-submit');
-
-  const submitBtn = iRunner.find(dlgTree, (n) => n.props?.onClick && iRunner.textOf(n) === '确认发送')[0];
-  await submitBtn.props.onClick();
-  await iRunner.settle();
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].op, 'report-issue-submit');
-  assert.equal(calls[1].data.confirm, true);
-  assert.equal(calls[1].data.tool, 'desktop_updater');
-  assert.equal(calls[1].data.kind, 'update');
-  dlgTree = iRunner.render(IssueReportDialog, { open: true, target, onClose() {} });
-  assert.ok(iRunner.textOf(dlgTree).includes('查看已发布的 GitHub Issue'));
-
-  const lostRunner = createHookRunner();
-  const { IssueReportDialog: LostReport } = runBundled(dialogCode, lostRunner.react, {
-    fetch: async (_url, init) => {
-      if (JSON.parse(init.body).op === 'report-issue-submit') throw new TypeError('connection lost');
-      return { ok: true, status: 200, json: async () => ({ value: { ok: true, title: '问题', body: '说明' } }) };
-    }
-  });
-  const lostProps = { open: true, target, onClose() {} };
-  lostRunner.mount(LostReport, lostProps);
-  await lostRunner.flushEffects();
-  await lostRunner.settle();
-  const confirm = lostRunner.find(lostRunner.render(LostReport, lostProps), n => lostRunner.textOf(n) === '确认发送' && n.props?.onClick)[0];
-  await confirm.props.onClick();
-  await lostRunner.settle();
-  const lostTree = lostRunner.render(LostReport, lostProps);
-  assert.match(lostRunner.textOf(lostTree), /不要重复发送/);
-  assert.match(lostRunner.textOf(lostTree), /打开项目 GitHub Issues 列表确认/);
-  assert.doesNotMatch(lostRunner.textOf(lostTree), /确认发送/);
+test('desktop diagnosis sends only allowed fault metadata to a fresh conversation', async () => {
+  const { openFaultDiagnosis } = await import('../src/client/fault-diagnosis.mjs');
+  const opened = [], messages = [];
+  let nextId = 0, accept = true;
+  const ctx = {
+    sessions: {
+      async create(options) {
+        assert.equal(options, undefined, 'do not reuse an existing chat or draft');
+        return `diagnosis-${++nextId}`;
+      },
+      using: async (id, _options, run) => run({ binding: { session: {
+        async prompt(content, mode) {
+          messages.push({ id, content, mode });
+          return { ok: accept };
+        }
+      } } })
+    },
+    uiWorkspace: { openSession: id => opened.push(id) }
+  };
+  const fault = { reportable: true, category: 'uncertain', code: 'private_code', message: 'private_raw_error' };
+  await openFaultDiagnosis(ctx, 'arbitrary_tool_with_user_data', fault);
+  await openFaultDiagnosis(ctx, 'desktop_bb_upload', { ...fault, category: 'arbitrary_private_value' });
+  await openFaultDiagnosis(ctx, 'desktop_bb_upload', { ...fault, reportable: false });
+  await openFaultDiagnosis(ctx, 'desktop_bb_upload', fault);
+  await openFaultDiagnosis(ctx, 'desktop_updater', { ...fault, category: 'update' });
+  assert.deepEqual(opened, ['diagnosis-1', 'diagnosis-2']);
+  assert.deepEqual(messages.map(item => [item.id, item.mode]), [['diagnosis-1', 'queue'], ['diagnosis-2', 'queue']]);
+  const [{ type, text }] = messages[0].content;
+  assert.equal(type, 'text');
+  assert.match(text, /desktop_bb_upload.*uncertain/);
+  assert.match(text, /核对官方记录，不要重交/);
+  assert.match(text, /我同意后才可调用 campus_report_issue/);
+  assert.doesNotMatch(text, /private_code|private_raw_error/);
+  accept = false;
+  await assert.rejects(openFaultDiagnosis(ctx, 'desktop_updater', { ...fault, category: 'update' }));
+  assert.deepEqual(opened, ['diagnosis-1', 'diagnosis-2'], 'do not switch to an empty chat when the prompt is rejected');
 });

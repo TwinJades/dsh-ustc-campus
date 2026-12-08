@@ -42,9 +42,9 @@ export function apply(ctx) {
   const reporter = createIssueReporter();
   ctx.inject(['userQuestions'], scope=>{
     scope.tools.register(defineTool({name:'campus_report_issue',
-      description:'把插件运行问题、功能建议或一般反馈公开发送到作者的 GitHub 仓库 github.com/TwinJades/dsh-ustc-campus。某个工具真实运行失败（超时、内部错误）后，或用户表达想告诉作者、提出相关功能建议时主动调用：先问用户是否愿意，再按情况选择方式。automatic 方式只传失败的工具名和故障类别，不接受标题、正文、参数、报错内容或日志；bug 方式用用户描述的 title 和 body 报告具体问题；suggestion 方式用于功能建议和一般反馈。每次调用只发送一份报告，都在对话里展示将要公开的全文并经用户本人同意后才提交，用户拒绝时不要重试。',
+      description:'把科大校园工作台的运行故障、功能建议或一般反馈公开发送到作者的 GitHub 仓库。只读排查后的故障用 bug：写清现象、脱敏证据和复现步骤，区分已确认和未确认，不外发个人信息、账号、密钥、原始日志或本机路径。缺少诊断信息时可用 automatic，仅接受工具名和故障类别。功能建议用 suggestion。每次调用都展示即将公开的全文并请用户本人确认；拒绝或发送结果不明时不要重试。',
       parameters:{
-        mode:{ type:'string', required:true, enum:['automatic','bug','suggestion'], description:'automatic：工具失败后只凭工具名和类别生成；bug：用户描述的具体问题；suggestion：功能建议和一般反馈。' },
+        mode:{ type:'string', required:true, enum:['automatic','bug','suggestion'], description:'automatic：只用工具名和故障类别；bug：经脱敏的故障详情；suggestion：功能建议和一般反馈。' },
         tool:{ type:'string', description:'automatic 专用：真实运行失败的工具名，如 campus_shuttle。' },
         kind:optional('automatic 专用：故障类别。', [...FAULT_CATEGORIES]),
         title:{ type:'string', description:'bug／suggestion 专用：1–120 字的标题。' },

@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { approvalFailure } from './approval.mjs';
-import { FAULT_CATEGORIES } from './faults.mjs';
+import { DESKTOP_FAULT_TOOLS, FAULT_CATEGORIES } from './faults.mjs';
 
 export const REPOSITORY = 'TwinJades/dsh-ustc-campus';
 export const ISSUES_URL = `https://github.com/${REPOSITORY}/issues`;
@@ -24,8 +24,7 @@ const REPORTABLE_TOOLS = new Set([
   'bb_list_courses', 'bb_list_assignments', 'bb_inspect_assignment', 'bb_submit_assignment', 'bb_request_submission', 'bb_submission_status',
   'campus_feed_feedback', 'campus_tune_feed_topic', 'campus_custom_feeds', 'campus_save_event',
   'campus_submit_bb', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action',
-  'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_notifai', 'desktop_services',
-  'desktop_training_plan', 'desktop_updater', 'desktop_youth', 'desktop_bb_upload', 'desktop_library_booking'
+  ...DESKTOP_FAULT_TOOLS
 ]);
 const KINDS = Object.freeze({
   timeout: { label: '超时或没有响应', title: '超时' },
@@ -187,25 +186,6 @@ export function createIssueReporter({ command = 'gh', prefix = [], run = runGh, 
     return { state: 'unknown', message: `GitHub CLI 没有返回可确认的地址，无法确定是否已经发布。${CHECK_LIST}` };
   }
   return {
-    preview(args) {
-      const report = composeReport(args, env);
-      if (!report.ok) return { ok: false, state: 'invalid', message: report.message };
-      return {
-        ok: true,
-        operation: report.operation,
-        title: report.title,
-        body: report.body,
-        previewText: preview(report),
-        draft: withDraft({ title: report.title, body: report.body }).draft,
-        redactions: report.redactions
-      };
-    },
-    async submitConfirmed(args, signal) {
-      const report = composeReport(args, env);
-      if (!report.ok) return { state: 'invalid', message: report.message };
-      if (signal?.aborted) return { state: 'unavailable', message: approvalFailure('unavailable') };
-      return { ...await submit(report, signal), ...(report.redactions ? { redactions: report.redactions } : {}) };
-    },
     async report(args, approve, signal) {
       const report = composeReport(args, env);
       if (!report.ok) return { state: 'invalid', message: report.message };

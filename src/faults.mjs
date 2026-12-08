@@ -87,6 +87,11 @@ const NON_REPORTABLE_RESULT_STATES = new Set([
   'confirmation_required'
 ]);
 
+export const DESKTOP_FAULT_TOOLS = Object.freeze([
+  'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_notifai', 'desktop_services',
+  'desktop_training_plan', 'desktop_updater', 'desktop_youth', 'desktop_bb_upload', 'desktop_library_booking'
+]);
+
 export function makeFault(category, code = null) {
   const normalized = FAULT_SET.has(category) ? category : 'internal';
   const safeCode = typeof code === 'string' && CODE_RE.test(code) ? code : null;
@@ -203,8 +208,8 @@ export function reportOffer(tool, faultOrCode) {
   }
   if (!kind || !FAULT_SET.has(kind)) return null;
   const instruction = kind === 'uncertain'
-    ? '提交结果未核实，请提醒用户先查看官方记录、不要重复提交，并可调用此工具请用户确认是否报告。'
-    : '可调用此工具直接请用户确认是否报告；不要把原请求、日志或账号数据交给报告工具。';
+    ? '提交结果未核实。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。'
+    : '可在本对话中只读排查，并在用户愿意时提供报告草稿。报告不得包含个人信息、原请求或日志。';
   return {
     tool: 'campus_report_issue',
     args: { mode: 'automatic', tool, kind },

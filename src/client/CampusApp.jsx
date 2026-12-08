@@ -16,7 +16,6 @@ import { AgendaView } from './AgendaView.jsx';
 import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
 import { FeedView } from './FeedView.jsx';
-import { IssueReportDialog } from './IssueReportDialog.jsx';
 import {
   CalendarIcon,
   NewspaperIcon,
@@ -37,7 +36,7 @@ const NAV_ITEMS = {
   notifai: { label: 'NotifAI', subtitle: '全校公开通知 · 摘要与截止', icon: NotifAiIcon }
 };
 
-export function CampusApp() {
+export function CampusApp({ openFaultDiagnosis }) {
   const [navOrder, setNavOrder] = useState(getNavOrder);
   const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'agenda');
   const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'agenda']));
@@ -52,13 +51,7 @@ export function CampusApp() {
   const [focusTarget, setFocusTarget] = useState(null);
   const [bbDialogState, setBbDialogState] = useState({ open: false, bbId: null });
   const [libDialogState, setLibDialogState] = useState({ open: false, planId: null });
-  const [reportTarget, setReportTarget] = useState(null);
-
-  const handleReportFault = useCallback((tool, fault) => {
-    if (tool && fault?.reportable === true) {
-      setReportTarget({ tool, fault });
-    }
-  }, []);
+  const openingDiagnosisRef = useRef(false);
 
   // Snackbar & polling refs
   const [snackbar, setSnackbar] = useState(null);
@@ -106,6 +99,18 @@ export function CampusApp() {
       snackTimerRef.current = null;
     }, SNACKBAR_DURATION_MS);
   }, []);
+
+  const handleReportFault = useCallback(async (tool, fault) => {
+    if (openingDiagnosisRef.current) return;
+    openingDiagnosisRef.current = true;
+    try {
+      await openFaultDiagnosis(tool, fault);
+    } catch {
+      showSnackbar({ message: '未能启动 AI 诊断。可在主对话里请 AI 排查并向作者反馈。' });
+    } finally {
+      openingDiagnosisRef.current = false;
+    }
+  }, [openFaultDiagnosis, showSnackbar]);
 
   useEffect(() => () => {
     if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
@@ -290,14 +295,6 @@ export function CampusApp() {
         onAccountChanged={() => setAccountVersion((v) => v + 1)}
         onWatchPending={startWatchingPending}
         onReportFault={handleReportFault}
-      />
-
-      {/* Fault Report Dialog */}
-      <IssueReportDialog
-        open={Boolean(reportTarget)}
-        target={reportTarget}
-        onClose={() => setReportTarget(null)}
-        onShowSnackbar={showSnackbar}
       />
 
       {/* Hidden Deep-Link Compatibility Dialogs */}

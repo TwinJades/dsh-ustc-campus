@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { campusApi, campusUploadBb, faultOf, shIsoDate } from './api.mjs';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 
 const BB_STATES = {
   ready: { label: '等待本人确认', tone: 'primary' },

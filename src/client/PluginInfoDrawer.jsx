@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl } from './api.mjs';
 import { CopyIcon, GitHubIcon, InfoIcon, QQIcon, RefreshIcon } from './icons.jsx';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 import { MdBadge, MdButton, MdDialog, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
 
 const POLL_INTERVAL_MS = 1500;

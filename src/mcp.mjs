@@ -1048,8 +1048,12 @@ function registerTools(server) {
     if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
     if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
     const out=transform?transform(reply.value):reply.value;
-    const auth = op.startsWith('bb-') && /^(?:school_login_pending|school_mfa_required|bb_login_pending|bb_mfa_required|bb_session_expired)$/.test(out.state);
-    return textResult(withReport(out, name), auth ? BLACKBOARD_LOGIN_LINK : typeof review==='function'?review(reply.value):review);
+    const bbState = op.startsWith('bb-') ? out.state : null;
+    const needsVerification = bbState === 'school_mfa_required' || bbState === 'bb_mfa_required';
+    const reviewLink = needsVerification ? BLACKBOARD_LOGIN_LINK
+      : ['school_login_pending', 'bb_login_pending', 'bb_session_expired'].includes(bbState) ? null
+        : typeof review === 'function' ? review(reply.value) : review;
+    return textResult(withReport(out, name), reviewLink);
   });
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();

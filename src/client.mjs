@@ -15,8 +15,9 @@ import {
   ShuttleToolCard,
   withToolCardBoundary
 } from './client/ToolCards.jsx';
+import { openFaultDiagnosis } from './client/fault-diagnosis.mjs';
 
-export const inject = ['slots', 'layout'];
+export const inject = ['slots', 'layout', 'sessions', 'uiWorkspace'];
 
 const TOOL_VIEW_COMPONENTS = [
   ['mcp__ustc_campus__calendar_edit', withToolCardBoundary(CalendarToolCard)],
@@ -60,7 +61,10 @@ export function apply(ctx) {
     };
   });
 
-  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, CampusApp));
+  function CampusPanel(props) {
+    return React.createElement(CampusApp, { ...props, openFaultDiagnosis: (tool, fault) => openFaultDiagnosis(ctx, tool, fault) });
+  }
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, CampusPanel));
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
     id: PANEL_ID,

@@ -1985,10 +1985,41 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
   assert.equal(pages, 1);
   assert.equal(page.clicks, 1);
   assert.equal(vault.state.reads, 1);
-  const start = new URL(page.gotos[0]);
-  assert.equal(start.origin, 'https://passport.ustc.edu.cn');
-  assert.equal(start.searchParams.get('service'), bbTestService);
+  assert.equal(page.gotos[0], BB_TEST_PORTAL);
   assert.equal(school.status().blackboard.state, 'connected');
+});
+
+test('Blackboard starts at its portal and completes the off-campus gateway and app login on demand', { timeout: 3000 }, async t => {
+  const dir = tempDir(t);
+  writeConnectedStatus(dir);
+  const vault = fakeVault({ username: 'PB000099', password: 'synthetic-secret' });
+  const gateway = 'https://www.bb.ustc.edu.cn/nginx_auth/';
+  const gatewayLogin = `${gateway}login.php?next=${Buffer.from(BB_TEST_PORTAL).toString('hex')}`;
+  const gatewayCas = `${SCHOOL_CAS_LOGIN_URL}?${new URLSearchParams({ service: gatewayLogin })}`;
+  const applicationLogin = 'https://www.bb.ustc.edu.cn/webapps/login/';
+  const page = fakeCasPage({ afterSubmit: async current => current.advance(current.clicks === 1 ? applicationLogin : BB_TEST_PORTAL) });
+  page.route = async () => {};
+  page.goto = async target => {
+    page.gotos.push(target);
+    if (target === BB_TEST_PORTAL) page.advance(gateway);
+    else if (target === gatewayLogin) page.advance(gatewayCas);
+    else if (new URL(target).searchParams.get('service') === bbTestService) page.advance(bbTestCas);
+    else assert.fail('unexpected Blackboard login destination');
+  };
+  const context = fakeContext({ request: mockRequest() });
+  context.newPage = async () => page;
+  const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1 });
+  t.after(() => school.close());
+  await school.summary();
+  const result = await school.withSchoolContext(() => {
+    if (page.clicks < 2) throw bbExpired();
+    return 'courses';
+  }, bbAccess);
+  assert.equal(result, 'courses');
+  assert.deepEqual(page.gotos.slice(0, 2), [BB_TEST_PORTAL, gatewayLogin]);
+  assert.equal(page.clicks, 2);
+  assert.equal(vault.state.reads, 1);
+  assert.equal(page.closed, true);
 });
 
 test('each new Blackboard access can recover immediately after a failed login or a short session expiry', { timeout: 2500 }, async t => {

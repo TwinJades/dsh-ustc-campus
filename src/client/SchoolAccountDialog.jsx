@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { campusApi, faultOf, SOURCE_URL } from './api.mjs';
 import { AccountIcon, RefreshIcon } from './icons.jsx';
-import { FaultReportButton } from './IssueReportDialog.jsx';
+import { FaultReportButton } from './FaultReportButton.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 
 export function describeSchoolStatus(status) {
@@ -294,15 +294,10 @@ export function SchoolAccountDialog({
             打开学校验证窗口
           </MdButton>
         ) : null}
-        {schoolStatus?.state === 'connected' && blackboard && blackboard.state !== 'connected' ? (
-          <>
-            <div role="status" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>{blackboard.message}</div>
-            {blackboard.state === 'mfa' || blackboard.state === 'manual' ? (
-              <MdButton variant="outlined" disabled={busy} onClick={connectBlackboard}>
-                {blackboard.state === 'mfa' ? '打开 Blackboard 验证窗口' : '手动连接 Blackboard'}
-              </MdButton>
-            ) : null}
-          </>
+        {schoolStatus?.state === 'connected' && (blackboard?.state === 'mfa' || blackboard?.state === 'manual') ? (
+          <MdButton variant="outlined" disabled={busy} onClick={connectBlackboard}>
+            {blackboard.state === 'mfa' ? '打开 Blackboard 验证窗口' : '手动连接 Blackboard'}
+          </MdButton>
         ) : null}
       </div>
 
