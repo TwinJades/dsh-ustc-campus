@@ -1,6 +1,7 @@
 import { load } from 'cheerio';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { makeFault } from './faults.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
@@ -323,10 +324,13 @@ function classifyBrowserLaunchError(error) {
   return 'browser_launch_failed';
 }
 
+const requireBrowserDriver = createRequire(import.meta.url);
+
 async function launchChromium(options, profileDir) {
   let chromium;
   try {
-    ({ chromium } = await import('playwright-core'));
+    // Avoid the ESM-to-CJS bridge: after DSH evicts a loaded driver, it can expose an unfinished dependency.
+    ({ chromium } = requireBrowserDriver('playwright-core'));
   } catch {
     throw new LaunchError('browser_module_failed');
   }
