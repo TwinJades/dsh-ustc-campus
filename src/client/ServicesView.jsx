@@ -10,8 +10,8 @@ import {
 } from './api.mjs';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import {
-  AccountIcon,
   BusIcon,
+  CampusCapIcon,
   CalendarIcon,
   RefreshIcon,
   SwapIcon
@@ -24,6 +24,8 @@ import {
   MdStatusBanner,
   SafeLink
 } from './ui.jsx';
+import { readAcademic } from './school-status.mjs';
+import { AcademicAccess } from './SchoolAccountDialog.jsx';
 import { TrainingPlanDialog } from './TrainingPlanDialog.jsx';
 
 import gradesMark from './marks/grades.png';
@@ -43,6 +45,7 @@ const QUICK_LINKS = [
   { title: '评课社区', mark: reviewsMark, url: 'https://icourse.club/' },
   { title: '也西书架', mark: shelfMark, url: 'https://twinjades.github.io/USTC_Study_Materials_Navigation/' },
   { title: '教务课表', mark: timetableMark, url: 'https://jw.ustc.edu.cn/for-std/course-table' },
+  { title: '学工系统', url: 'https://xg.ustc.edu.cn/' },
   { title: 'Blackboard', mark: blackboardMark, url: 'https://www.bb.ustc.edu.cn/' },
   { title: '青春科大', mark: youthMark, url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' },
   { title: '西区图书馆', mark: westMark, url: 'https://ic.lib.ustc.edu.cn/' },
@@ -58,7 +61,7 @@ function formatCountdown(diffMin) {
   return m ? `${h} 小时 ${m} 分钟后` : `${h} 小时后`;
 }
 
-export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
+export function ServicesView({ active, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus }) {
   const [gradesOpen, setGradesOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
 
@@ -76,7 +79,9 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
           <div className="uc-services-aside">
             <ExamsSection
               active={active}
+              onSyncSchoolStatus={onSyncSchoolStatus}
               accountVersion={accountVersion}
+              recoveryVersion={recoveryVersion}
               schoolStatus={schoolStatus}
               onOpenSchoolDialog={onOpenSchoolDialog}
               onReportFault={onReportFault}
@@ -88,7 +93,10 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
         </div>
       </div>
       <GradesDialog
+        key={accountVersion}
+        recoveryVersion={recoveryVersion}
         open={gradesOpen}
+        onSyncSchoolStatus={onSyncSchoolStatus}
         onClose={() => setGradesOpen(false)}
         accountVersion={accountVersion}
         schoolStatus={schoolStatus}
@@ -100,6 +108,8 @@ export function ServicesView({ active, accountVersion, schoolStatus, onOpenSchoo
       />
       <TrainingPlanDialog
         open={planOpen}
+        onSyncSchoolStatus={onSyncSchoolStatus}
+        recoveryVersion={recoveryVersion}
         onClose={() => setPlanOpen(false)}
         accountVersion={accountVersion}
         schoolStatus={schoolStatus}
@@ -415,7 +425,7 @@ function ShuttleSection({ active, onReportFault }) {
   );
 }
 
-function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
+function GradesDialog({ open, onClose, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus }) {
   const [termsData, setTermsData] = useState(null);
   const [semesterId, setSemesterId] = useState('0');
   const [trainTypeId, setTrainTypeId] = useState('');
@@ -423,18 +433,12 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
-  const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
   const seqRef = useRef(0);
   const ctrlRef = useRef(null);
-  const termsAccountRef = useRef(accountVersion);
 
-  useEffect(() => () => {
-    ctrlRef.current?.abort();
-  }, []);
-
-  const loadTermsAndGrades = useCallback(async (selSem = semesterId, selType = trainTypeId, { forceTerms = false } = {}) => {
+  const loadTermsAndGrades = useCallback(async (selSem, selType, force = false) => {
     const seq = ++seqRef.current;
     ctrlRef.current?.abort();
     const controller = new AbortController();
@@ -442,63 +446,45 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
     setLoading(true);
     setErrorMsg('');
     setErrorFault(null);
-    setNotConnected(false);
     try {
-      let currentTerms = (!forceTerms && termsAccountRef.current === accountVersion) ? termsData : null;
+      let currentTerms = force ? null : termsData;
       if (!currentTerms) {
-        currentTerms = await campusApi('grade-terms', {}, controller.signal);
-        if (controller.signal.aborted || seq !== seqRef.current) return;
-        termsAccountRef.current = accountVersion;
+        currentTerms = await readAcademic('grade-terms', { force }, controller.signal, onSyncSchoolStatus);
+        if (!currentTerms || controller.signal.aborted || seq !== seqRef.current) return;
         setTermsData(currentTerms);
       }
       const effectiveType = selType || (currentTerms?.defaultTrainTypeId != null ? String(currentTerms.defaultTrainTypeId) : '');
       if (!selType && effectiveType) setTrainTypeId(effectiveType);
 
-      const res = await campusApi('grade-read', {
+      const res = await readAcademic('grade-read', {
         semesterId: Number(selSem) || 0,
         ...(effectiveType ? { trainTypeId: Number(effectiveType) } : {}),
-        includeDetails: true
-      }, controller.signal);
+        includeDetails: true, force
+      }, controller.signal, onSyncSchoolStatus);
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      setGradeData(res);
+      if (res) setGradeData(res);
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      if (['SCHOOL_NOT_CONNECTED', 'not_connected', 'authentication_required'].includes(err.code)) {
-        setNotConnected(true);
-      } else {
-        setErrorMsg(err.message);
-        setErrorFault(faultOf(err));
-      }
+      setErrorMsg(err.message);
+      setErrorFault(faultOf(err));
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
-  }, [accountVersion, termsData, semesterId, trainTypeId]);
+  }, [termsData, onSyncSchoolStatus]);
 
   useEffect(() => {
-    ctrlRef.current?.abort();
-    setTermsData(null);
-    setGradeData(null);
-    setSemesterId('0');
-    setTrainTypeId('');
-  }, [accountVersion]);
-
-  useEffect(() => {
-    if (!open) {
-      ctrlRef.current?.abort();
-      return undefined;
-    }
     if (!isConnected) {
-      setNotConnected(true);
-      return undefined;
+      setTermsData(null);
+      setGradeData(null);
+      setSemesterId('0');
+      setTrainTypeId('');
+      setLoading(false);
+      return;
     }
-    const switchedAccount = termsAccountRef.current !== accountVersion;
-    void loadTermsAndGrades(
-      switchedAccount ? '0' : semesterId,
-      switchedAccount ? '' : trainTypeId,
-      { forceTerms: switchedAccount }
-    );
+    if (!open) return;
+    void loadTermsAndGrades(semesterId, trainTypeId);
     return () => ctrlRef.current?.abort();
-  }, [open, isConnected, accountVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, isConnected, accountVersion, recoveryVersion]); // filters load in handleFilterChange
 
   const handleFilterChange = (nextSem, nextType) => {
     setSemesterId(nextSem);
@@ -516,14 +502,10 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
       title="成绩与绩点"
       footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}
     >
-      {notConnected || !isConnected ? (
-        <div className="uc-empty-state">
-          <AccountIcon size={28} />
-          <span>登录学校账号后可查看总 GPA、学分汇总与各学期成绩</span>
-          <MdButton variant="tonal" size="sm" onClick={onOpenSchoolDialog}>
-            登录学校账号
-          </MdButton>
-        </div>
+      {!isConnected ? (
+        <AcademicAccess schoolStatus={schoolStatus} onOpenSchoolDialog={onOpenSchoolDialog}>
+          登录学校账号后可查看总 GPA、学分汇总与各学期成绩
+        </AcademicAccess>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
@@ -555,7 +537,7 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
             ) : null}
 
             <SafeLink href="https://jw.ustc.edu.cn/for-std/grade/sheet">教务成绩单</SafeLink>
-            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades(semesterId, trainTypeId, { forceTerms: true })}>
+            <MdIconButton label="刷新成绩" disabled={loading} onClick={() => void loadTermsAndGrades(semesterId, trainTypeId, true)}>
               <RefreshIcon size={17} className={loading ? 'uc-icon-spin' : ''} />
             </MdIconButton>
           </div>
@@ -628,20 +610,15 @@ function GradesDialog({ open, onClose, accountVersion, schoolStatus, onOpenSchoo
   );
 }
 
-function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog, onReportFault }) {
+function ExamsSection({ active, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus }) {
   const [examsData, setExamsData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
-  const [notConnected, setNotConnected] = useState(false);
 
   const isConnected = schoolStatus?.state === 'connected';
   const seqRef = useRef(0);
   const ctrlRef = useRef(null);
-
-  useEffect(() => () => {
-    ctrlRef.current?.abort();
-  }, []);
 
   const loadExams = useCallback(async (force = false) => {
     const seq = ++seqRef.current;
@@ -652,41 +629,35 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
     setLoading(true);
     setErrorMsg('');
     setErrorFault(null);
-    setNotConnected(false);
     try {
-      const res = await campusApi('school-exams', {
+      const res = await readAcademic('school-exams', {
         from: today,
         force,
         through: addDaysIso(today, 180)
-      }, controller.signal);
+      }, controller.signal, onSyncSchoolStatus);
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      setExamsData(res);
+      if (res) setExamsData(res);
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
-      if (['SCHOOL_NOT_CONNECTED', 'not_connected', 'authentication_required'].includes(err.code)) {
-        setNotConnected(true);
-      } else {
-        setErrorMsg(err.message);
-        setErrorFault(faultOf(err));
-      }
+      setErrorMsg(err.message);
+      setErrorFault(faultOf(err));
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
-  }, []);
+  }, [onSyncSchoolStatus]);
 
   useEffect(() => {
-    ctrlRef.current?.abort();
     setExamsData(null);
-  }, [accountVersion]);
+  }, [accountVersion, isConnected]);
 
   useEffect(() => {
-    if (!active) return;
-    if (!isConnected) {
-      setNotConnected(true);
+    if (!active || !isConnected) {
+      setLoading(false);
       return;
     }
     void loadExams();
-  }, [active, isConnected, accountVersion, loadExams]);
+    return () => ctrlRef.current?.abort();
+  }, [active, isConnected, accountVersion, recoveryVersion, loadExams]);
 
   return (
     <section className="uc-surface-card uc-exams-card" aria-label="近期考试安排">
@@ -705,15 +676,11 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
         </div>
       </div>
 
-      {notConnected || !isConnected ? (
+      {!isConnected ? (
         <div className="uc-exams-body">
-          <div className="uc-empty-state">
-            <AccountIcon size={28} />
-            <span>登录学校账号后可查看近期已公布的考试时间与考场号</span>
-            <MdButton variant="tonal" size="sm" onClick={onOpenSchoolDialog}>
-              登录学校账号
-            </MdButton>
-          </div>
+          <AcademicAccess schoolStatus={schoolStatus} onOpenSchoolDialog={onOpenSchoolDialog}>
+            登录学校账号后可查看近期已公布的考试时间与考场号
+          </AcademicAccess>
         </div>
       ) : (
         <div className="uc-exams-body">
@@ -780,7 +747,9 @@ function ExamsSection({ active, accountVersion, schoolStatus, onOpenSchoolDialog
 function QuickLinkContent({ title, mark }) {
   return (
     <>
-      <span className="uc-quick-mark"><img width="40" height="40" src={mark} alt="" /></span>
+      <span className="uc-quick-mark">
+        {mark ? <img width="40" height="40" src={mark} alt="" /> : <CampusCapIcon size={32} />}
+      </span>
       <span>{title}</span>
     </>
   );

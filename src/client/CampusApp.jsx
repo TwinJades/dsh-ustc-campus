@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createSchoolStatusSync } from './school-status.mjs';
 import { ensureCampusStyles } from '../material.mjs';
 import {
-  campusApi,
   getNavOrder,
   readStoredInterests, writeStoredInterests,
   getResolvedTheme,
@@ -46,6 +46,9 @@ export function CampusApp({ openFaultDiagnosis }) {
   const [palette, setPalette] = useState(getThemePalette);
   const [schoolStatus, setSchoolStatus] = useState(null);
   const [accountVersion, setAccountVersion] = useState(0);
+  const [recoveryVersion, setRecoveryVersion] = useState(0);
+  const [youthTarget, setYouthTarget] = useState(null);
+  const clearYouthTarget = useCallback(() => setYouthTarget(null), []);
   const [interests,setInterests] = useState(readStoredInterests);
   const updateInterests = useCallback(next => {
     writeStoredInterests(next);
@@ -62,10 +65,7 @@ export function CampusApp({ openFaultDiagnosis }) {
   // Snackbar & polling refs
   const [snackbar, setSnackbar] = useState(null);
   const snackTimerRef = useRef(null);
-  const watchTimerRef = useRef(null);
-  const watchInFlightRef = useRef(false);
-  const lastStatusReasonRef = useRef(null);
-  const statusSeqRef = useRef(0);
+  const statusRef = useRef(null);
 
   useEffect(() => {
     ensureCampusStyles();
@@ -120,76 +120,73 @@ export function CampusApp({ openFaultDiagnosis }) {
 
   useEffect(() => () => {
     if (snackTimerRef.current) clearTimeout(snackTimerRef.current);
-    if (watchTimerRef.current) clearInterval(watchTimerRef.current);
-  }, []);
-
-  const stopWatchingPending = useCallback(() => {
-    if (watchTimerRef.current) {
-      clearInterval(watchTimerRef.current);
-      watchTimerRef.current = null;
-    }
-    watchInFlightRef.current = false;
   }, []);
 
   const resetAccount = useCallback(() => {
-    statusSeqRef.current++;
     setBbDialogState({ open: false, bbId: null });
     setLibDialogState({ open: false, planId: null });
     setFocusTarget(null);
+    setYouthTarget(null);
     dismissSnackbar();
     setAccountVersion(v => v + 1);
   }, [dismissSnackbar]);
 
-  const startWatchingPending = useCallback(() => {
-    if (watchTimerRef.current) return;
-    watchTimerRef.current = setInterval(async () => {
-      if (watchInFlightRef.current) return;
-      watchInFlightRef.current = true;
-      try {
-        const seq = ++statusSeqRef.current;
-        const status = await campusApi('school-status');
-        if (seq !== statusSeqRef.current) return;
-        const prevReason = lastStatusReasonRef.current;
-        lastStatusReasonRef.current = status?.reason ?? null;
-        setSchoolStatus(status);
-        if (status?.state === 'pending' && status.reason === 'mfa' && prevReason !== 'mfa') {
-          showSnackbar({ message: '学校需要本人验证，请从任务栏打开学校浏览器完成验证。' });
-        }
-        if (status?.state !== 'pending' && !status?.blackboard?.interactive) {
-          stopWatchingPending();
-          if (status?.state === 'connected') {
-            resetAccount();
-          }
-        }
-      } catch {
-        /* retry next tick */
-      } finally {
-        watchInFlightRef.current = false;
-      }
-    }, 2000);
-  }, [showSnackbar, stopWatchingPending, resetAccount]);
-
-  const syncSchoolStatus = useCallback(async () => {
-    const seq = ++statusSeqRef.current;
-    try {
-      const status = await campusApi('school-status');
-      if (seq !== statusSeqRef.current) return;
-      lastStatusReasonRef.current = status?.reason ?? null;
-      setSchoolStatus(status);
-      if (status?.state === 'pending' || status?.blackboard?.interactive) startWatchingPending();
-    } catch {
-      /* ignore status refresh failure */
+  const acceptStatus = useCallback((status, rechecked = false) => {
+    const previous = statusRef.current;
+    const changed = previous && (previous.accountEpoch !== status.accountEpoch
+      || (previous.state !== 'signed_out' && status.state === 'signed_out'));
+    const recovered = previous && status.state === 'connected' && (rechecked || previous.state !== 'connected'
+      || previous.sessionVersion !== status.sessionVersion
+      || (previous.blackboard?.interactive && !status.blackboard?.interactive));
+    statusRef.current = status;
+    setSchoolStatus(status);
+    if (changed) resetAccount();
+    else if (recovered) setRecoveryVersion(v => v + 1);
+    if (status.state === 'pending' && status.reason === 'mfa' && previous?.reason !== 'mfa') {
+      showSnackbar({ message: '学校需要本人验证，请从任务栏打开学校浏览器完成验证。' });
     }
-  }, [startWatchingPending]);
+    return changed ? undefined : status.state;
+  }, [resetAccount, showSnackbar]);
 
+  const [coordinator] = useState(() => createSchoolStatusSync(acceptStatus));
+  const syncSchoolStatus = coordinator.sync;
+  const refreshStatus = useCallback(() => {
+    // A failed passive status check cannot invalidate the last known owner.
+    void syncSchoolStatus().catch(() => {});
+  }, [syncSchoolStatus]);
+  const receiveStatus = useCallback((status, rechecked = false) => {
+    coordinator.cancel();
+    acceptStatus(status, rechecked);
+  }, [coordinator, acceptStatus]);
+
+  useEffect(() => coordinator.cancel, [coordinator]);
   useEffect(() => {
-    void syncSchoolStatus();
+    void syncSchoolStatus({ resume: activeTab === 'services' && !schoolDialogOpen }).catch(() => {});
   }, [activeTab, schoolDialogOpen, syncSchoolStatus]);
+  const watching = !schoolStatus || schoolStatus.state === 'pending' || schoolStatus.blackboard?.interactive;
+  useEffect(() => {
+    const refreshVisible = () => { if (!document.hidden) refreshStatus(); };
+    window.addEventListener('focus', refreshVisible);
+    document.addEventListener('visibilitychange', refreshVisible);
+    // Only read the local Host status. Detect a background reconnect even if
+    // the renderer missed both edges of connected → pending → connected.
+    const timer = setInterval(refreshVisible, watching ? 2000 : 15000);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refreshVisible);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
+  }, [refreshStatus, watching]);
 
   const handleOpenResult = useCallback((target) => {
     if (!target) return;
     if (target.schoolLogin) {
       openSchoolDialog();
+      return;
+    }
+    if (target.youthId) {
+      selectTab('feed');
+      setYouthTarget({ id: target.youthId });
       return;
     }
     if (target.bbId) {
@@ -212,8 +209,8 @@ export function CampusApp({ openFaultDiagnosis }) {
   }, [handleOpenResult]);
 
   const handleSchoolStateHint = useCallback((state) => {
-    if (state && state !== schoolStatus?.state) void syncSchoolStatus();
-  }, [schoolStatus?.state, syncSchoolStatus]);
+    if (state && state !== statusRef.current?.state) refreshStatus();
+  }, [refreshStatus]);
 
   const currentNav = NAV_ITEMS[activeTab] ?? NAV_ITEMS.agenda;
 
@@ -253,7 +250,7 @@ export function CampusApp({ openFaultDiagnosis }) {
                 accountVersion={accountVersion}
                 schoolStatus={schoolStatus}
                 onOpenSchoolDialog={openSchoolDialog}
-                onWatchPending={startWatchingPending}
+                recoveryVersion={recoveryVersion}
                 onSchoolStateHint={handleSchoolStateHint}
                 onShowSnackbar={showSnackbar}
                 onReportFault={handleReportFault}
@@ -266,6 +263,7 @@ export function CampusApp({ openFaultDiagnosis }) {
           {visitedTabs.has('feed') ? (
             <div className="uc-tab-pane" hidden={activeTab !== 'feed'}>
               <FeedView
+                youthTarget={youthTarget} onYouthTargetHandled={clearYouthTarget}
                 interests={interests} onInterestsChange={updateInterests}
                 active={activeTab === 'feed'}
                 accountVersion={accountVersion}
@@ -279,6 +277,8 @@ export function CampusApp({ openFaultDiagnosis }) {
             <div className="uc-tab-pane" hidden={activeTab !== 'services'}>
               <ServicesView
                 active={activeTab === 'services'}
+                onSyncSchoolStatus={syncSchoolStatus}
+                recoveryVersion={recoveryVersion}
                 accountVersion={accountVersion}
                 schoolStatus={schoolStatus}
                 onOpenSchoolDialog={openSchoolDialog}
@@ -306,15 +306,7 @@ export function CampusApp({ openFaultDiagnosis }) {
         open={schoolDialogOpen}
         onClose={() => setSchoolDialogOpen(false)}
         schoolStatus={schoolStatus}
-        onStatusUpdate={(next) => {
-          statusSeqRef.current++;
-          lastStatusReasonRef.current = next?.reason ?? null;
-          setSchoolStatus(next);
-          if (next?.state !== 'pending' && !next?.blackboard?.interactive) stopWatchingPending();
-        }}
-        onAccountChanged={resetAccount}
-        onWatchPending={startWatchingPending}
-        onReportFault={handleReportFault}
+        onStatusUpdate={receiveStatus}
       />
 
       {/* Hidden Deep-Link Compatibility Dialogs */}

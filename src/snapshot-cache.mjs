@@ -41,14 +41,17 @@ export function createSnapshotCache(file, { now = Date.now, limit = 64, retryMs 
     map.set(key, value);
   }
 
-  function refresh(key, load, { maxAge = 0, force = false, accept = () => true, backoff = () => true } = {}) {
+  function refresh(key, load, { maxAge = 0, force = false, accept = () => true, backoff = () => true, retainError = false } = {}) {
     const running = pending.get(key);
     if (running) return running;
     const cached = entries.get(key);
     const time = now();
-    if (!force && (time - (cached?.at ?? -Infinity) < maxAge || time - (failures.get(key) ?? -Infinity) < retryMs)) {
+    const failed = failures.get(key);
+    if (!force && (time - (cached?.at ?? -Infinity) < maxAge || (failed && time - failed.at < retryMs))) {
       if (cached) return Promise.resolve(cached.value);
-      if (failures.has(key)) return Promise.resolve(undefined);
+      // Only opted-in readers keep a sanitized, typed failure, never on disk.
+      if (failed.error) return Promise.reject(failed.error);
+      return Promise.resolve(undefined);
     }
     const epoch = generation;
     const task = Promise.resolve().then(() => epoch === generation ? load() : undefined).then(value => {
@@ -58,12 +61,12 @@ export function createSnapshotCache(file, { now = Date.now, limit = 64, retryMs 
         failures.delete(key);
         persist();
       } else if (backoff(value)) {
-        setBounded(failures, key, now());
+        setBounded(failures, key, { at: now() });
       }
       return value;
     }, error => {
       if (epoch !== generation) return undefined;
-      if (backoff(error)) setBounded(failures, key, now());
+      if (backoff(error)) setBounded(failures, key, { at: now(), error: retainError ? error : null });
       throw error;
     }).finally(() => {
       if (pending.get(key) === task) pending.delete(key);
@@ -92,7 +95,7 @@ export function createSnapshotCache(file, { now = Date.now, limit = 64, retryMs 
     due(key, maxAge) {
       const time = now();
       return !pending.has(key) && time - (entries.get(key)?.at ?? -Infinity) >= maxAge
-        && time - (failures.get(key) ?? -Infinity) >= retryMs;
+        && time - (failures.get(key)?.at ?? -Infinity) >= retryMs;
     }
   };
 }

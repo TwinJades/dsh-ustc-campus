@@ -158,7 +158,7 @@ export function AgendaView({
   accountVersion,
   schoolStatus,
   onOpenSchoolDialog,
-  onWatchPending,
+  recoveryVersion,
   onSchoolStateHint,
   onShowSnackbar,
   onReportFault,
@@ -206,7 +206,7 @@ export function AgendaView({
 
   const loadAgenda = useCallback(async (refresh = false, overrideWeek = null, { silent = false, replace = false } = {}) => {
     const targetWeek = overrideWeek ?? week;
-    const key = `${accountVersion}:${targetWeek}`;
+    const key = `${accountVersion}:${recoveryVersion}:${targetWeek}`;
     if (!replace && flightRef.current?.key === key && (!refresh || flightRef.current.refresh)) {
       return flightRef.current.promise;
     }
@@ -225,7 +225,6 @@ export function AgendaView({
     }).then((data) => {
       if (id === seqRef.current) {
         setAgenda(data);
-        if (data?.accountState === 'pending') onWatchPending?.();
         if (data?.accountState) schoolStateHintRef.current?.(data.accountState);
       }
       return data;
@@ -242,7 +241,11 @@ export function AgendaView({
     });
     flightRef.current = { key, refresh, promise };
     return promise;
-  }, [week, accountVersion, onWatchPending]);
+  }, [week, accountVersion, recoveryVersion]);
+  useEffect(() => () => {
+    seqRef.current++;
+    flightRef.current = null;
+  }, []);
   const currentAgendaLoader = useRef(loadAgenda);
   currentAgendaLoader.current = loadAgenda;
 
@@ -591,7 +594,8 @@ export function AgendaView({
     const has = (t) => (agenda.imported ?? []).some((x) => x.kind === t);
     if (!has('course') && !agenda.school) chips.push({ tone: 'neutral', text: '尚未导入课表' });
     if (!demoVisible && !has('exam') && (!agenda.exams || agenda.exams.state === 'not_connected')) {
-      chips.push({ tone: 'neutral', text: '尚未导入考试' });
+      if (agenda.accountState === 'signed_out') chips.push({ tone: 'neutral', text: '尚未导入考试' });
+      else if (agenda.accountState === 'connected' && !agenda.syncing) chips.push({ tone: 'warning', text: '考试安排暂未同步，请刷新重试' });
     }
     if (agenda.youth?.state === 'ok') {
       const inWeek = (agenda.entries ?? []).filter((e) => e.id?.startsWith('youth_')).length;

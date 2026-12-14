@@ -404,6 +404,35 @@ test('redirects, content type, size and missing student id are rejected', async 
   await expectCode(tooLarge.read({ from: '2026-11-01', through: '2026-11-30' }), 'too_large');
 });
 
+test('a cold exam cache in network backoff does not imply logout and a forced read recovers', async () => {
+  const success = fixture();
+  let online = false;
+  const { exams, calls } = makeExams((url, options) => {
+    if (!online) throw new Error('offline');
+    return success(url, options);
+  }, { cache: createSnapshotCache(null, { now: () => 1000 }) });
+  const range = { from: '2026-11-01', through: '2026-12-31' };
+  await expectCode(exams.read(range), 'network');
+  online = true;
+  await expectCode(exams.read(range), 'network');
+  assert.equal(calls.length, 1);
+  assert.equal((await exams.read({ ...range, force: true })).count, 2);
+});
+
+test('cooldown preserves the original exam failure but a login redirect is never cached', async () => {
+  for (const [status, code] of [[503, 'upstream_error'], [401, 'authentication_required']]) {
+    const cache = createSnapshotCache(null, { now: () => 1 });
+    const { exams, calls } = makeExams(url => response(url.href, { status }), { cache });
+    const range = { from: '2026-11-01', through: '2026-12-31' };
+    await expectCode(exams.read(range), code);
+    await expectCode(exams.read(range), code);
+    assert.equal(calls.length, status === 401 ? 2 : 1);
+    cache.clear();
+    await expectCode(exams.read(range), code);
+    assert.equal(calls.length, status === 401 ? 3 : 2);
+  }
+});
+
 test('an explicit force re-reads the exam page instead of the fresh two-hour snapshot', async () => {
   let now = Date.parse('2026-12-01T00:00:00+08:00');
   const cache = createSnapshotCache(null, { now: () => now });

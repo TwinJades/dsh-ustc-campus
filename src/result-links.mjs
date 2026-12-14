@@ -25,11 +25,21 @@ export function localResultLink({ id, date, removed = false } = {}) {
   return { kind: 'local', label: removed ? '查看本地已移除事项' : u.searchParams.has('id') ? '查看本地事项' : '打开本地日历', url: u.href };
 }
 
+const YOUTH_ID = /^[A-Za-z0-9_-]{1,128}$/;
+export function youthActivityLink(id) {
+  return typeof id === 'string' && YOUTH_ID.test(id)
+    ? { kind: 'local', label: '在校园页查看该场活动', url: `${LOCAL_ORIGIN}/youth/${id}` } : null;
+}
+
 export function parseLocalResultLink(url) {
   let u;
   try { u = new URL(url); } catch { return null; }
   if (u.origin !== LOCAL_ORIGIN || u.username || u.password || u.hash) return null;
   if (u.pathname === '/school') return u.search ? null : { schoolLogin: true };
+  if (u.pathname.startsWith('/youth/')) {
+    const youthId = u.pathname.slice('/youth/'.length);
+    return !u.search && YOUTH_ID.test(youthId) ? { youthId } : null;
+  }
   if(u.pathname.startsWith('/library/')) {
     const planId=u.pathname.slice('/library/'.length);
     return !u.search && PLAN_ID.test(planId) ? {planId} : null;
@@ -55,6 +65,7 @@ export function calendarReceiptLink(value, date) {
 export const LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开西区图书馆预约系统', url: 'https://ic.lib.ustc.edu.cn/' });
 export const HS_LIBRARY_RESULT_LINK = Object.freeze({ kind: 'official_portal', label: '打开高新园区图书馆预约系统', url: 'https://hs.lib.ustc.edu.cn/' });
 export const YOUTH_PORTAL_LINK = Object.freeze({ kind: 'official_portal', label: '打开青春科大二课平台', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' });
+export const YOUTH_SIGNUP_LINK = Object.freeze({ kind: 'official_portal', label: '打开青春科大「我要报名」', url: `${YOUTH_PORTAL_LINK.url}myproject/SignUp` });
 export const YOUTH_ENROLLED_LINK = Object.freeze({ kind: 'official_record_page', label: '在青春科大「已参与项目」核对报名状态', url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/myproject/HaveSign' });
 
 export function bbResultLink(value) {

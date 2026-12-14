@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { campusApi, shClock, shIsoDate } from './api.mjs';
 import { ChevronLeftIcon } from './icons.jsx';
-import { MdBadge, MdButton, MdDialog, MdStatusBanner } from './ui.jsx';
+import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
+import { YOUTH_SIGNUP_LINK } from '../result-links.mjs';
 import { formatYouthQuota, formatYouthTimeText, formatYouthTimeWindow } from './youth-format.mjs';
 
 const WAITING = new Set(['uncertain', 'busy', 'executing', 'processing']);
@@ -120,9 +121,10 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
   const action = didRegister === true ? 'cancel' : 'enroll';
   const actionText = action === 'cancel' ? '取消报名' : '报名';
   const full = data?.remainingSlots === 0 && data?.unlimited !== true;
+  const form = [data?.needSignInfo && '额外报名信息', data?.marathon && '马拉松参赛资料'].filter(Boolean).join('和');
   const block = !data || data.isSeries ? '' : action === 'cancel'
     ? (data.cancelAllowed === false ? (data.cancelRuleNote || '该活动不允许取消报名。') : '')
-    : data.needSignInfo || data.marathon ? '这项活动需要额外资料，请在青春科大办理。'
+    : form ? `需要本人填写${form}。请在官网「报名中」按上方活动名称查找，核对场次后提交。`
       : full ? '报名名额已满。' : '';
 
   useEffect(() => {
@@ -208,6 +210,7 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
         {current.error && <MdStatusBanner tone="error" action={<MdButton onClick={current.retry}>重试</MdButton>}>{current.error}</MdStatusBanner>}
         {data && <EventInfo data={data} registered={didRegister} onSelect={setChild} buttonRefs={childButtons} onRetry={current.retry} />}
         {block && <p className="uc-muted">{block}</p>}
+        {form && !data.isSeries && action === 'enroll' && <SafeLink href={YOUTH_SIGNUP_LINK.url}>{YOUTH_SIGNUP_LINK.label}</SafeLink>}
         {(waiting || result?.message) && <MdStatusBanner tone={waiting ? 'warning' : result.state === 'verified' ? 'success' : 'info'}>
           {result.message || '校方结果待核实，请先核对状态，不要重复提交。'}
         </MdStatusBanner>}

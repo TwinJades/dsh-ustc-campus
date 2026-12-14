@@ -472,6 +472,7 @@ export function createSchool({
   let startingContext = null;
   let verifyContext = null;
   let live = null;
+  let sessionVersion = 0;
   let reading = Promise.resolve();
   let activeReaders = 0;
   const readerWaiters = [];
@@ -628,6 +629,7 @@ export function createSchool({
   function saveConnected(result) {
     if (!Number.isInteger(result.count) || result.count < 0) return save({ state: 'unavailable', reason: 'incompatible' });
     resumeCheckedAt = -Infinity;
+    if (record?.state !== 'connected' || activeLogin) sessionVersion++;
     if (record?.accountKey && record.accountKey !== result.accountKey) invalidateAccountData();
     const saved = save({
       state: 'connected',
@@ -1579,8 +1581,7 @@ export function createSchool({
   async function summary() {
     if (closed || replacing) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
-    if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
-    if (loginStarting) return view('pending', { reason: 'auth' });
+    if (activeLogin || loginStarting || autoStarting) return status();
     if (verifying) return verifying;
 
     verifying = serialized(async () => {
@@ -2036,6 +2037,7 @@ export function createSchool({
     readIdentity: options => withSchoolContext(context => reader.readIdentity(context, Boolean(record?.connectedAt)), options),
     feedAccountKey: () => ownsCachedData() ? record?.accountKey ?? null : null,
     isLive: () => Boolean(live && contextUsable(live.context)),
+    sessionVersion: () => sessionVersion,
     withSchoolContext,
     saveCredentials,
     forgetCredentials,

@@ -6,6 +6,25 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.0-beta.2 — 2026-12-14
+
+### 从 Beta 1 更新
+
+打开 **校园 → 右上角 (i) → 尝鲜版 → 检查更新**，确认目标是 `0.6.0-beta.2` 后再点「立即更新」。若宿主不支持直接替换，可下载本页 `dsh-ustc-campus-0.6.0-beta.2.tgz` 原地安装。无需先卸载或退出学校账号。稳定版用户可继续使用 [v0.5.2](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.5.2)。
+
+### 本次变化与测试重点
+
+- **校务与登录**：顶栏、考试、成绩、培养方案共用学校账号状态。网络或教务服务失败不再当作未登录。请留意后台登录恢复后能否自动看到日程和校务数据；换号后旧学期和旧考试不应残留。
+- **二课查询 [#6](https://github.com/TwinJades/dsh-ustc-campus/issues/6)**：列表读取失败时区分超时、网络、上游服务和解析问题，方便判断下一步。欢迎复测「已结束」带关键词的查询。
+- **二课填表 [#7](https://github.com/TwinJades/dsh-ustc-campus/issues/7)**：需本人填表时，对话返回活动名、资料类型、插件内场次详情和官网「我要报名」入口。插件不会代填或提交。
+- **校务 → 常用网站直达**：新增「学工系统」链接。
+
+### 已知限制与反馈
+
+官网的活动详情为同址弹窗，官网链接只能打开报名列表，仍需按名称核对场次。尚未确认 #6 的偶发失败是否与关键词或分页大小有关。macOS 和 Linux 尚未完成真机验证。
+
+如遇异常，请在原 Issue 或 [GitHub Issues](https://github.com/TwinJades/dsh-ustc-campus/issues) 留下版本、操作步骤和错误类别，不要附带学号、凭据或原始日志。
+
 ## v0.6.0-beta.1 — 2026-12-14
 
 这是 0.6.0 的首个公开测试版。日常使用可继续留在 [v0.5.2 稳定版](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.5.2)。

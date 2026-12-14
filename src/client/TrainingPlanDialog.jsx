@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
-import { campusApi } from './api.mjs';
+import { readAcademic } from './school-status.mjs';
+import { AcademicAccess } from './SchoolAccountDialog.jsx';
 import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 
 const PERSONAL_PLAN_URL = 'https://jw.ustc.edu.cn/for-std/program';
@@ -24,7 +25,7 @@ const FREE_COURSE_STATES = {
   excluded: { label: '不计入', tone: 'neutral' }
 };
 
-function usePlanRequest(key) {
+function usePlanRequest(key, syncStatus) {
   const [snapshot, setSnapshot] = useState(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -36,12 +37,12 @@ function usePlanRequest(key) {
     const finish = (result) => {
       if (!controller.signal.aborted) setSnapshot({ key, attempt, ...result });
     };
-    campusApi('plan-read', {}, controller.signal).then(
-      value => finish({ value }),
+    readAcademic('plan-read', {}, controller.signal, syncStatus).then(
+      value => { if (value) finish({ value }); },
       error => finish({ error: error.message })
     );
     return () => controller.abort();
-  }, [key, attempt]);
+  }, [key, attempt, syncStatus]);
   const current = snapshot?.key === key && snapshot.attempt === attempt ? snapshot : null;
   return { value: current?.value, error: current?.error, retry: () => setAttempt(n => n + 1) };
 }
@@ -301,22 +302,19 @@ function PlanProgress({ plan }) {
   );
 }
 
-export function TrainingPlanDialog({ open, onClose, schoolStatus, accountVersion, onOpenSchoolDialog }) {
-  const [openSeq, setOpenSeq] = useState(0);
-  useEffect(() => {
-    if (open) setOpenSeq((n) => n + 1);
-  }, [open]);
-  const details = usePlanRequest(open ? `${accountVersion}:${schoolStatus?.state}:${openSeq}` : null);
+export function TrainingPlanDialog({ open, onClose, schoolStatus, accountVersion, recoveryVersion, onOpenSchoolDialog, onSyncSchoolStatus }) {
+  const connected = schoolStatus?.state === 'connected';
+  const details = usePlanRequest(open && connected ? `${accountVersion}:${recoveryVersion}` : null, onSyncSchoolStatus);
   const plan = details.value;
 
   return (
     <MdDialog open={open} onClose={onClose} size="lg" title="培养方案进度"
       footer={<MdButton variant="tonal" onClick={onClose}>关闭</MdButton>}>
       <SafeLink href={PERSONAL_PLAN_URL}>在教务系统核对本人培养方案</SafeLink>
-      {plan?.state === 'not_connected' ? (
-        <MdStatusBanner action={<MdButton size="sm" onClick={onOpenSchoolDialog}>学号登录</MdButton>}>
+      {!connected ? (
+        <AcademicAccess schoolStatus={schoolStatus} onOpenSchoolDialog={onOpenSchoolDialog}>
           登录后自动读取教务分配给你的培养方案，无需选择院系、专业或年级。
-        </MdStatusBanner>
+        </AcademicAccess>
       ) : details.error || plan?.state === 'unavailable' ? (
         <MdStatusBanner tone="warning" action={<MdButton size="sm" onClick={details.retry}>重试</MdButton>}>
           {details.error || plan?.message || '暂时无法读取本人培养方案，请稍后重试。'}

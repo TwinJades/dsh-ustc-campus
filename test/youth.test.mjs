@@ -1303,6 +1303,53 @@ test('an old cached youth feed gains safe cached counts without changing its ite
 });
 
 
+function endedList(handler) {
+  const auth = connectedHandler();
+  const { context, calls } = contextWith(call => new URL(call.url).pathname.endsWith('/mobile/item/endList') ? handler(call) : auth(call));
+  return { youth: createYouth({ now: () => NOW, withSchoolContext: fn => fn(context) }), calls };
+}
+
+test('ended lists preserve keyword and page size independently, including a 50-row result', async () => {
+  for (const keyword of ['', '千问']) for (const pageSize of [20, 50]) {
+    const { youth, calls } = endedList(call => reply(call.url, { body: { success: true, result: {
+      total: 3250, records: Array.from({ length: pageSize }, (_, i) => ({ id: `act_${i}`, itemName: `千问讲座 ${i}`, needSignInfo: true }))
+    } } }));
+    const result = await youth.listActivities({ mode: 'ended', keyword, pageSize });
+    assert.equal(result.state, 'ok');
+    assert.equal(result.total, 3250);
+    assert.equal(result.items.at(-1).title, `千问讲座 ${pageSize-1}`);
+    assert.equal(result.items[0].needSignInfo, true);
+    const { payload } = envelopeOf(calls.at(-1));
+    assert.equal(payload.pageSize, pageSize);
+    assert.equal(payload.itemName, keyword || undefined);
+  }
+});
+
+test('youth list errors are specific and sanitized, including cold authentication', async () => {
+  const cases = [
+    [() => { throw new DOMException('PRIVATE', 'TimeoutError'); }, 'timeout', 'timeout'],
+    [() => { throw new Error('PRIVATE'); }, 'network', 'network'],
+    [() => reply('', { status: 503 }), 'http_5xx', 'upstream'],
+    [() => reply('', { status: 422 }), 'http_4xx', 'upstream'],
+    [() => reply('', { body: '{PRIVATE' }), 'parse', 'parse'],
+    [() => reply('', { body: { success: true, result: { records: 'PRIVATE' } } }), 'parse', 'parse'],
+    [() => reply('', { body: { success: false, message: 'PRIVATE' } }), 'rejected', 'upstream'],
+    [() => reply('', { status: 401 }), null, null]
+  ];
+  for (const [handler, reason, category] of cases) {
+    const { youth } = endedList(handler);
+    const result = await youth.listActivities({ mode: 'ended', keyword: '千问', pageSize: 50 });
+    assert.equal(result.state, reason ? 'failure' : 'not_connected');
+    assert.equal(result.reason ?? null, reason);
+    assert.equal(result.fault?.category ?? null, category);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|千问|https:|synthetic-access-token/);
+  }
+  const { context } = contextWith(() => reply('', { status: 502 }));
+  const response = await createYouth({ withSchoolContext: fn => fn(context) }).listActivities({ mode: 'ended' });
+  assert.match(response.message, /5xx/);
+  assert.equal(response.fault.category, 'upstream');
+});
+
 test('youth lists activities, fetches detail with check-in/cancel info, and reads credits without leaking private IDs', async () => {
   const { youth } = fullYouthHarness();
   const list = await youth.listActivities({ mode: 'enrolling', keyword: '宣介' });

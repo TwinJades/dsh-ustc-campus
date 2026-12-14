@@ -139,6 +139,22 @@ test('createGrades requires an owner callback', () => {
   assert.throws(() => createGrades({}), TypeError);
 });
 
+test('cold grade cache backoff reports unavailability, not a login request', async () => {
+  const online = fixture();
+  const { context, calls } = makeGrades(url => {
+    if (calls.length === 1) throw new Error('offline');
+    return online(url);
+  });
+  const grades = createGrades({ cache: createSnapshotCache(null, { now: () => 1000 }), withSchoolContext: fn => fn(context) });
+  await expectCode(grades.terms(), 'network');
+  await expectCode(grades.terms(), 'network');
+  assert.equal(calls.length, 1);
+  assert.equal((await grades.terms({ force: true })).semesters[0].id, SEMESTERS[0].id);
+  await grades.read({ semesterId: 202601 });
+  await grades.read({ semesterId: 202601, force: true });
+  assert.equal(calls.filter(call => call.url.pathname === LIST_PATH).length, 2);
+});
+
 test('grade cache shares a semester across keyword and summary views without mixing term keys', async () => {
   const { context, calls } = makeGrades();
   const grades = createGrades({ cache: createSnapshotCache(), withSchoolContext: fn => fn(context) });

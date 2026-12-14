@@ -25,7 +25,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { approvalFailure, approvalText } from './approval.mjs';
-import { YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
+import { YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK, YOUTH_SIGNUP_LINK, youthActivityLink } from './result-links.mjs';
 import { makeFault } from './faults.mjs';
 import {
   cleanId,
@@ -60,6 +60,10 @@ function canonicalJson(value) {
 
 function digestOf(value) {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
+}
+// Upstream boolean flags arrive as JSON `true`, the number 1 or the string '1'.
+function isSetFlag(value) {
+  return value === true || value === 1 || value === '1';
 }
 
 function sleep(ms, signal) {
@@ -232,12 +236,23 @@ export function createYouthActions({
     if (String(detail.itemCategory) === '1') {
       return { ok: false, state: 'series_parent', message: '该条目为系列项目，请先用 youth_activity_detail 查看并选择具体子活动 ID。' };
     }
-    if (Number(detail.marathon) === 1 || String(detail.needSignInfo) === '1') {
+    // `needSignInfo` is the extra enrollment information the student must type
+    // in on the portal; `marathon` is the separate campus-marathon entry. The
+    // upstream record carries no on-site check-in field, so none is claimed.
+    // The upstream title is returned as its own field, never interpolated into
+    // the message.
+    const needsSignInfo = isSetFlag(detail.needSignInfo);
+    const marathon = isSetFlag(detail.marathon);
+    if (needsSignInfo || marathon) {
+      const required = needsSignInfo && marathon
+        ? '额外报名信息和马拉松参赛资料'
+        : marathon ? '马拉松参赛资料' : '额外报名信息';
+      const title = cleanText(detail.itemName ?? detail.title, 200);
       return {
         ok: false,
         state: 'requires_portal_form',
-        message: '该活动需要填写额外报名表单或马拉松参赛资料，请前往青春科大官网手动填写提交。',
-        review: YOUTH_PORTAL_LINK
+        message: `该活动需要填写${required}，请前往青春科大官网手动填写提交。`,
+        ...(title ? { title } : {})
       };
     }
     const reg = registration(detail);
@@ -306,9 +321,12 @@ export function createYouthActions({
       return {
         state: res.check.state,
         itemId: id,
+        ...(res.check.title ? { title: res.check.title } : {}),
         requestSent: false,
         message: res.check.message,
-        review: res.check.review ?? YOUTH_PORTAL_LINK,
+        ...(res.check.state === 'requires_portal_form'
+          ? { review: youthActivityLink(id), portal: YOUTH_SIGNUP_LINK }
+          : { review: res.check.review ?? YOUTH_PORTAL_LINK }),
         untrustedContent: true
       };
     }

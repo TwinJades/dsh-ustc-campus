@@ -281,7 +281,7 @@ async function requestJson(context, path, params = {}) {
         headers: { accept: 'application/json' }
       });
     } catch {
-      fail('无法读取教务成绩，请检查网络与学校登录状态。', 'network');
+      fail('无法连接教务成绩页面，请检查网络后重试。', 'network');
     }
 
     try {
@@ -430,7 +430,7 @@ export function createGrades({ withSchoolContext, cache } = {}) {
       if (code === 'access_denied' || code === 'forbidden') {
         throw new GradesError('当前账号没有访问成绩单的权限。', 'access_denied');
       }
-      throw new GradesError('无法读取教务成绩，请检查网络与学校登录状态。', 'unavailable');
+      throw new GradesError('暂时无法读取教务成绩，请稍后重试。', 'unavailable');
     }
     if (value === undefined) {
       throw new GradesError('学校会话没有返回成绩。', 'unavailable');
@@ -438,20 +438,20 @@ export function createGrades({ withSchoolContext, cache } = {}) {
     return value;
   }
 
-  async function cached(key, load) {
+  async function cached(key, load, force = false) {
     const maxAge = 2 * 60 * 60_000;
     const backoff = error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED'].includes(error?.code);
     const snapshot = cache?.get(key);
-    if (snapshot) {
+    if (snapshot && !force) {
       if (cache.due(key, maxAge)) cache.refresh(key, load, { maxAge, backoff }).catch(() => {});
       return snapshot.value;
     }
-    const result = await (cache ? cache.refresh(key, load, { maxAge, backoff }) : load());
-    if (!result) fail('学校会话已变化或暂不可用，请重新查询成绩。', 'not_connected');
+    const result = await (cache ? cache.refresh(key, load, { maxAge, backoff, force, retainError: true }) : load());
+    if (!result) fail('暂时无法读取成绩，请稍后重试。', 'unavailable');
     return result;
   }
 
-  function terms() {
+  function terms({ force = false } = {}) {
     return cached('grade-terms', () => run(async (context) => {
       const { semesters, types, defaultTrainTypeId } = await discover(context);
       return {
@@ -460,7 +460,7 @@ export function createGrades({ withSchoolContext, cache } = {}) {
         defaultTrainTypeId,
         contentIsUntrusted: true
       };
-    }));
+    }), force === true);
   }
 
   async function read(input = {}) {
@@ -523,7 +523,7 @@ export function createGrades({ withSchoolContext, cache } = {}) {
         complete: skipped === 0,
         contentIsUntrusted: true
       };
-    }));
+    }), input.force === true);
     const needle = keyword.toLowerCase();
     const rows = needle ? result.grades.filter(row => row.courseName.toLowerCase().includes(needle)) : result.grades;
     return { ...result, keyword, state: rows.length ? 'ok' : 'empty', count: rows.length,

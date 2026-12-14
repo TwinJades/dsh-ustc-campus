@@ -911,6 +911,100 @@ test('PluginInfoDrawer renders restart_required, fallback_manual copy path, and 
   assert.ok(runner.textOf(tree).includes('暂未检测到'));
 });
 
+test('the desktop shares verification, defers MFA to the account UI, and rejects old account responses', async () => {
+  const code = await bundleClientModule('src/client/CampusApp.jsx', 'export { readAcademic } from "./school-status.mjs";');
+  const runner = createHookRunner();
+  let status = { state: 'connected', accountEpoch: 1, sessionVersion: 1 };
+  let summary = status;
+  let summaries = 0;
+  let failure = 'authentication_required';
+  const attempts = new Map();
+  const ticks = [];
+  const { CampusApp, readAcademic } = runBundled(code, runner.react, {
+    localStorage: { getItem: () => null },
+    document: { head: null, addEventListener() {}, removeEventListener() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    setInterval: fn => { ticks.push(fn); return 1; }, clearInterval() {},
+    setTimeout: () => 1, clearTimeout() {},
+    fetch: async (_, init) => {
+      const { op } = JSON.parse(init.body);
+      const ok = value => ({ ok: true, json: async () => ({ value }) });
+      if (op === 'school-status') return ok(status);
+      if (op === 'school-summary') { summaries++; return ok(await summary); }
+      attempts.set(op, (attempts.get(op) ?? 0) + 1);
+      if (!failure) return ok({ state: 'ok', entries: [{ title: '新考试' }] });
+      return { ok: false, status: 409, json: async () => ({ code: failure, error: '学校会话不可用' }) };
+    }
+  });
+  const tree = runner.mount(CampusApp, {});
+  runner.find(tree, n => n.props?.onSelect && n.props.items)[0].props.onSelect('services');
+  runner.render(CampusApp, {});
+  await runner.flushEffects();
+  await runner.settle();
+  const props = () => runner.find(runner.render(CampusApp, {}), n => n.props?.onSyncSchoolStatus)[0].props;
+  const read = op => readAcademic(op, {}, new AbortController().signal, props().onSyncSchoolStatus);
+  const initial = props();
+  status = { ...status, state: 'expired' };
+  const gate = Promise.withResolvers();
+  summary = gate.promise;
+  const exam = read('school-exams'), grades = read('grade-terms');
+  await runner.settle();
+  assert.equal(summaries, 1);
+  status = { ...status, state: 'connected' };
+  failure = null;
+  gate.resolve(status);
+  assert.equal((await exam).entries[0].title, '新考试');
+  assert.equal((await grades).state, 'ok');
+  assert.equal(attempts.get('school-exams'), 2);
+  assert.equal(attempts.get('grade-terms'), 2);
+
+  failure = 'SCHOOL_MFA_REQUIRED';
+  status = { ...status, state: 'pending', reason: 'mfa' };
+  assert.equal(await read('school-exams'), null);
+  assert.equal(props().schoolStatus.reason, 'mfa');
+  assert.equal(summaries, 1, 'pending verification must not start a second login');
+  status = { state: 'connected', accountEpoch: 1, sessionVersion: 2 };
+  ticks[0](); await runner.settle();
+  assert.equal(props().schoolStatus.state, 'connected');
+  assert.equal(props().recoveryVersion, initial.recoveryVersion + 1);
+  status = { ...status, sessionVersion: 3 };
+  ticks[0](); await runner.settle();
+  assert.equal(props().recoveryVersion, initial.recoveryVersion + 2, 'a missed pending phase still refreshes the data');
+  ticks[0](); await runner.settle();
+  assert.equal(props().recoveryVersion, initial.recoveryVersion + 2, 'ordinary checks do not reload business data');
+
+  failure = 'not_connected';
+  const delayed = Promise.withResolvers();
+  summary = delayed.promise;
+  const stale = read('school-exams');
+  await runner.settle();
+  const account = runner.find(runner.render(CampusApp, {}), n => n.props?.onStatusUpdate)[0];
+  account.props.onStatusUpdate({ state: 'signed_out', accountEpoch: 2, sessionVersion: 3 });
+  delayed.resolve(status);
+  assert.equal(await stale, null);
+  assert.equal(props().schoolStatus.state, 'signed_out');
+  assert.ok(props().accountVersion > initial.accountVersion);
+  assert.equal(attempts.get('school-exams'), 4, 'an old request cannot retry on another account');
+});
+
+test('an exam read retried after verification keeps its original account UI and stops on persistent failure', async () => {
+  const code = await bundleClientModule('src/client/ServicesView.jsx', 'export { ExamsSection };');
+  const runner = createHookRunner();
+  let count = 0;
+  const { ExamsSection } = runBundled(code, runner.react, { fetch: async () => {
+    count++;
+    return { ok: false, status: 400, json: async () => ({ error: '旧错误', code: 'authentication_required' }) };
+  } });
+  const props = { active: true, accountVersion: 1, schoolStatus: { state: 'connected' }, onSyncSchoolStatus: async () => 'connected' };
+  runner.mount(ExamsSection, props);
+  await runner.flushEffects();
+  await runner.settle();
+  const text = runner.textOf(runner.render(ExamsSection, props));
+  assert.equal(count, 2);
+  assert.match(text, /刷新重试/);
+  assert.doesNotMatch(text, /登录学校账号/);
+});
+
 test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, and preserves blackboard & schoolLogin hooks', async () => {
   const runner = createHookRunner();
   const code = await bundleClientModule('src/client/CampusApp.jsx');
@@ -954,9 +1048,9 @@ test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, an
     await runner.flushEffects();
     await runner.settle();
     assert.ok(intervals.length >= 1, 'blackboard.interactive must start pending watch interval');
-    const campusSrc = readFileSync(join(ROOT, 'src/client/CampusApp.jsx'), 'utf8');
-    assert.ok(campusSrc.includes('target.schoolLogin'));
-    assert.ok(campusSrc.includes('status?.blackboard?.interactive'));
+    const current = runner.render(CampusApp, {});
+    const account = runner.find(current, n => n.props?.onStatusUpdate)[0];
+    assert.equal(account.props.schoolStatus.blackboard.interactive, true);
   } finally {
     disposed = true;
     for (const h of intervals) clearInterval(h);

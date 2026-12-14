@@ -20,7 +20,8 @@
 - **浏览器安装**：只有学号登录页在缺少浏览器时提供下载操作。Host 检查缺失状态和显式确认后才调用安装；不要把它注册为 MCP 工具。恢复登录和打开验证窗口共用浏览器选择逻辑。
 - **凭据与退出**：凭据服务不可用时仍允许手动登录；退出时分别报告凭据和 Cookie 的清理结果。不要把服务故障当成凭据已删除。
 
-- **登录与续期**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 系统凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
+- **登录与续期**：[school-status.mjs](../src/client/school-status.mjs) 合并桌面的状态核对，`accountEpoch` 变化时清空旧账号界面，`sessionVersion` 变化时通知当前业务重新读取。普通状态轮询只读本机；本人验证期间不发起重复认证。教务只读请求最多重试一次，不用于写操作。
+- **账号操作**：[SchoolAccountDialog.jsx](../src/client/SchoolAccountDialog.jsx) → [host.mjs](../src/host.mjs) → [school.mjs](../src/school.mjs)。独立浏览器会话由 `school.mjs` 管理；可选的 系统凭据保存由 [school-vault.mjs](../src/school-vault.mjs) 管理。对应 `school.test.mjs`、`school-vault.test.mjs`。
 - **Blackboard 会话**：入口和跳转判断见 [school-blackboard.mjs](../src/school-blackboard.mjs)，会话仍由 `school.mjs` 管理。业务调用需要时才从 Blackboard 官方入口恢复登录，兼容校外访问验证跳转。复用有效会话，不在后台保活；普通 Blackboard 过期不改写教务连接状态。`bb-login` 只由桌面打开本人验证窗口；独立窗口重新核实教务账号归属后才交回会话。
 - **Blackboard 课程范围**：本学期作业按教务选课名单筛课程，历史学期课程不混入；名单或学期未识别时结果标为未核对完整，不猜测本学期课程。
 - **Blackboard 作业提交**：[bb.mjs](../src/bb.mjs) 通过学校会话访问 Blackboard，换号时清除手选附件的准备单。提交只有两条路径，都不冻结附件、不落盘附件副本、不留提交回执，提交后也不再做二次确认：`ctx.ustcBb.request({ courseId, contentId })` 返回 `{ id, assignment: { courseId, contentId, title, reviewUrl }, state: 'awaiting_materials', message }`，供校园页手动选附件；`submitDirect`（给完整绝对路径）与校园页表单都直接提交，返回 `{ state, message, assignment }`，`state` 为 `submitted`、`uncertain` 或 `stopped_before_write`，不得带文件路径、附件详情或回执。超时等结果不明时为 `uncertain`，只能说明结果不明，不能据此判定失败；`stopped_before_write` 表示请求未发出。旧版本留在本机的附件副本不主动删除。对应 `bb.test.mjs`。
@@ -88,4 +89,4 @@
 | 也西书架与评课 | [materials.mjs](../src/materials.mjs) 查公开资料索引，[icourse.mjs](../src/icourse.mjs) 查公开评课 | `public.test.mjs`、`icourse.test.mjs` |
 | 校园班车 | [campus-transit.mjs](../src/campus-transit.mjs) 解析时刻表、节假日与换乘；`force` 让 `load` 立即回源，失败时返回缓存并标 `stale` | `campus-transit.test.mjs`；工具输出变化加 `mcp.test.mjs` |
 
-校方接口的公开研究入口：教务考试可对照 [pyustc 的 EAMS 实现](https://github.com/USTC-XeF2/pyustc/tree/62c02d8) 和 [Life-USTC 客户端](https://github.com/Life-USTC/client-core/tree/00b699f)；成绩和西区研讨室可对照 [ustc-school-mcp](https://github.com/CPZIOO4/ustc-school-mcp/tree/6c4268d)。青春科大 `queryById` 是取详情的数据接口，不是可在浏览器打开的官方活动页；官网直链需在登录态从不同场次验证，不用门户首页替代。
+校方接口的公开研究入口：教务考试可对照 [pyustc 的 EAMS 实现](https://github.com/USTC-XeF2/pyustc/tree/62c02d8) 和 [Life-USTC 客户端](https://github.com/Life-USTC/client-core/tree/00b699f)；成绩和西区研讨室可对照 [ustc-school-mcp](https://github.com/CPZIOO4/ustc-school-mcp/tree/6c4268d)。青春科大 `queryById` 是取详情的数据接口，不是官网详情页。官网「我要报名」点击不同场次均为同址弹窗；`requires_portal_form` 的 `review` 是只读定位活动的插件深链，`portal` 是官网报名列表。

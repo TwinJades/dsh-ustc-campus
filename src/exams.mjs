@@ -562,7 +562,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
       if (code === 'access_denied' || code === 'forbidden') {
         throw new ExamsError('当前账号没有访问考试安排的权限。', 'access_denied');
       }
-      throw new ExamsError('无法读取教务考试安排，请检查网络与学校登录状态。', 'unavailable');
+      throw new ExamsError('暂时无法读取教务考试安排，请稍后重试。', 'unavailable');
     }
     if (value === undefined) {
       throw new ExamsError('学校会话没有返回考试安排。', 'unavailable');
@@ -604,7 +604,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
   function snapshot({ force = false } = {}) {
     return cache ? cache.refresh('exams', load, {
       maxAge: 2 * 60 * 60_000,
-      force,
+      force, retainError: true,
       backoff: error => !['not_connected', 'authentication_required', 'SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED'].includes(error?.code)
     }) : load();
   }
@@ -612,7 +612,7 @@ export function createExams({ withSchoolContext, cache } = {}) {
   async function read(input = {}) {
     const range = readRange(input);
     const all = await snapshot({ force: input.force === true });
-    if (!all) fail('学校会话已变化或暂不可用，请重新查询考试安排。', 'not_connected');
+    if (!all) fail('暂时无法读取考试安排，请点击刷新重试。', 'unavailable');
     const entries = all.entries.filter(({ date }) => date >= range.from && date <= range.through);
     return { ...all, ...range, state: entries.length ? 'ok' : 'empty', entries,
       count: entries.length, outsideRange: all.entries.length - entries.length };

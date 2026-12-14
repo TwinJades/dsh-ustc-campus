@@ -22,6 +22,22 @@ export function describeSchoolStatus(status) {
   return map[status.state] ?? { label: '尚未核对', tone: 'neutral', needsMfa: false };
 }
 
+export function AcademicAccess({ schoolStatus, onOpenSchoolDialog, children }) {
+  const state = schoolStatus?.state;
+  const login = state === 'signed_out' || state === 'expired';
+  return (
+    <div className="uc-empty-state">
+      <AccountIcon size={28} />
+      <span role="status">{state === 'signed_out' ? children : schoolStatus?.message || (state ? describeSchoolStatus(schoolStatus).label : '正在核对学校账号…')}</span>
+      {state && !(state === 'pending' && schoolStatus.reason === 'auto') ? (
+        <MdButton variant="tonal" size="sm" onClick={onOpenSchoolDialog}>
+          {login ? '登录学校账号' : '查看学校账号'}
+        </MdButton>
+      ) : null}
+    </div>
+  );
+}
+
 export function AccountStatusPill({ schoolStatus, onClick }) {
   const meta = describeSchoolStatus(schoolStatus);
   let variantClass = '';
@@ -58,8 +74,6 @@ export function SchoolAccountDialog({
   onClose,
   schoolStatus,
   onStatusUpdate,
-  onAccountChanged,
-  onWatchPending,
   onReportFault
 }) {
   const [credStatus, setCredStatus] = useState(null);
@@ -132,8 +146,6 @@ export function SchoolAccountDialog({
       const next = await campusApi('school-login', { manual });
       onStatusUpdate?.(next);
       setStatusBanner(null);
-      if (next.state === 'pending') onWatchPending?.();
-      if (next.state === 'connected') onAccountChanged?.();
     } catch (err) {
       setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
@@ -148,7 +160,6 @@ export function SchoolAccountDialog({
       const next = await campusApi('bb-login');
       onStatusUpdate?.(next);
       setStatusBanner(null);
-      if (next.blackboard?.interactive) onWatchPending?.();
     } catch (err) {
       setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
@@ -162,9 +173,8 @@ export function SchoolAccountDialog({
     setStatusBanner({ tone: 'info', text: '正在核对教务课表…' });
     try {
       const next = await campusApi('school-summary');
-      onStatusUpdate?.(next);
+      onStatusUpdate?.(next, true);
       setStatusBanner(null);
-      onAccountChanged?.();
     } catch (err) {
       setStatusBanner({ tone: 'error', text: err.message, fault: faultOf(err) });
     } finally {
@@ -226,7 +236,6 @@ export function SchoolAccountDialog({
     try {
       const res = await campusApi('school-logout');
       onStatusUpdate?.(res);
-      onAccountChanged?.();
       setConfirmAction(null);
       setCleanupPending(!res.credentialsRemoved || !res.cookiesCleared);
       setStatusBanner(

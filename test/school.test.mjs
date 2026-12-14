@@ -1484,9 +1484,14 @@ test('an expired session reconnects once in a headless browser', async (t) => {
   });
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 200 });
 
+  const beforeRecovery = school.sessionVersion();
   const initial = await school.summary();
   assert.equal(initial.state, 'expired');
   await waitFor(async () => (await school.status()).state === 'connected', 'auto reconnect did not connect');
+  assert.notEqual(school.sessionVersion(), beforeRecovery);
+  const recovered = school.sessionVersion();
+  await school.summary();
+  assert.equal(school.sessionVersion(), recovered, 'routine checks are not new sign-ins');
   assert.equal(cas.clicks, 1);
   assert.deepEqual(cas.fills.map((entry) => entry.value), ['PB000003', 'auto-password']);
   assert.equal(vault.state.reads, 1);

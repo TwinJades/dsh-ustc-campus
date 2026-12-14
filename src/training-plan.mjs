@@ -695,6 +695,7 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
         plan = await withSchoolContext(readAssignedPlan);
       } catch (error) {
         if (changed() || ['SCHOOL_NOT_CONNECTED', 'authentication_required'].includes(error?.code)) return disconnected;
+        if (['SCHOOL_MFA_REQUIRED', 'SCHOOL_LOGIN_PENDING'].includes(error?.code)) return { state: 'pending' };
         return {
           state: 'unavailable',
           message: error instanceof PlanError ? error.message : '暂时无法读取本人培养方案，请稍后重试。',

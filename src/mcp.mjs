@@ -1040,7 +1040,8 @@ function registerTools(server) {
     'hs-library-cancel-prepare':HS_LIBRARY_RESULT_LINK,'hs-library-booking-status':HS_LIBRARY_RESULT_LINK,
     'youth-activities':value=>value?.mode==='enrolled'?YOUTH_ENROLLED_LINK:YOUTH_PORTAL_LINK,
     'youth-detail':YOUTH_PORTAL_LINK,'youth-credits':YOUTH_ENROLLED_LINK,
-    'youth-enroll-prepare':YOUTH_ENROLLED_LINK,'youth-cancel-prepare':YOUTH_ENROLLED_LINK,'youth-action-status':YOUTH_ENROLLED_LINK,
+    'youth-enroll-prepare':value => value.state === 'requires_portal_form' ? null : YOUTH_ENROLLED_LINK,
+    'youth-cancel-prepare':YOUTH_ENROLLED_LINK,'youth-action-status':YOUTH_ENROLLED_LINK,
     'bb-courses':bbPortal,'bb-assignments':bbPortal,'bb-inspect':bbResultLink,'bb-request':value=>bbMaterialsLink(value.id),'bb-submit':bbResultLink };
   const addHostTool=(name,op,description,inputSchema,readOnlyHint=true,transform=null)=>server.registerTool(name,{
     description,inputSchema,annotations:{readOnlyHint,openWorldHint:true},
@@ -1137,7 +1138,7 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_list_activities','youth-activities','查青春科大二课活动：报名中、已结束或本人已报名。\n查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限或报名队数/团队名额（unit=person 或 team；enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自学生端列表缓存，可能不是实时数据。',{
+    addHostTool('youth_list_activities','youth-activities','查青春科大二课活动：报名中、已结束或本人已报名。\n查询青春科大第二课堂活动列表：enrolling（报名中）、ended（已结束）或 enrolled（本人已报名）。返回报名人数/人数上限或报名队数/团队名额（unit=person 或 team；enrollmentRatio、enrolledCount、capacity、remainingSlots）及报名时间；这些计数来自学生端列表缓存，可能不是实时数据。关键词只匹配项目名称，主题可能只写在详情里；搜不到时可去官网按组织方或模块筛选。',{
       mode:z.enum(['enrolling','ended','enrolled']).optional().describe('查询范围，默认 enrolling'),
       keyword:z.string().max(100).optional().describe('按活动名称关键词筛选'),
       page:z.number().int().min(1).max(50).optional(),
@@ -1151,7 +1152,7 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH_ACTIONS==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。需要额外填表或马拉松项目会提示前往官网；常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。遇到 requires_portal_form 时没有提交；给出活动名称、需填资料、review（插件内该场详情）和 portal（官网「我要报名」列表，需按活动名查找）。常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
     addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消二课报名，须本人确认。\n准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
     addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
   }

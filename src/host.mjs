@@ -80,6 +80,8 @@ export function apply(ctx, config) {
   const { read: readForAccount, refreshOnVerified } = account;
   const school = createSchool({ dir, vault: createSchoolVault(dir),
     invalidateAccountData: account.invalidate, onAccountVerified: setAccountOwner });
+  // Session counters are local to this Host. Never expose the school owner key.
+  const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
   const bb = createBb({ withSchoolContext: school.withSchoolContext });
   const bbActions=createBbActions({bb});
@@ -215,23 +217,28 @@ export function apply(ctx, config) {
       if (school.status().reason !== 'browser_missing') throw new CampusInputError('请先重新核对浏览器状态');
       return school.installBrowser();
     }
-    if(op==='school-logout') return school.logout();
+    if (op === 'school-status') return desktopStatus(school.status());
+    if (op === 'school-summary') {
+      const checked = await school.summary();
+      return desktopStatus(checked.state === 'expired' ? school.status() : checked);
+    }
+    if (op === 'school-logout') return desktopStatus(await school.logout());
     if(op==='school-login') {
       const result = await school.login({ manual: data.manual === true });
       refreshIdentity();
-      return result;
+      return desktopStatus(result);
     }
-    if(op==='bb-login') return school.openBlackboardLogin();
+    if (op === 'bb-login') return desktopStatus(await school.openBlackboardLogin());
     if(op==='school-credentials-save') return school.saveCredentials(data);
     if(op==='bb-requests') return bbActions.list();
-    if(op==='grade-terms') return grades.terms();
-    if(op==='grade-read') return grades.read(data);
+    if (op === 'grade-terms') return readForAccount(() => grades.terms({ force: data.force === true }));
+    if (op === 'grade-read') return readForAccount(() => grades.read(data));
     if(op==='plan-read') {
       const opened = trainingPlan.read();
       refreshIdentity(() => opened);
       return opened;
     }
-    if(op==='school-exams') return exams.read(data);
+    if (op === 'school-exams') return readForAccount(() => exams.read(data));
     if(op==='campus-shuttle') return transit.read({ ...data, autoResolve: true });
     if(op==='library-space-categories') return librarySpaces.categories();
     if(op==='library-space-availability') return librarySpaces.availability(data);
@@ -366,8 +373,6 @@ function dispatch(campus, school, op, data) {
     case 'import': return campus.importCalendar(data);
     case 'forget': return campus.forgetCalendar(data);
     case 'save': return campus.saveEvent(data);
-    case 'school-status': return school.status();
-    case 'school-summary': return school.summary();
     case 'school-credential-status': return school.credentialStatus();
     case 'school-credentials-forget': return school.forgetCredentials();
     default: throw new CampusInputError('未知的校园操作');

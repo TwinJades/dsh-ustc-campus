@@ -73,6 +73,13 @@ test('missing current enrollment and hidden or incomplete grades do not claim re
   assert.deepEqual(incomplete.modules[0].children[0].courses.map(x=>x.match),['matched','in_progress','unknown','unknown','unknown']);
 });
 
+test('an active login or MFA does not become an unavailable plan or an additional login prompt', async () => {
+  for (const code of ['SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED']) {
+    const plan = createTrainingPlan({ currentEpoch: () => 1, withSchoolContext: async () => { throw Object.assign(new Error(), { code }); } });
+    assert.equal((await plan.read()).state, 'pending');
+  }
+});
+
 test('a signed-out or expired session requests login without selecting a public plan',async()=>{
   for(const entry of [shape(302,PERSONAL_PLAN_URL,'',{location:'https://id.ustc.edu.cn/cas/login?service=test'}),
     shape(200,PERSONAL_PLAN_URL,'<input type=password>')]) {

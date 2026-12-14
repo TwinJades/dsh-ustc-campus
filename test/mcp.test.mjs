@@ -22,6 +22,7 @@ import { createCampusTransit } from '../src/campus-transit.mjs';
 import { createPlanner } from '../src/planning.mjs';
 import { GradesError } from '../src/grades.mjs';
 import { ExamsError } from '../src/exams.mjs';
+import { parseLocalResultLink, youthActivityLink, YOUTH_SIGNUP_LINK } from '../src/result-links.mjs';
 
 const SERVER_SOURCE = 'https://jw.ustc.edu.cn/for-std/course-table';
 
@@ -359,6 +360,27 @@ test('exam and shuttle tools preserve source scope without private fields or a g
   assert.equal(gaoxin.departures[0].time,'09:00');
   const taihu=parseText(await client.callTool({name:'campus_shuttle',arguments:{fromCampus:'东区',toCampus:'太湖路园区',date,scheduleType:'workday'}}));
   assert.equal(taihu.departures[0].time,'09:00');
+});
+
+test('MCP keeps the specific form activity link and distinguishes failed ended-list queries', async t => {
+  const entry = await registrationFor(t, async () => null, {
+    youth: {
+      listActivities: async ({ keyword, pageSize }) => ({ state: 'failure', message: '读取已结束活动超时',
+        fault: { category: keyword === '千问' && pageSize === 50 ? 'timeout' : 'network', code: 'youth_list_timeout', reportable: true } })
+    },
+    youthActions: { prepareEnroll: async ({ itemId }) => ({ state: 'requires_portal_form', requestSent: false,
+      itemId, title: '活动品牌名', review: youthActivityLink(itemId), portal: YOUTH_SIGNUP_LINK, message: '请本人填写额外报名信息' }) }
+  });
+  const client = await connect(t, entry);
+  const form = parseText(await client.callTool({ name: 'youth_request_enroll', arguments: { itemId: 'slot-01' } }));
+  assert.deepEqual(parseLocalResultLink(form.review.url), { youthId: 'slot-01' });
+  assert.equal(form.title, '活动品牌名');
+  assert.equal(form.requestSent, false);
+  assert.match(form.portal.url, /myproject\/SignUp$/);
+  const ended = parseText(await client.callTool({ name: 'youth_list_activities', arguments: { mode: 'ended', pageSize: 50, keyword: '千问' } }));
+  assert.equal(ended.report.args.kind, 'timeout');
+  assert.match(ended.message, /超时/);
+  assert.equal(ended.fault, undefined);
 });
 
 test('youth MCP tools expose reads and preparation only without direct submit', async t => {

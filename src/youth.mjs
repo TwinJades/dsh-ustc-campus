@@ -33,7 +33,7 @@ import { createCipheriv } from 'node:crypto';
 import { load } from 'cheerio';
 import { shanghaiEpoch } from './public-fetch.mjs';
 import { mapLimited } from './concurrency.mjs';
-import { makeFault } from './faults.mjs';
+import { makeFault, timedOut } from './faults.mjs';
 
 export const YOUTH_ORIGIN = 'https://young.ustc.edu.cn';
 export const YOUTH_SERVICE = `${YOUTH_ORIGIN}/login/sc-wisdom-group-learning/`;
@@ -249,6 +249,31 @@ function tokenValue(value) {
   return /^[\x21-\x7e]+$/.test(value) ? value : '';
 }
 
+function readFailure(error) {
+  return { kind: 'failure', reason: timedOut(error) ? 'timeout' : 'network' };
+}
+
+function httpFailure(status) {
+  return { kind: 'failure', reason: status >= 500 ? 'http_5xx' : status >= 400 ? 'http_4xx' : 'upstream' };
+}
+
+const activityFailures = {
+  timeout: ['timeout', '青春科大读取超时，请稍后重试。'],
+  network: ['network', '无法连接青春科大，请检查网络后重试。'],
+  http_5xx: ['upstream', '青春科大服务暂时异常（HTTP 5xx），请稍后重试。'],
+  http_4xx: ['upstream', '青春科大拒绝了查询请求（HTTP 4xx），请核对查询条件。'],
+  parse: ['parse', '无法解析青春科大返回的活动列表或会话数据。'],
+  rejected: ['upstream', '青春科大未接受本次查询，请核对查询条件或稍后重试。'],
+  upstream: ['upstream', '青春科大暂未返回有效结果，请稍后重试。']
+};
+
+function listFailure(mode, { kind, reason = 'upstream' }) {
+  const base = { mode, items: [], untrustedContent: true };
+  if (kind === 'not_connected') return { ...base, state: kind, message: '青春科大会话未连接，请从右上角核对学校账号。' };
+  const [category, message] = activityFailures[reason];
+  return { ...base, state: 'failure', reason, message, fault: makeFault(category, 'youth_activities_' + reason) };
+}
+
 async function casTicket(context, options) {
   let current = new URL(CAS_ENTRY_URL);
   current.searchParams.set('service', YOUTH_SERVICE);
@@ -261,8 +286,8 @@ async function casTicket(context, options) {
         maxRedirects: 0,
         failOnStatusCode: false
       });
-    } catch {
-      return { kind: 'failure' };
+    } catch (error) {
+      return readFailure(error);
     }
 
     const status = responseStatus(response);
@@ -271,6 +296,10 @@ async function casTicket(context, options) {
       return { kind: 'not_connected' };
     }
 
+    if (status >= 400) {
+      await disposeResponse(response);
+      return httpFailure(status);
+    }
     if (status >= 300 && status < 400) {
       const location = redirectLocation(response);
       await disposeResponse(response);
@@ -329,8 +358,8 @@ async function exchangeTicket(context, ticket, options) {
       failOnStatusCode: false,
       headers: { accept: 'application/json' }
     });
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
 
   const status = responseStatus(response);
@@ -344,12 +373,12 @@ async function exchangeTicket(context, ticket, options) {
   }
   if (status !== 200) {
     await disposeResponse(response);
-    return { kind: 'failure' };
+    return httpFailure(status);
   }
 
   const text = await responseText(response);
   await disposeResponse(response);
-  if (text === null) return { kind: 'failure' };
+  if (text === null) return { kind: 'failure', reason: 'parse' };
 
   let body;
   try {
@@ -357,17 +386,17 @@ async function exchangeTicket(context, ticket, options) {
   } catch {
     return looksLikeLoginPage(text)
       ? { kind: 'not_connected' }
-      : { kind: 'failure' };
+      : { kind: 'failure', reason: 'parse' };
   }
   if (!body || typeof body !== 'object' || body.success !== true) {
     const message = typeof body?.message === 'string' ? body.message : '';
     return /ticket|sso|login|登录|票据/i.test(message)
       ? { kind: 'not_connected' }
-      : { kind: 'failure' };
+      : { kind: 'failure', reason: body?.success === false ? 'rejected' : 'parse' };
   }
 
   const token = tokenValue(body?.result?.token);
-  if (!token) return { kind: 'failure' };
+  if (!token) return { kind: 'failure', reason: 'parse' };
   const userId = cleanId(body?.result?.userInfo?.id ?? body?.result?.userInfo?.userId ?? '');
   return { kind: 'token', token, userId };
 }
@@ -383,15 +412,15 @@ export async function obtainYouthSession(context, options = {}) {
   let ticket;
   try {
     ticket = await casTicket(context, opts);
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
   if (ticket.kind !== 'ticket') return ticket;
 
   try {
     return await exchangeTicket(context, ticket.ticket, opts);
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
 }
 
@@ -417,8 +446,8 @@ export async function youthQuery(context, token, operation, payload, options = {
         'X-Access-Token': token
       }
     });
-  } catch {
-    return { kind: 'failure' };
+  } catch (error) {
+    return readFailure(error);
   }
 
   const status = responseStatus(response);
@@ -432,12 +461,12 @@ export async function youthQuery(context, token, operation, payload, options = {
   }
   if (status !== 200) {
     await disposeResponse(response);
-    return { kind: 'failure' };
+    return httpFailure(status);
   }
 
   const text = await responseText(response);
   await disposeResponse(response);
-  if (text === null) return { kind: 'failure' };
+  if (text === null) return { kind: 'failure', reason: 'parse' };
 
   let body;
   try {
@@ -445,13 +474,13 @@ export async function youthQuery(context, token, operation, payload, options = {
   } catch {
     return looksLikeLoginPage(text)
       ? { kind: 'not_connected' }
-      : { kind: 'failure' };
+      : { kind: 'failure', reason: 'parse' };
   }
   if (!body || typeof body !== 'object' || body.success !== true) {
     const message = typeof body?.message === 'string' ? body.message : '';
     return /token|login|登录/i.test(message)
       ? { kind: 'not_connected' }
-      : { kind: 'failure' };
+      : { kind: 'failure', reason: body?.success === false ? 'rejected' : 'parse' };
   }
 
   const value = body.result;
@@ -459,7 +488,7 @@ export async function youthQuery(context, token, operation, payload, options = {
     return { kind: 'ok', value };
   }
   return value && typeof value === 'object' && !Array.isArray(value)
-    ? { kind: 'ok', value } : { kind: 'failure' };
+    ? { kind: 'ok', value } : { kind: 'failure', reason: 'parse' };
 }
 
 export async function youthPost(context, token, operation, payload = {}, options = {}) {
@@ -955,7 +984,7 @@ function mapActivitySummary(record, ownParticipation = false, trustedCounts = fa
     registered: ownParticipation ? activeParticipation(record) : registration(record),
     isSeries,
     marathon: Number(record.marathon) === 1,
-    needSignInfo: String(record.needSignInfo) === '1'
+    needSignInfo: record.needSignInfo === true || record.needSignInfo === 1 || record.needSignInfo === '1'
   };
 }
 
@@ -996,16 +1025,7 @@ export async function listYouthActivities({
 }
 
 async function listActivityPage(context, session, normalizedMode, kw, pageNo, size, opts) {
-  if (session.kind !== 'token') {
-    const isNotConn = session.kind === 'not_connected';
-    return {
-      state: isNotConn ? 'not_connected' : 'failure',
-      mode: normalizedMode,
-      items: [],
-      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取青春科大活动列表，请稍后重试。',
-      untrustedContent: true
-    };
-  }
+  if (session.kind !== 'token') return listFailure(normalizedMode, session);
 
   const payload = {
     pageNo,
@@ -1014,29 +1034,10 @@ async function listActivityPage(context, session, normalizedMode, kw, pageNo, si
     ...(kw ? { itemName: kw } : {})
   };
   const res = await youthQuery(context, session.token, ACTIVITY_ENDPOINTS[normalizedMode], payload, opts);
-  if (res.kind !== 'ok') {
-    const isNotConn = res.kind === 'not_connected';
-    return {
-      state: isNotConn ? 'not_connected' : 'failure',
-      mode: normalizedMode,
-      items: [],
-      message: isNotConn ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。' : '暂时无法读取青春科大活动列表，请稍后重试。',
-      ...(isNotConn ? {} : { fault: makeFault('upstream', 'youth_activities_failed') }),
-      untrustedContent: true
-    };
-  }
+  if (res.kind !== 'ok') return listFailure(normalizedMode, res);
   const records = Array.isArray(res.value.records) ? res.value.records : null;
   const total = intOrNull(res.value.total);
-  if (!records || records.length > MAX_RESPONSE_ROWS) {
-    return {
-      state: 'failure',
-      mode: normalizedMode,
-      items: [],
-      message: '暂时无法读取青春科大活动列表，请稍后重试。',
-      fault: makeFault('parse', 'youth_activities_invalid'),
-      untrustedContent: true
-    };
-  }
+  if (!records || records.length > MAX_RESPONSE_ROWS) return listFailure(normalizedMode, { reason: 'parse' });
   const ownParticipation = normalizedMode === 'enrolled';
   const items = records.map(record => mapActivitySummary(record, ownParticipation)).filter(Boolean).slice(0, size);
   return {
@@ -1314,14 +1315,14 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
         if (captured && typeof captured === 'object' && typeof captured.state === 'string') return captured;
         return fallback('failure');
       } catch (error) {
-        return fallback(notConnectedError(error) ? 'not_connected' : 'failure');
+        return fallback(notConnectedError(error) ? 'not_connected' : 'failure', error);
       }
     }
     let context;
     try {
       context = await acquireContext();
     } catch (error) {
-      return fallback(notConnectedError(error) ? 'not_connected' : 'failure');
+      return fallback(notConnectedError(error) ? 'not_connected' : 'failure', error);
     }
     if (!context) return fallback('not_connected');
     return fn(context);
@@ -1404,14 +1405,7 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
     listActivities(args = {}) {
       return runScoped(
         (context) => listYouthActivities({ context, ...options, ...args }),
-        (state) => ({
-          state,
-          items: [],
-          message: state === 'not_connected'
-            ? '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。'
-            : '暂时无法读取青春科大活动列表，请稍后重试。',
-          untrustedContent: true
-        })
+        (kind, error) => listFailure(args.mode ?? 'enrolling', { kind, reason: timedOut(error) ? 'timeout' : 'upstream' })
       );
     },
     getActivityDetail(args = {}) {

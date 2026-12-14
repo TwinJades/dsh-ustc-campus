@@ -110,7 +110,7 @@ function buildPageNumbers(current, total) {
 }
 
 const NO_INTERESTS = [];
-export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault, interests=NO_INTERESTS, onInterestsChange }) {
+export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault, interests=NO_INTERESTS, onInterestsChange, youthTarget, onYouthTargetHandled }) {
   const [intent, setIntent] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [category, setCategory] = useState('');
@@ -238,6 +238,12 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
       setYouthRegistered(new Map());
     }
   }, [accountVersion]);
+
+  useEffect(() => {
+    if (!active || !youthTarget) return;
+    setYouthActivity({ id: youthTarget.id });
+    onYouthTargetHandled();
+  }, [active, youthTarget, onYouthTargetHandled]);
 
   // Query whenever filters, page, or account change
   useEffect(() => {

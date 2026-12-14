@@ -2610,6 +2610,8 @@ ${coursePalette.map((_, slot) => `
   box-shadow: var(--uc-shadow-sm);
 }
 
+.uc-quick-mark svg { color: var(--uc-l-primary); }
+
 .uc-quick-mark img {
   display: block;
   object-fit: contain;
