@@ -528,7 +528,7 @@ test('campus_report_issue waits for userQuestions and is bound to the live conse
   });
   const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(events[0], { step: 'before', names: ['campus_save_event'] });
-  assert.deepEqual(events[1].names, ['campus_save_event', 'campus_report_issue', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action']);
+  assert.deepEqual(events[1].names, ['campus_save_event', 'campus_report_issue', 'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action', 'campus_submit_youth_work']);
   assert.deepEqual(events[1].modes, ['automatic', 'bug', 'suggestion']);
   assert.ok(!events[1].parameters.includes('confirm') && !events[1].parameters.includes('approved'));
   assert.deepEqual(events.slice(2, 5).map(e => [e.origin, e.state]), [['subagent', 'unavailable'], ['main', 'cancelled'], ['main', 'invalid']]);

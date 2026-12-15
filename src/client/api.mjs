@@ -242,6 +242,18 @@ export async function campusUploadBb(formData, signal) {
   );
 }
 
+export async function campusUploadYouthWork(formData, signal) {
+  return requestCampusJson(
+    {
+      method: 'POST',
+      body: formData,
+      signal
+    },
+    '上传未返回有效结果',
+    '上传返回格式异常'
+  );
+}
+
 /* ==========================================================================
    Theme Store (explicit System / Light / Dark preference, shared by all surfaces)
    ========================================================================== */

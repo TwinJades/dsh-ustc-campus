@@ -38,7 +38,7 @@ const NAV_ITEMS = {
   notifai: { label: 'NotifAI', subtitle: '全校公开通知 · 摘要与截止', icon: NotifAiIcon }
 };
 
-export function CampusApp({ openFaultDiagnosis }) {
+export function CampusApp({ openFaultDiagnosis, openSignup }) {
   const [navOrder, setNavOrder] = useState(getNavOrder);
   const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'agenda');
   const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'agenda']));
@@ -297,7 +297,7 @@ export function CampusApp({ openFaultDiagnosis }) {
 
           {visitedTabs.has('feed') ? (
             <div className="uc-tab-pane" hidden={activeTab !== 'feed'}>
-              <FeedView
+              <FeedView openSignup={openSignup}
                 youthTarget={youthTarget} onYouthTargetHandled={clearYouthTarget}
                 interests={interests} onInterestsChange={updateInterests}
                 active={activeTab === 'feed'}

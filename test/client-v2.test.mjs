@@ -137,6 +137,8 @@ test('dist/client.js bundles cleanly with react external only and registers all 
     'mcp__ustc_campus__campus_agenda',
     'campus_submit_library_booking',
     'campus_submit_hs_library',
+    'mcp__ustc_campus__youth_request_enroll',
+    'campus_submit_youth_work',
     'campus_submit_youth_action'
   ];
   assert.deepEqual(toolViews, expectedTools);
@@ -1942,6 +1944,9 @@ test('library and youth receipts keep their official details, and only a verifie
   assert.equal(ticks(booked), 1);
 
   // An unverified write must not be presented as an official record.
+  const official = 'https://young.ustc.edu.cn/login/group1/M00/aa/11/notice.jpg';
+  const signup = render('youth_request_enroll', {state:'ready', plan:{title:'征集'}, instructionImages:[official,'https://example.org/a.jpg',official+'?private=1']});
+  assert.deepEqual(runner.find(signup, n => n.type === 'img').map(n => n.props.src), [official]);
   const enrolled = render('campus_submit_youth_action', {
     state: 'uncertain', planId: 'y1', message: '报名状态暂未核实，请先查询本人报名记录。',
     plan: { planId: 'y1', title: '新年音乐会', action: 'enroll', holdStart: '2026-12-18 19:00', enrollmentRatio: '1/20', unit: 'team' }

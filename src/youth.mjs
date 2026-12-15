@@ -26,7 +26,7 @@
  * The returned object has exactly three fields: `{ state, entries, complete }`.
  * `state` is one of `ok`, `empty`, `not_connected` or `failure`.  A row is
  * returned only when its upstream ID, title and both times are present and
- * unambiguous; undated rows are not scheduled.
+ * unambiguous; work submissions instead use one cutoff or project-end point.
  */
 
 import { createCipheriv } from 'node:crypto';
@@ -128,7 +128,7 @@ function activityDescription(raw) {
   return { summary: null };
 }
 
-function activityImageUrl(value) {
+export function activityImageUrl(value) {
   if (typeof value !== 'string' || value.length > 512 || !value.trim()) return null;
   try {
     const url = new URL(value.trim(), `${YOUTH_ORIGIN}/login/`);
@@ -491,6 +491,29 @@ export async function youthQuery(context, token, operation, payload, options = {
     ? { kind: 'ok', value } : { kind: 'failure', reason: 'parse' };
 }
 
+// The portal uploads each attachment as multipart, then binds the returned paths
+// to the named work in a separate encrypted request. Neither write is retried.
+export async function youthUpload(context, token, itemId, file, options = {}) {
+  if (options.signal?.aborted || !YOUTH_ID_PATTERN.test(itemId)) return { kind: 'invalid' };
+  const url = `${API_BASE}item/scItemWorks/uploadItemWork?itemId=${encodeURIComponent(itemId)}`;
+  let response;
+  try {
+    response = await context.request.post(url, {
+      multipart: { file: { name: file.filename, buffer: file.data, mimeType: file.mimeType || 'application/octet-stream' } },
+      timeout: 120_000, maxRedirects: 0, maxRetries: 0, failOnStatusCode: false,
+      headers: { accept: 'application/json', 'X-Access-Token': token }
+    });
+    if (responseStatus(response) !== 200) return { kind: 'uncertain' };
+    const body = JSON.parse(await responseText(response));
+    if (body?.success === false) return { kind: 'rejected' };
+    if (body?.success === true && Array.isArray(body.result) && body.result.length === 1 && typeof body.result[0] === 'string') {
+      return { kind: 'ok', value: body.result[0] };
+    }
+  } catch { /* An interrupted upload may still have reached the school. */ }
+  finally { if (response) await disposeResponse(response); }
+  return { kind: 'uncertain' };
+}
+
 export async function youthPost(context, token, operation, payload = {}, options = {}) {
   if (!context || !context.request || typeof context.request.post !== 'function') {
     return { kind: 'failure', reason: 'no_post' };
@@ -628,6 +651,23 @@ function confirmedRegistration(record, itemId) {
   };
 }
 
+function formCode(record) {
+  const value = record?.form;
+  if (value === true) return '1';
+  if (value === false) return '0';
+  return value == null ? '' : String(value).trim();
+}
+
+function hasFormField(record) {
+  if (formCode(record) !== '') return true;
+  return typeof record?.form_dictText === 'string' && record.form_dictText.trim() !== '';
+}
+
+function isWorkForm(record) {
+  return formCode(record) === '1'
+    || (formCode(record) === '' && typeof record?.form_dictText === 'string' && record.form_dictText.trim() === '提交作品');
+}
+
 function enrolledRow(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
 
@@ -639,6 +679,20 @@ function enrolledRow(record) {
 
   const start = localTime(record.st ?? record.startTime);
   const end = localTime(record.et ?? record.endTime);
+  // HaveSign distinguishes project form from itemCategory (series vs individual).
+  if (isWorkForm(record)) {
+    const cutoff = localTime(record.attaEndTime);
+    const due = cutoff ?? end;
+    if (!due) return null;
+    const submitted = String(record.workStatus) === '1';
+    return {
+      id: `youth_${id}`, title, kind: 'task', source: '青春科大 · 二课作品',
+      date: due.date, start: due.epoch, youthWork: true,
+      deadlineLabel: cutoff ? '作品截止' : '活动结束',
+      done: submitted, ...(submitted && { doneReason: 'submitted' }),
+      url: YOUTH_ENROLLED_URL
+    };
+  }
   if (!start || !end || end.epoch < start.epoch) return null;
 
   return {
@@ -729,6 +783,8 @@ export async function readEnrolled({
   let complete = true;
   let page = 1;
   const missingTimes = [];
+  const missingForms = [];
+  const missingCutoffs = [];
   const nowMs = clockValue(options.now);
   const collect = row => {
     if (row && (!from || row.date >= from) && (!through || row.date <= through)) entries.push(row);
@@ -768,11 +824,21 @@ export async function readEnrolled({
         else registrationComplete = false;
       }
       const start = localTime(record.st ?? record.startTime);
-      if (start && ((from && start.date < from) || (through && start.date > through))) continue;
-      const row = enrolledRow(record);
-      if (row) collect(row);
-      else if (missingTimes.length < MAX_DETAIL_CHECKS && !explicitlyEnded(record, nowMs)
-        && (!start || !localTime(record.et ?? record.endTime))) missingTimes.push({ id, record });
+      const fallback = enrolledRow(record);
+      const needsForm = !hasFormField(record) && missingForms.length < MAX_DETAIL_CHECKS;
+      if (needsForm) {
+        missingForms.push({ id, record, fallback });
+      } else if (fallback) {
+        const outside = from && through && (fallback.date < from || fallback.date > through);
+        if (isWorkForm(record) && !localTime(record.attaEndTime) && outside
+          && missingCutoffs.length < MAX_DETAIL_CHECKS) {
+          missingCutoffs.push({ id, record, fallback });
+        } else {
+          collect(fallback);
+        }
+      } else if ((!start || ((!from || start.date >= from) && (!through || start.date <= through)))
+        && missingTimes.length < MAX_DETAIL_CHECKS && !explicitlyEnded(record, nowMs)
+        && (!start || !localTime(record.et ?? record.endTime))) missingTimes.push({ id, record, fallback });
     }
 
     if (page >= lastPage) break;
@@ -783,11 +849,13 @@ export async function readEnrolled({
     page += 1;
   }
 
-  const details = await mapLimited(missingTimes, 4, async ({ id, record }) => {
+  const details = await mapLimited([...missingTimes, ...missingForms, ...missingCutoffs], 4, async ({ id, record, fallback }) => {
     const detail = await youthQuery(context, token, 'item/scItem/queryById', { id }, detailOptions);
     if (detail.kind === 'ok' && cleanId(detail.value.id ?? detail.value.itemId) === id) {
-      return enrolledRow({ ...record, ...detail.value });
+      const row = enrolledRow({ ...record, ...detail.value });
+      if (row) return row;
     }
+    return fallback ?? null;
   });
   for (const detail of details) if (detail.status === 'fulfilled') collect(detail.value);
   complete &&= seen.size === total;

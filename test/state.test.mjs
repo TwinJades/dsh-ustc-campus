@@ -14,6 +14,26 @@ function directory(t) {
   return dir;
 }
 
+test('a hidden youth work id stays hidden from the task list and saved duplicates', t => {
+  const dir = directory(t);
+  const work = { id: 'youth_submission', title: '征文', kind: 'task', youthWork: true,
+    deadlineLabel: '作品截止', date: '2099-01-02', start: Date.parse('2099-01-02T12:00:00+08:00') };
+  writeFileSync(join(dir, 'saved.json'), JSON.stringify({
+    'youth-enrolling:submission': { id: 'youth-enrolling:submission', kind: 'event', source: '青春科大 · 第二课堂',
+      activitySource: 'youth-enrolling', title: '作品征集', date: work.date, start: work.start, end: work.start + 3_600_000 }
+  }));
+  const campus = openCampus(dir, { fetch: offline });
+  t.after(() => campus.close());
+  campus.setAccountOwner('local-account');
+  const hidden = campus.mutateItem({ action: 'remove', id: work.id, date: work.date }, { schoolEntries: [], youthTasks: [work], includeSchool: true });
+  assert.equal(hidden.status, 'hidden_imported');
+  assert.deepEqual(campus.visibleYouthTasks([work]), []);
+  const view = campus.agenda({ from: work.date, through: work.date }, { schoolEntries: [], youthTasks: [work] });
+  assert.equal(view.entries.some(entry => entry.id?.startsWith('youth-enrolling:')), false);
+  campus.setAccountOwner(null);
+  assert.deepEqual(campus.visibleYouthTasks([work]), [work]);
+});
+
 test('same-source ICS update replaces in place; invalid update preserves both sources; removal is scoped', t => {
   const dir = directory(t);
   let campus = openCampus(dir, { fetch: offline });

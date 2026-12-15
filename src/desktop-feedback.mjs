@@ -8,7 +8,7 @@ for (const [key, names] of Object.entries({
   notifai: 'notifai-list notifai-sync notifai-detail notifai-bookmark notifai-to-todo',
   services: 'grade-read grade-terms school-exams campus-shuttle',
   training_plan: 'plan-read', updater: 'plugin-check-update plugin-apply-update plugin-rollback plugin-set-beta',
-  youth: 'youth-detail youth-list youth-credits youth-prepare youth-confirm',
+  youth: 'youth-detail youth-list youth-credits youth-prepare youth-confirm youth-work-prepare youth-work-submit youth-work-status',
   bb_upload: 'bb-upload',
   library_booking: 'library-space-categories library-space-availability library-booking-prepare library-booking-reservations'
 })) for (const op of names.split(' ')) operations.set(op, `desktop_${key}`);

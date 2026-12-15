@@ -28,6 +28,7 @@ import { approvalFailure, approvalText } from './approval.mjs';
 import { YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK, YOUTH_SIGNUP_LINK, youthActivityLink } from './result-links.mjs';
 import { makeFault } from './faults.mjs';
 import {
+  activityImageUrl,
   cleanId,
   cleanText,
   deriveCancelPolicy,
@@ -79,6 +80,40 @@ function sleep(ms, signal) {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+async function registrationForm(context, token, itemId, opts) {
+  const response = await youthQuery(context, token, 'item/scItemRegistration/getOptions', { itemId }, { ...opts, allowArray: true });
+  if (response.kind !== 'ok' || !Array.isArray(response.value) || !response.value.length || response.value.length > 6) return null;
+  const fields = [], images = [];
+  const seen = new Set();
+  for (const option of response.value) {
+    const key = option?.value;
+    if (typeof key !== 'string' || seen.has(key)) return null;
+    seen.add(key);
+    if (key === 'picUrls') {
+      if (typeof option.text !== 'string') return null;
+      for (const path of option.text.split(',')) {
+        const url = activityImageUrl(path);
+        if (!url || images.length >= 10) return null;
+        images.push(url);
+      }
+      continue;
+    }
+    const label = cleanText(option.text, 100);
+    const standard = (label === '院系' && ['college','collegeName','departmentName'].includes(key))
+      || (label === '班级' && ['classes','classesName','className'].includes(key));
+    if (!label || !(standard || ['remarks','phone','email'].includes(key))) return null;
+    fields.push({ key, label });
+  }
+  return { fields, images };
+}
+
+function validAnswer(key, text) {
+  if (!text || /[\u0000-\u001f\u007f]/.test(text) || text.length > 254) return false;
+  if (key === 'phone') return /^1[3-9]\d{9}$/.test(text);
+  if (key === 'email') return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
+  return key !== 'remarks' || text.length <= 50;
 }
 
 async function findInOwnList(context, token, itemId, title, opts) {
@@ -190,6 +225,7 @@ export function createYouthActions({
       planId: plan.planId,
       action: plan.content.action,
       channel: plan.channel,
+      ...(plan.form && { hasForm: true, instructionImages: plan.form.images }),
       digest: plan.digest,
       requestSent: plan.requestSent,
       accepted: plan.accepted,
@@ -232,7 +268,7 @@ export function createYouthActions({
     }
   }
 
-  function validateEnrollEligibility(detail, ownFound, tNow) {
+  function validateEnrollEligibility(detail, ownFound, tNow, form) {
     if (String(detail.itemCategory) === '1') {
       return { ok: false, state: 'series_parent', message: '该条目为系列项目，请先用 youth_activity_detail 查看并选择具体子活动 ID。' };
     }
@@ -243,7 +279,7 @@ export function createYouthActions({
     // the message.
     const needsSignInfo = isSetFlag(detail.needSignInfo);
     const marathon = isSetFlag(detail.marathon);
-    if (needsSignInfo || marathon) {
+    if ((needsSignInfo && !form) || marathon) {
       const required = needsSignInfo && marathon
         ? '额外报名信息和马拉松参赛资料'
         : marathon ? '马拉松参赛资料' : '额外报名信息';
@@ -300,9 +336,11 @@ export function createYouthActions({
       if (session.kind !== 'token') return { kind: session.kind };
       const stateRes = await readItemState(context, session.token, id, opts);
       if (stateRes.kind !== 'ok') return { kind: stateRes.kind };
-      const check = validateEnrollEligibility(stateRes.detail, stateRes.ownFound, clockMs());
+      const form = channel === 'chat' && isSetFlag(stateRes.detail.needSignInfo) && !isSetFlag(stateRes.detail.marathon)
+        ? await registrationForm(context, session.token, id, opts) : null;
+      const check = validateEnrollEligibility(stateRes.detail, stateRes.ownFound, clockMs(), form);
       if (!check.ok) return { kind: 'blocked', check };
-      return { kind: 'ok', context, detail: stateRes.detail };
+      return { kind: 'ok', context, detail: stateRes.detail, form };
     });
     if (epoch !== generation) return { state: 'not_connected', requestSent: false, message: '学校账号已切换，请重新准备。' };
 
@@ -343,7 +381,8 @@ export function createYouthActions({
     const latest = findUnsettled('enroll', id, channel);
     if (latest) return view(latest);
     const plan = createPlan(content, res.context, channel);
-    plan.message = '二课报名计划已准备，尚未提交。请核对活动信息后确认提交。';
+    plan.form = res.form;
+    plan.message = res.form ? '请查看报名说明，调用 campus_submit_youth_action 由本人在 Ask 中填写并确认。不要在聊天中索取答案。' : '二课报名计划已准备，尚未提交。请核对活动信息后确认提交。';
     plans.set(plan.planId, plan);
     return view(plan);
   }
@@ -488,8 +527,23 @@ export function createYouthActions({
     }
     plan.busy = true;
     try {
+      const payload = {};
+      let details = formatApprovalDetails(plan);
+      if (plan.form?.fields.length) {
+        const fields = plan.form.fields;
+        const answers = await approve.askFields?.(plan.content.title, fields, signal);
+        if (!answers || signal?.aborted || plans.get(planId) !== plan) {
+          return { state: 'cancelled', planId, requestSent: false, message: '未完成填写，没有报名。' };
+        }
+        for (const [i, {key, label}] of fields.entries()) {
+          if (!validAnswer(key, answers[i])) return { state: 'invalid', planId, requestSent: false,
+            message: '请完整填写报名信息，检查手机号、邮箱格式和自定义信息（最多 50 字）。未提交。' };
+          payload[key] = answers[i];
+          details += `\n${approvalText(label)}：${approvalText(answers[i])}`;
+        }
+      }
       const decision = target === 'desktop' ? 'approved'
-        : await approve(plan.content.action === 'enroll' ? 'youth_enroll' : 'youth_cancel', formatApprovalDetails(plan), signal);
+        : await approve(plan.content.action === 'enroll' ? 'youth_enroll' : 'youth_cancel', details, signal);
       if (signal?.aborted) {
         return { state: 'expired', planId, requestSent: false, message: '确认已失效，没有提交。', untrustedContent: true };
       }
@@ -515,7 +569,14 @@ export function createYouthActions({
         if (preflight.kind !== 'ok') return { kind: preflight.kind };
 
         if (plan.content.action === 'enroll') {
-          const check = validateEnrollEligibility(preflight.detail, preflight.ownFound, clockMs());
+          if (plan.form) {
+            const current = isSetFlag(preflight.detail.needSignInfo)
+              ? await registrationForm(context, session.token, plan.content.itemId, opts) : null;
+            if (canonicalJson(current) !== canonicalJson(plan.form) || cleanText(preflight.detail.itemName ?? preflight.detail.title, 200) !== plan.content.title) {
+              return { kind: 'state_changed', message: '活动或报名表已变化，请重新准备。' };
+            }
+          }
+          const check = validateEnrollEligibility(preflight.detail, preflight.ownFound, clockMs(), plan.form);
           if (!check.ok) {
             return { kind: 'state_changed', reason: check.state, message: check.message };
           }
@@ -537,9 +598,9 @@ export function createYouthActions({
         if (signal?.aborted || plans.get(planId) !== plan) return { kind: 'state_changed', message: '确认已失效，没有提交。' };
         plan.state = 'executing';
         plan.requestSent = true;
-        const post = await youthPost(context, session.token, endpoint, {}, opts);
+        const post = await youthPost(context, session.token, endpoint, payload, opts);
         if (post.kind === 'rejected') {
-          return { kind: 'rejected', message: post.message };
+          return { kind: 'rejected', message: plan.form ? '平台未接受本次报名，请核对填写信息。' : post.message };
         }
         if (post.kind === 'not_connected' || post.kind === 'failure') {
           return { kind: 'uncertain', accepted: null, message: '提交时会话或网络中断，请用 youth_action_status 查询最新状态。' };

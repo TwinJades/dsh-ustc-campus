@@ -645,6 +645,14 @@ const RECEIPT_STATE_META = {
   executing: { label: '提交中', tone: 'primary' },
   ready: { label: '待确认', tone: 'primary' },
   cancelled: { label: '已取消', tone: 'neutral' },
+  invalid: { label: '参数有误', tone: 'warning' },
+  read_only: { label: '只读，未提交', tone: 'warning' },
+  busy: { label: '处理中', tone: 'primary' },
+  already_submitted: { label: '已提交', tone: 'success' },
+  not_eligible: { label: '当前不可提交', tone: 'warning' },
+  failed: { label: '未提交', tone: 'error' },
+  authorization_required: { label: '需确认', tone: 'warning' },
+  channel_mismatch: { label: '来源不匹配', tone: 'warning' },
   rejected: { label: '未通过', tone: 'error' },
   denied: { label: '已拒绝', tone: 'neutral' },
   expired: { label: '已过期', tone: 'warning' },
@@ -661,6 +669,8 @@ const RECEIPT_STATE_META = {
 const RECEIPT_TITLES = {
   campus_submit_library_booking: '西区图书馆预约回执',
   campus_submit_hs_library: '高新园区图书馆预约回执',
+  youth_request_enroll: '第二课堂报名准备',
+  campus_submit_youth_work: '第二课堂作品提交',
   campus_submit_youth_action: '第二课堂报名/取消回执'
 };
 
@@ -712,7 +722,10 @@ export function ReceiptToolCard(props) {
     if (room) details.push(`空间：${room}`);
     if (data.plan?.date) details.push(`时段：${data.plan.date} ${[data.plan.startTime, data.plan.endTime].filter(Boolean).join('–')}`);
     if (data.reservation?.appointmentId) details.push(`官方记录编号：${data.reservation.appointmentId}`);
-  } else if (tool === 'campus_submit_youth_action') {
+  } else if (tool === 'campus_submit_youth_work') {
+    if (data.title) details.push(`活动：${data.title}`);
+    if (data.worksName) details.push(`作品：${data.worksName}`);
+  } else if (tool === 'campus_submit_youth_action' || tool === 'youth_request_enroll') {
     if (data.plan?.title) details.push(`活动：${data.plan.title}`);
     if (data.plan?.action) details.push(`操作：${data.plan.action === 'enroll' ? '报名二课' : '取消报名'}`);
     if (data.plan?.holdStart) details.push(`时间：${data.plan.holdStart}`);
@@ -733,6 +746,13 @@ export function ReceiptToolCard(props) {
         </MdStatusBanner>
       ) : null}
 
+      {tool === 'youth_request_enroll' && Array.isArray(data.instructionImages) && data.instructionImages.slice(0, 10).map((src, index) => (
+        typeof src === 'string' && /^https:\/\/young\.ustc\.edu\.cn\/login\/group\d+\/M\d{2}\/(?:[\da-f]{2}\/){2}[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(src)
+          ? <a key={index} href={src} target="_blank" rel="noopener noreferrer">
+              <img src={src} alt={`报名说明图 ${index + 1}，点击查看原图`} referrerPolicy="no-referrer"
+                style={{ maxWidth: '100%', maxHeight: 240, objectFit: 'contain' }} />
+            </a> : null
+      ))}
       {details.length ? (
         <div className="uc-tool-sub uc-tabular" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {details.map((line, idx) => <div key={idx}>{line}</div>)}

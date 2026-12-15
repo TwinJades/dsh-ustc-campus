@@ -1173,7 +1173,7 @@ function registerTools(server) {
   }
   if(process.env.CAMPUS_MCP_YOUTH_ACTIONS==='1') {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。遇到 requires_portal_form 时没有提交；给出活动名称、需填资料、review（插件内该场详情）和 portal（官网「我要报名」列表，需按活动名查找）。常规活动准备好后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
+    addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。遇到 requires_portal_form 时没有提交；给出活动名称、需填资料、review（插件内该场详情）和 portal（官网「我要报名」列表，需按活动名查找）。准备好后调用 campus_submit_youth_action；hasForm 时由插件通过 Ask 收集本人回答，不在聊天里索要资料。提示用户先查看报名卡片的说明图。',{itemId},false);
     addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消二课报名，须本人确认。\n准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
     addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
   }

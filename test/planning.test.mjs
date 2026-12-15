@@ -278,3 +278,11 @@ test('campus_agenda 对格式错误或越界的查询返回 invalid，且不读�
   }
   assert.deepEqual(calls, { agenda: [] });
 });
+
+test('youth work is a single dated task in chat, not a continuous activity', async () => {
+  const from='2026-12-21',through='2026-12-27';
+  const work={title:'摄影',kind:'task',date:from,source:'青春科大 · 二课作品',start:at(from,'17:00'),deadlineLabel:'作品截止'};
+  const {query}=makePlanner({agenda:agendaOf({from,through,patch:{youth:{complete:true,tasks:[work,{...work,done:true},{...work,date:'2026-12-30'}]}}})});
+  const out=await query('campus_agenda',{from,through});
+  assert.deepEqual(out.items.map(x=>[x.kind,x.startTime,x.status]),[['task','17:00','作品截止']]);
+});

@@ -12,6 +12,8 @@ import { localMidnight } from './calendar.mjs';
 import { createSchoolVault } from './school-vault.mjs';
 import { createYouth, localTime } from './youth.mjs';
 import { createAccountData } from './account-data.mjs';
+import { submitYouthWorkInChat } from './youth-work-chat.mjs';
+import { createYouthWorks } from './youth-works.mjs';
 import { createYouthActions } from './youth-actions.mjs';
 import { BbError, createBb } from './bb.mjs';
 import { createBbActions } from './bb-actions.mjs';
@@ -47,14 +49,22 @@ async function readBoundedBody(request, limit) {
   return parts;
 }
 
-async function readBbMaterials(request, type) {
-  const parts=await readBoundedBody(request,BB_UPLOAD_LIMIT);
+async function readMaterials(request, type) {
+  const work = request.headers.get('x-campus-upload') === 'youth-work';
+  const limit = (work ? 300 : 50) * 1024 * 1024;
+  const parts=await readBoundedBody(request, work ? limit + 1024 * 1024 : BB_UPLOAD_LIMIT);
   let form;
   try { form=await new Response(new Blob(parts),{headers:{'content-type':type}}).formData(); }
   catch { throw new CampusInputError('无法解析附件表单'); }
   const files=form.getAll('files');
   if (!files.length || files.length>10 || files.some(file=>typeof file==='string'||file.size===0)
-    || files.reduce((sum,file)=>sum+file.size,0)>50*1024*1024) throw new CampusInputError('请选择 1–10 个非空附件，总计最多 50 MiB');
+    || files.reduce((sum,file)=>sum+file.size,0)>limit) throw new CampusInputError(`请选择 1–10 个非空附件，总计最多 ${work ? 300 : 50} MiB`);
+  if (work) {
+    if (form.get('op') !== 'youth-work-submit' || form.get('confirmed') !== 'true') throw new CampusInputError('请核对并确认提交作品');
+    return { work: true, planId: form.get('planId'), worksName: form.get('worksName'),
+      files: await Promise.all(files.map(async file => ({ filename: file.name, mimeType: file.type, data: Buffer.from(await file.arrayBuffer()) }))) };
+  }
+  if (form.has('op')) throw new CampusInputError('附件用途不匹配');
   return {
     id:form.get('id'), comment:form.get('comment')??'', resubmit:form.get('resubmit')==='on', allowLate:form.get('allowLate')==='on',
     files:await Promise.all(files.map(async file=>({filename:file.name,data:Buffer.from(await file.arrayBuffer())})))
@@ -74,6 +84,7 @@ export function apply(ctx, config) {
       booking.clear();
       hsLibrary.clear();
       youthActions.clear();
+      youthWorks.clear();
     },
     clearPersonalData() {
       try { setAccountOwner(null); }
@@ -92,6 +103,7 @@ export function apply(ctx, config) {
   const bb = createBb({ withSchoolContext: school.withSchoolRequest, withSchoolPage: school.withSchoolPage });
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolRequest});
+  const youthWorks = createYouthWorks({ withSchoolContext: school.withSchoolRequest });
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolRequest});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
@@ -171,6 +183,11 @@ export function apply(ctx, config) {
     ), '学校账号已切换，无法继续核对此计划。');
   }
 
+  function workResult(result) {
+    if (result.state === 'verified' || result.state === 'already_submitted') personal.refreshEnrollment();
+    return result;
+  }
+
   async function submitBb(operation) {
     const result = await readForAccount(() => operation(account.signal));
     if (result.state === 'submitted') personal.refreshAssignments();
@@ -204,7 +221,9 @@ export function apply(ctx, config) {
           exams: unavailable, assignments: { ...unavailable, open: [], completed: [] }, reservations: { count: 0, complete: false },
           youth: { ...unavailable, verifiedCount: 0 }, stale: false, syncing: false, cachedAt: null };
       }
-      return { ...campus.agenda(range, { schoolEntries }), localTasks: campus.localTaskBoard(), ...metadata, demoAvailable, accountState };
+      const youthTasks = campus.visibleYouthTasks(metadata.youth.tasks);
+      return { ...campus.agenda(range, { schoolEntries, youthTasks: metadata.youth.tasks }), localTasks: campus.localTaskBoard(),
+        ...metadata, youth: { ...metadata.youth, tasks: youthTasks }, demoAvailable, accountState };
     }
     if(op==='bb-todo') {
       const epoch = account.currentEpoch();
@@ -215,9 +234,9 @@ export function apply(ctx, config) {
     if(op==='item-mutate' && data.action==='remove' && typeof data.id==='string' && /^(?:school|youth|library)_/.test(data.id)) {
       const epoch = account.currentEpoch();
       localMidnight(data.date);
-      const { schoolEntries } = await personal.agenda({ from: data.date, through: data.date });
+      const { schoolEntries, youth } = await personal.agenda({ from: data.date, through: data.date });
       if(epoch!==account.currentEpoch()) throw new CampusInputError('学校账号已切换，请重新打开日程');
-      return campus.mutateItem(data,{schoolEntries,includeSchool:true});
+      return campus.mutateItem(data,{schoolEntries,youthTasks:youth.tasks,includeSchool:true});
     }
     if(op==='item-find') return campus.findItems(data,{includeSchool:true});
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
@@ -261,6 +280,8 @@ export function apply(ctx, config) {
       return readForAccount(() => youth.listActivities({ mode, keyword, page, pageSize }));
     }
     if(op==='youth-credits') return readForAccount(() => youth.readCredits({ page: data.page, pageSize: data.pageSize }));
+    if(op==='youth-work-prepare') return workResult(await readForAccount(() => youthWorks.prepare({ itemId: data.itemId })));
+    if(op==='youth-work-status') return workResult(await readForAccount(() => youthWorks.status({ planId: data.planId })));
     if(op==='youth-prepare') return prepareYouthAction(data);
     if(op==='youth-status') return readForAccount(() => refreshOnVerified(youthActions.status({ planId: data.planId }), verifiedYouth));
     if(op==='youth-confirm') return confirmYouthAction(data);
@@ -289,7 +310,9 @@ export function apply(ctx, config) {
     async readAgenda({from,through,refresh}) {
       campus.validateAgendaRange(from,through);
       const {schoolEntries,...metadata} = await personal.agenda({from,through,refresh},{waitForSources:true});
-      return {...campus.agenda({from,through},{schoolEntries}), ...metadata};
+      const youthTasks = campus.visibleYouthTasks(metadata.youth.tasks);
+      return {...campus.agenda({from,through},{schoolEntries, youthTasks: metadata.youth.tasks}), ...metadata,
+        youth: { ...metadata.youth, tasks: youthTasks }};
     },
   });
   ctx.provide('ustcCampus', {
@@ -324,6 +347,9 @@ export function apply(ctx, config) {
   });
   ctx.provide('ustcYouth', youth);
   ctx.provide('ustcYouthActions', {
+    submitWork: (data, approve, signal) => readForAccount(() => submitYouthWorkInChat(
+      youthWorks, data, approve, AbortSignal.any([signal, account.signal])).then(workResult)),
+    workStatus: data => readForAccount(() => youthWorks.status(data).then(workResult)),
     prepareEnroll: youthActions.prepareEnroll,
     prepareCancel: youthActions.prepareCancel,
     status: data => refreshOnVerified(youthActions.status(data), verifiedYouth),
@@ -352,14 +378,17 @@ export function apply(ctx, config) {
       };
       try {
         if(type.split(';',1)[0].trim().toLowerCase()==='multipart/form-data') {
-          const data=await readBbMaterials(request,type);
-          operation = 'bb-upload';
-          const value = await submitBb(signal=>bbActions.upload(data,signal));
+          const data=await readMaterials(request,type);
+          if (epoch !== account.currentEpoch()) throw new CampusInputError('学校账号已切换，未提交。');
+          operation = data.work ? 'youth-work-submit' : 'bb-upload';
+          const value = data.work
+            ? workResult(await readForAccount(() => youthWorks.submit(data, account.signal)))
+            : await submitBb(signal=>bbActions.upload(data,signal));
           observe(value);
           return Response.json({value}, {headers});
         }
         if(type.split(';',1)[0].trim().toLowerCase()!=='application/json') {
-          return Response.json({ error: '支持 JSON 请求或 BB 附件表单' }, {status:415,headers});
+          return Response.json({ error: '支持 JSON 请求或附件表单' }, {status:415,headers});
         }
         const parts=await readBoundedBody(request,MAX_ICS * 6 + 4096);
         let body;

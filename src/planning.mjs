@@ -61,6 +61,9 @@ export function createPlanner({ readAgenda }) {
     } catch { return {state:'invalid',message:'请使用有效的公历日期。'}; }
     const agenda = await readAgenda(opts);
     const rows = agenda.entries.filter(e => !e.done && !e.demo && e.kind !== 'note').map(display);
+    for (const work of agenda.youth?.tasks ?? []) {
+      if (!work.done && work.date >= opts.from && work.date <= opts.through) rows.push({ ...display(work), status: work.deadlineLabel });
+    }
     for (const task of agenda.assignments.open) if (task.date>=opts.from && task.date<=opts.through) rows.push(assignment(task));
     rows.sort((a,b) => a.date.localeCompare(b.date) || (a.startTime ?? '').localeCompare(b.startTime ?? ''));
     if (opts.includeUnscheduled) rows.push(...agenda.unscheduled.filter(e=>e.kind==='task' && !e.done).map(display));

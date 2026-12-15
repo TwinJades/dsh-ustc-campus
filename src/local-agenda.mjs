@@ -41,7 +41,7 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
     if (last < start || last - start >= 31 * DAY) throw new CampusInputError('请选择 1–31 天的日期区间');
     return { start, end: last + DAY };
   };
-  function findImported(id, date, trustedEntries) {
+  function findImported(id, date, trustedEntries, trustedYouthTasks) {
     let start;
     try { start = localMidnight(date); }
     catch { return null; }
@@ -59,7 +59,12 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
     // School rows are never accepted from the client RPC body. Only a trusted
     // host argument can prove that the id was actually shown for this date.
     const trusted = schoolEntryList(trustedEntries, { from: date, through: date, hidden: new Set(), warnings: [] });
-    return trusted.find(entry => entry.id === id) ?? null;
+    const found = trusted.find(entry => entry.id === id);
+    if (found) return found;
+    if (!Array.isArray(trustedYouthTasks)) return null;
+    const work = trustedYouthTasks.find(entry => entry?.id === id && entry?.youthWork === true
+      && (entry.date === date || (Number.isFinite(entry.start) && shDate(entry.start) === date)));
+    return work ? { ...work, school: true } : null;
   }
   function schoolEntryList(raw, { from, through, hidden, warnings }) {
     if (raw == null) return [];
@@ -132,6 +137,12 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
   }
   // `trusted` is supplied by the host, never by client RPC data or a model
   // tool. Only a trusted school row may appear in the frontend calendar.
+  function visibleYouthTasks(raw) {
+    if (!Array.isArray(raw)) return [];
+    const hidden = localItems.hiddenIds();
+    return raw.filter(work => work && typeof work === 'object'
+      && typeof work.id === 'string' && !hidden.has(work.id));
+  }
   function agenda({ from, through, includeDemo = false } = {}, trusted = {}) {
     const { start, end } = range(from, through);
     const entries = [], imported = [], warnings = [...storageIssues.values(), ...localItems.warnings()];
@@ -151,6 +162,7 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
     if (demoActive) entries.push(...demoEntries(start, end));
     const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
     const enrolledIds = new Set();
+    for (const work of trusted.youthTasks ?? []) enrolledIds.add(work.id);
     if (Array.isArray(trustedEntries)) for (const entry of trustedEntries) {
       if (typeof entry?.id === 'string' && entry.id.startsWith('youth_')) enrolledIds.add(entry.id);
     }
@@ -198,7 +210,7 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
     try {
       const trustedEntries = trusted && typeof trusted === 'object' ? trusted.schoolEntries : undefined;
       const result = localItems.mutate(data, {
-        findImported: (id, date) => findImported(id, date, trustedEntries),
+        findImported: (id, date) => findImported(id, date, trustedEntries, trusted.youthTasks),
         includeSchool: trusted?.includeSchool === true,
         createId: trusted?.createId,
       });
@@ -218,7 +230,7 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
       throw error;
     }
   }
-  return { agenda, importCalendar, forgetCalendar, setDemoAgenda, mutateItem, findItems,
+  return { agenda, importCalendar, forgetCalendar, setDemoAgenda, mutateItem, findItems, visibleYouthTasks,
     validateAgendaRange: range, localTaskBoard: localItems.taskBoard,
     setOwner(accountKey) {
       localItems.setOwner(accountKey ? createHash('sha256').update(accountKey).digest('hex') : 'signed-out');

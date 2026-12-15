@@ -23,7 +23,10 @@ const EMPTY_SNAPSHOT = Object.freeze({ fields: normalizeIdentityFields({}), sour
 export function createAccountSnapshot({ now, school, cache, ownerKey, liveEpoch, todos, profileValue, hsLibrary, libraryBooking }) {
   function freshValue(key, maxAge) {
     const entry = ownerKey() ? cache.get(key) : null;
-    return entry && now() - entry.at < maxAge ? entry.value : undefined;
+    if (!entry || now() - entry.at >= maxAge) return undefined;
+    if (key === 'enrolled' && entry.value?.formsRead !== true
+      && entry.value?.entries?.some(item => item.id?.startsWith('youth_'))) return undefined;
+    return entry.value;
   }
 
   // Trusted upcoming rows for time-conflict detection, from a snapshot read for
@@ -36,6 +39,7 @@ export function createAccountSnapshot({ now, school, cache, ownerKey, liveEpoch,
     const windowEnd = Date.parse(`${through}T23:59:59+08:00`);
     const push = (kind, entries) => {
       for (const entry of Array.isArray(entries) ? entries : []) {
+        if (entry?.youthWork) continue;
         const date = typeof entry?.date === 'string' ? entry.date : null;
         let start = Number.isFinite(entry?.start) ? entry.start : null;
         let end = Number.isFinite(entry?.end) ? entry.end : null;
@@ -90,7 +94,7 @@ export function createAccountSnapshot({ now, school, cache, ownerKey, liveEpoch,
     const time = now();
     const bookings = reservationKeys(shDate(time), shDate(time + 7 * DAY)).flatMap(key => freshValue(key, RESERVATION_AGE)?.entries ?? []);
     spread(bookings, entry => normalizeCampusZone(placeOf(entry) || entry.source || ''), 0.20);
-    spread(freshValue('enrolled', AGES.enrolled)?.entries ?? [], entry => normalizeCampusZone(placeOf(entry)), 0.10);
+    spread(freshValue('enrolled', AGES.enrolled)?.entries ?? [], entry => entry.youthWork ? null : normalizeCampusZone(placeOf(entry)), 0.10);
     return parts;
   }
 

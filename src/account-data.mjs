@@ -37,6 +37,11 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   }
 
   const refreshExams = force => exams.snapshot({ force }).catch(examFailure);
+  // Old snapshots have no project form; re-read just those enrollments once.
+  const enrolledAge = () => {
+    const value = cache.get('enrolled')?.value;
+    return !value?.formsRead && value?.entries?.some(item => item.id?.startsWith('youth_')) ? 0 : AGES.enrolled;
+  };
   const refreshYouth = force => cache.refresh('enrolled', async () => {
     const owner = epoch;
     const started = liveEpochValue();
@@ -50,6 +55,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       throw error;
     }
     observeOutcome('youth', completedOutcome(snapshot), owner, started);
+    if (usable(snapshot)) snapshot = { ...snapshot, formsRead: true };
     if (!snapshot?.registrations) return snapshot;
     const { registrations, registrationComplete, ...agenda } = snapshot;
     const accountKey = school.feedAccountKey?.();
@@ -57,7 +63,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       onYouthRegistrations?.({ accountKey, items: registrations, complete: registrationComplete === true, readAt });
     }
     return agenda;
-  }, { maxAge: AGES.enrolled, force, accept: value => usableEnrollment(value, cache.get('enrolled')?.value), backoff: shouldBackoff });
+  }, { maxAge: enrolledAge(), force, accept: value => usableEnrollment(value, cache.get('enrolled')?.value), backoff: shouldBackoff });
   function refreshSupplement(source, force) {
     const { key, check, load, maxAge } = source;
     return cache.refresh(key, async () => {
@@ -259,7 +265,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   function refreshDue() {
     if (cache.due('timetable', AGES.timetable)) timetable(false).catch(() => {});
     if (cache.due('exams', AGES.exams)) void refreshExams(false);
-    if (cache.due('enrolled', AGES.enrolled)) refreshYouth(false).catch(() => {});
+    if (cache.due('enrolled', enrolledAge())) refreshYouth(false).catch(() => {});
   }
 
   async function timetableFor(data) {
@@ -322,7 +328,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
         refreshDue();
         syncSupplements();
       };
-      const dueSome = AGENDA_KEYS.some(key => cache.due(key, AGES[key]))
+      const dueSome = AGENDA_KEYS.some(key => cache.due(key, key === 'enrolled' ? enrolledAge() : AGES[key]))
         || supplements.some(({ key, maxAge }) => cache.due(key, maxAge));
       const liveReady = typeof school.isLive === 'function' ? school.isLive() : status === 'connected';
       const resumeOwned = status === 'connected' && owned && !liveReady && dueSome;
@@ -354,7 +360,12 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const [schoolData, exam = EMPTY, enrolled = EMPTY] = rows;
     const course = schoolData && school.sliceAgenda(schoolData, { from, through });
     const examRows = exam.entries.filter(entry => inRange(entry, from, through));
-    const youthRows = enrolled.entries.filter(entry => inRange(entry, from, through));
+    const youthRows = [], youthTasks = [];
+    for (const entry of enrolled.entries) {
+      if (entry.youthWork) {
+        if (visible) youthTasks.push(entry);
+      } else if (inRange(entry, from, through)) youthRows.push(entry);
+    }
     const cachedAssignments = supplemental(assignmentsSource);
     const currentTerm = assignmentScope(schoolData);
     const assignments = currentTerm && cachedAssignments.term !== currentTerm
@@ -388,7 +399,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       stale:times.some(s=>s.stale)
     });
     const freshness = {
-      school:age('timetable',AGES.timetable), exams:age('exams',AGES.exams), youth:age('enrolled',AGES.enrolled),
+      school:age('timetable',AGES.timetable), exams:age('exams',AGES.exams), youth:age('enrolled',enrolledAge()),
       assignments:age(ASSIGNMENT_CACHE,ASSIGNMENT_AGE),
       reservations:libraryAge(reservationTimes),
       west:libraryAge(reservationTimes.filter((_,i)=>reservationSources[i] !== hsSource)),
@@ -400,7 +411,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       school: { state: course?.state ?? school.status().state, complete: Boolean(course?.complete) && (!waitForSources || !schoolData?.mappedDates?.length ||
         (schoolData.mappedDates[0] <= from && schoolData.mappedDates.at(-1) >= through)) },
       exams: { state: usable(exam) ? examRows.length ? 'ok' : 'empty' : exam.state, complete: exam.complete },
-      youth: { state: enrolled.state, complete: enrolled.complete, verifiedCount: youthRows.length },
+      youth: { state: enrolled.state, complete: enrolled.complete, verifiedCount: youthRows.length, tasks: youthTasks },
       assignments: {
         state: assignmentState(assignments, assignmentItems),
         complete: assignments.complete === true,

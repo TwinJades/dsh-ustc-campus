@@ -432,12 +432,45 @@ test('undated, malformed and explicitly cancelled records do not enter the calen
 });
 
 test('the personal list is authoritative even when its registration flag is missing or zero', async () => {
-  const row = { id: A_ID, itemName: '本人合成活动', st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00' };
+  const row = { id: A_ID, itemName: '本人合成活动', form: 0, st: '2025-12-21 19:00:00', et: '2025-12-21 20:00:00' };
   const { context, calls } = contextWith(connectedHandler({ records: [row, { ...row, id: B_ID, booleanRegistration: '0' }] }));
   const out = await readEnrolled({ context, now: () => NOW });
   assert.equal(out.complete, true);
   assert.deepEqual(out.entries.map(entry => entry.id).sort(), [`youth_${A_ID}`, `youth_${B_ID}`].sort());
   assert.equal(calls.filter(call => call.url.includes('/queryById')).length, 0);
+});
+
+test('a list row without a project form is classified from detail instead of its duration', async () => {
+  const work = { id: A_ID, itemName: '长期作品征集', form: 1, workStatus: 0,
+    st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00', attaEndTime: '2026-12-22 17:00:00' };
+  const live = { id: B_ID, itemName: '现场实践', form: 0, st: '2026-12-21 09:00:00', et: '2026-12-26 18:00:00' };
+  const { context, calls } = contextWith(connectedHandler({
+    records: [
+      { id: A_ID, itemName: work.itemName, st: work.st, et: work.et },
+      { id: B_ID, itemName: live.itemName, st: live.st, et: live.et }
+    ],
+    details: { [A_ID]: work, [B_ID]: live }
+  }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(out.complete, true);
+  assert.deepEqual(calls.filter(call => call.url.includes('/queryById')).map(call => envelopeOf(call).payload.id).sort(), [A_ID, B_ID].sort());
+  const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  assert.equal(task.kind, 'task');
+  assert.equal(task.youthWork, true);
+  assert.equal(task.deadlineLabel, '作品截止');
+  assert.equal(task.start, Date.parse('2026-12-22T17:00:00+08:00'));
+  const event = out.entries.find(entry => entry.id === `youth_${B_ID}`);
+  assert.equal(event.kind, 'event');
+  assert.equal(event.end, Date.parse('2026-12-26T18:00:00+08:00'));
+});
+
+test('a missing form stays a normal event when its detail cannot confirm work submission', async () => {
+  const row = { id: A_ID, itemName: '现场活动', st: '2026-12-21 09:00:00', et: '2026-12-21 11:00:00' };
+  const { context, calls } = contextWith(connectedHandler({ records: [row] }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(out.complete, true);
+  assert.equal(calls.filter(call => call.url.includes('/queryById')).length, 1);
+  assert.deepEqual(out.entries.map(entry => [entry.id, entry.kind]), [[`youth_${A_ID}`, 'event']]);
 });
 
 test('only the personal activity list overrides a zero registration flag', async () => {
@@ -451,7 +484,7 @@ test('only the personal activity list overrides a zero registration flag', async
 
 test('only relevant undated activities get a detail lookup; ended and series parents are skipped', async () => {
   const date = '2025-12-21';
-  const row = {id:A_ID,itemName:'本人活动',st:`${date} 19:00:00`,et:`${date} 20:00:00`};
+  const row = {id:A_ID,itemName:'本人活动',form:0,st:`${date} 19:00:00`,et:`${date} 20:00:00`};
   const old = { ...row, id: B_ID, itemStatus_dictText: '已结束', st: undefined, et: undefined };
   const series = { ...row, id: 'parent', itemCategory: 1, st: undefined, et: undefined };
   const other = { ...row, id: 'other', examineStatus: -3 };
@@ -485,6 +518,42 @@ test('missing event times are recovered in waves of four without failing the ent
   const out = await result;
   assert.deepEqual(out.entries.map(row => row.id), records.slice(0, 5).map(row => `youth_${row.id}`));
   assert.equal(out.complete, true);
+});
+
+test('an ended work row without a form is still recognized through detail and kept as submitted', async () => {
+  const work = { id: A_ID, itemName: '往年作品征集', form: 1, workStatus: 1,
+    st: '2025-12-01 12:00:00', et: '2025-12-20 23:59:00', attaEndTime: '2025-12-10 17:00:00' };
+  const { context } = contextWith(connectedHandler({
+    records: [{ id: A_ID, itemName: work.itemName, itemStatus_dictText: '已结束', st: work.st, et: work.et }],
+    details: { [A_ID]: work }
+  }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  assert.equal(task.kind, 'task');
+  assert.equal(task.deadlineLabel, '作品截止');
+  assert.equal(task.done, true);
+  assert.equal(task.doneReason, 'submitted');
+});
+
+test('an empty form value uses form_dictText without bypassing the work classification', async () => {
+  const row = { id: A_ID, itemName: '作品征集', form: '  ', form_dictText: '提交作品', workStatus: 0,
+    st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00', attaEndTime: '2026-12-22 17:00:00' };
+  const { context, calls } = contextWith(connectedHandler({ records: [row], details: { [A_ID]: row } }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(calls.filter(call => call.url.includes('/queryById')).length, 0);
+  const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  assert.equal(task.kind, 'task');
+  assert.equal(task.start, Date.parse('2026-12-22T17:00:00+08:00'));
+});
+
+test('a work row whose listed end is in another week uses the detail cutoff for the displayed week', async () => {
+  const row = { id: A_ID, itemName: '跨周征集', form: 1, workStatus: 0,
+    st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00' };
+  const detail = { ...row, attaEndTime: '2026-12-22 17:00:00' };
+  const { context, calls } = contextWith(connectedHandler({ records: [row], details: { [A_ID]: detail } }));
+  const out = await readEnrolled({ context, now: () => NOW, from: '2026-12-21', through: '2026-12-27' });
+  assert.ok(calls.some(call => call.url.includes('/queryById')));
+  assert.deepEqual(out.entries.map(entry => [entry.id, entry.kind, entry.date]), [[`youth_${A_ID}`, 'task', '2026-12-22']]);
 });
 
 test('does not treat a mismatched detail or contradictory total as proof', async () => {
@@ -1602,4 +1671,74 @@ test('desktop youth plans are channel-bound, digest-gated, and deduplicate while
   assert.equal(settled.state, 'verified');
   assert.equal(settled.channel, 'desktop');
   assert.equal(posts.length, 1);
+});
+
+test('official submission form becomes one deadline across weeks; attendance remains timed regardless of duration', async () => {
+  const work = {id:A_ID,itemName:'冬日征集',form:'1',workStatus:'0',st:'2026-12-15 12:00:00',et:'2026-12-28 23:59:00',attaEndTime:'2026-12-22 17:00:00'};
+  const records=[work,{...work,id:B_ID,form:0,itemName:'现场实践'},
+    {...work,id:'submitted',workStatus:1}, {...work,id:'ended',form:1,attaEndTime:null},
+    {...work,id:'cancel',examineStatus:-3}];
+  const {context}=contextWith(connectedHandler({records}));
+  const {entries}=await readEnrolled({context,now:()=>NOW});
+  const task=entries.find(x=>x.id===`youth_${A_ID}`);
+  assert.equal(task.kind,'task');assert.equal(task.deadlineLabel,'作品截止');assert.equal(task.end,undefined);
+  assert.equal(task.start,Date.parse('2026-12-22T17:00:00+08:00'));
+  const live=entries.find(x=>x.id===`youth_${B_ID}`);
+  assert.equal(live.kind,'event');assert.equal(live.end,Date.parse('2026-12-28T23:59:00+08:00'));
+  assert.equal(entries.find(x=>x.id==='youth_ended').deadlineLabel,'活动结束');
+  assert.equal(entries.length,4);
+  const {layoutWeek}=await import('../src/week-layout.mjs');
+  const due=(await readEnrolled({context,now:()=>NOW,from:'2026-12-21',through:'2026-12-27'})).entries;
+  assert.equal(due.length,2);
+  const previous=layoutWeek(Date.parse('2026-12-14'),due);
+  assert.equal(previous.days.flatMap(day=>day.timed).length,0);
+  const current=layoutWeek(Date.parse('2026-12-21'),due);
+  assert.deepEqual(current.days.flatMap(day=>day.timed).map(block=>[block.item.id,block.point]),[[task.id,1020]]);
+});
+
+test('signup Ask keeps form answers private, verifies the schema, and posts only after explicit approval', async () => {
+  for (const mode of ['submit','decline','skip','invalid','changed','aborted','unsupported','marathon','imageOnly']) {
+    const detail = {id:A_ID,itemName:'合成活动',applyStatus:26,needSignInfo:'1',marathon:mode==='marathon',booleanRegistration:0};
+    const posts = [], questions = [];
+    const controller = new AbortController();
+    let reads = 0;
+    const image = 'group1/M00/AB/CD/guide.png';
+    const auth = connectedHandler({details:{[A_ID]:detail}});
+    const { context } = contextWith(call => {
+      if (!call.url.includes('/getOptions?')) return auth(call);
+      assert.equal(envelopeOf(call).payload.itemId,A_ID);
+      reads++;
+      const fields = [{value:'picUrls',text:image}];
+      if(mode!=='imageOnly') fields.push({value:mode==='unsupported'?'unknown':'phone',text:'手机',text_value:'prefill-secret'},
+        {value:'remarks',text:mode==='changed' && reads>1?'新问题':'偏好'});
+      return reply(call.url,{body:{success:true,result:fields}});
+    });
+    context.request.post = async (url, options) => {
+      assert.equal(new URL(url).pathname.endsWith(`/enter/${A_ID}`),true);
+      posts.push(decryptEnvelope(options.data.requestParams,ACCESS_TOKEN));
+      detail.booleanRegistration=1;
+      return reply(url,{body:{success:true,message:'private reply'}});
+    };
+    const actions=createYouthActions({withSchoolContext:fn=>fn(context),now:()=>NOW});
+    const draft=await actions.prepareEnroll({itemId:A_ID});
+    if (['unsupported','marathon'].includes(mode)) {
+      assert.equal(draft.state,'requires_portal_form');assert.equal(posts.length,0);continue;
+    }
+    assert.equal(draft.state,'ready');
+    assert.deepEqual(draft.instructionImages,['https://young.ustc.edu.cn/login/'+image]);
+    assert.doesNotMatch(JSON.stringify(draft),/prefill-secret/);
+    const approve=conversationApproval({get(key){if(key==='userQuestions')return {ask:async ({questions:batch})=>{
+      questions.push(batch);
+      if(batch[0].intent) return {answers:[{id:'youth_enroll',selected:[mode==='decline'?'不提交':'确认提交']}]};
+      if(mode==='aborted')controller.abort();
+      return {answers:batch.map(({id},i)=>({id,selected:[],custom:i?mode==='skip'?'':'synthetic-choice':mode==='invalid'?'bad':'13900000000'}))};
+    }}}},{agent:{session:{header:{}}}});
+    const outcome=await actions.confirm({planId:draft.planId},approve,controller.signal);
+    assert.doesNotMatch(JSON.stringify(outcome),/prefill-secret|13900000000|synthetic-choice|private reply/);
+    if(mode==='submit'||mode==='imageOnly') {
+      assert.equal(outcome.state,'verified');
+      assert.deepEqual(posts,[mode==='submit'?{phone:'13900000000',remarks:'synthetic-choice',_t:NOW}:{_t:NOW}]);
+      if(mode==='submit')assert.match(questions.at(-1)[0].detail,/13900000000.*\n.*synthetic-choice/);
+    } else assert.equal(posts.length,0,mode);
+  }
 });

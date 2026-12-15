@@ -17,6 +17,7 @@ import {
   subscribeAgendaRefresh,
   utcDateIso
 } from './api.mjs';
+import { YouthWorkDialog } from './YouthWorkDialog.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import { agendaDiagnostic } from '../faults.mjs';
 import {
@@ -46,6 +47,7 @@ const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '�
 
 function formatWhen(item) {
   if (!item) return '';
+  if (item.youthWork) return `${shClock(item.start)} ${item.deadlineLabel}`;
   if (item.kind === 'assignment') return item.time ? `${item.time} 截止` : '截止时间未知';
   if (item.kind === 'task' && item.date) {
     if (item.allDay) return '当天截止（未指定时间）';
@@ -179,6 +181,7 @@ export function AgendaView({
   const [demoBusy, setDemoBusy] = useState(false);
 
   // Dialog states
+  const [workTarget, setWorkTarget] = useState(null);
   const [detailTarget, setDetailTarget] = useState(null); // { item, date, removedView? }
   const [confirmRemove, setConfirmRemove] = useState(null); // { item, date }
   const [editorState, setEditorState] = useState(null); // { item?, kind, date, startTime, endTime, title, location, notes, done }
@@ -476,9 +479,10 @@ export function AgendaView({
 
   const todayIso = shIsoDate(Date.now());
   const currentMonday = mondayOf();
+  const youthTasks = agenda?.youth?.tasks;
   const weekLayout = useMemo(
-    () => layoutWeek(week, entries ?? [], agenda?.assignments?.open ?? []),
-    [week, entries, agenda?.assignments?.open]
+    () => layoutWeek(week, youthTasks?.length ? [...entries, ...youthTasks] : entries ?? [], agenda?.assignments?.open ?? []),
+    [week, entries, youthTasks, agenda?.assignments?.open]
   );
 
   // Course identity -> palette slot survives week switches and is cleared when
@@ -515,8 +519,9 @@ export function AgendaView({
   const localTasks = agenda?.localTasks;
   const openTasks = useMemo(() => [
     ...(localTasks ?? []).filter(item => !item.done),
+    ...(youthTasks ?? []).filter(item => !item.done),
     ...(entries ?? []).filter(item => item.kind === 'task' && !item.done && !item.personal)
-  ], [entries, localTasks]);
+  ], [entries, localTasks, youthTasks]);
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
     [agenda?.unscheduled]
@@ -529,7 +534,7 @@ export function AgendaView({
     () => agenda?.assignments?.completed ?? [],
     [agenda?.assignments]
   );
-  const completedTasks = useMemo(() => (localTasks ?? []).filter(item => item.done), [localTasks]);
+  const completedTasks = useMemo(() => [...(localTasks ?? []), ...(youthTasks ?? [])].filter(item => item.done), [localTasks, youthTasks]);
   const openTodoRows = useMemo(() => {
     const rows = [
       ...openAssignments.map((item) => ({ type: 'assignment', item, due: assignmentDueMs(item) })),
@@ -564,7 +569,7 @@ export function AgendaView({
       ? (item.kind === 'assignment' ? item.time : item.start != null ? shClock(item.start) : item.time)
       : (item.start != null ? shClock(item.start) : item.time);
     const label = deadline
-      ? [clock && `${clock} 截止`, item.title].filter(Boolean).join(' · ')
+      ? [clock && `${clock} ${item.deadlineLabel ?? '截止'}`, item.title].filter(Boolean).join(' · ')
       : item.title;
     const itemDate = item.date ?? (item.start != null ? shIsoDate(item.start) : undefined);
     return (
@@ -601,7 +606,7 @@ export function AgendaView({
       const inWeek = (agenda.entries ?? []).filter((e) => e.id?.startsWith('youth_')).length;
       chips.push({
         tone: 'tertiary',
-        text: `本周二课：核对 ${agenda.youth.verifiedCount} 项，显示 ${inWeek} 项${agenda.youth.complete ? '' : '（部分）'}`
+        text: `本周二课：核对 ${agenda.youth.verifiedCount} 项，显示 ${inWeek} 项${agenda.youth.tasks?.length ? '（作品见待办与已完成）' : ''}${agenda.youth.complete ? '' : '（部分）'}`
       });
     } else if (agenda.youth?.state === 'failure') {
       chips.push({ tone: 'warning', text: '二课同步失败，请稍后刷新' });
@@ -1065,7 +1070,7 @@ export function AgendaView({
                       const itemDate = item.date ?? shIsoDate(item.start);
                       const clock = item.kind === 'assignment' ? item.time : shClock(item.start);
                       const deadline = block.point !== undefined;
-                      const itemLabel = deadline ? `${clock} 截止 · ${item.title}` : item.title;
+                      const itemLabel = deadline ? `${clock} ${item.deadlineLabel ?? '截止'} · ${item.title}` : item.title;
                       return (
                         <button
                           key={`${item.id}-${block.from}`}
@@ -1162,7 +1167,7 @@ export function AgendaView({
                   );
                 })() : (
                   <li key={`task-${item.id}`} className="uc-task-row">
-                    {item.demo ? <MdBadge tone="neutral">示例</MdBadge> : (
+                    {item.youthWork ? <MdBadge tone="secondary">二课作品</MdBadge> : item.demo ? <MdBadge tone="neutral">示例</MdBadge> : (
                       <input
                         type="checkbox"
                         className="uc-task-check"
@@ -1198,7 +1203,7 @@ export function AgendaView({
             {sideCard === 1 && (archiveRows.length ? (
                 <ul className="uc-task-list">
                   {archiveRows.map(({ type, item, at }) => {
-                    const submitted = type === 'assignment' && item.doneReason === 'submitted';
+                    const submitted = item.doneReason === 'submitted';
                     const localAssignment = type === 'assignment' && !submitted;
                     const completion = submitted
                       ? (item.submittedAt ? `提交于 ${item.submittedAt}` : '校方确认已提交')
@@ -1208,7 +1213,7 @@ export function AgendaView({
                       : [item.date && `${item.date} · ${formatWhen(item)}`, item.notes, completion];
                     return (
                       <li key={`${type}-${item.id}`} className="uc-task-row" data-archived="true">
-                        {type === 'task' ? (
+                        {item.youthWork ? <MdBadge tone="secondary">二课作品</MdBadge> : type === 'task' ? (
                           <input
                             type="checkbox"
                             className="uc-task-check"
@@ -1270,10 +1275,14 @@ export function AgendaView({
         </aside>
       </div>
 
+      <YouthWorkDialog item={workTarget} onClose={() => setWorkTarget(null)}
+        onVerified={() => void loadAgenda(false, null, { replace: true })} />
+
       {/* Detail Dialog */}
       <ItemDetailDialog
         target={detailTarget?.item?.demo && !demoVisible ? null : detailTarget}
         onClose={() => setDetailTarget(null)}
+        onSubmitWork={item => { setDetailTarget(null); setWorkTarget(item); }}
         onEdit={(item) => {
           setDetailTarget(null);
           openEditor(item);
@@ -1358,7 +1367,7 @@ export function AgendaView({
   );
 }
 
-function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
+function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove, onSubmitWork }) {
   const item = target?.item;
   const date = target?.date;
   const removedView = Boolean(target?.removedView);
@@ -1378,7 +1387,10 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
           <MdButton variant="tonal" onClick={onClose}>关闭</MdButton>
         ) : (
           <>
-            {item.kind === 'assignment' || item.demo ? null : (
+            {item.youthWork && !item.done ? (
+              <MdButton variant="filled" onClick={() => onSubmitWork(item)}>提交作品</MdButton>
+            ) : null}
+            {item.kind === 'assignment' || item.youthWork || item.demo ? null : (
               <MdButton
                 variant="text"
                 style={{ color: 'var(--md-sys-color-error)', marginInlineEnd: 'auto' }}
@@ -1432,7 +1444,7 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove }) {
             ) : null}
             {item.url ? (
               <div>
-                <SafeLink href={item.url}>{item.kind === 'assignment' ? '打开 Blackboard' : '查看来源详情'}</SafeLink>
+                <SafeLink href={item.url}>{item.youthWork ? '前往青春科大查看作品' : item.kind === 'assignment' ? '打开 Blackboard' : '查看来源详情'}</SafeLink>
               </div>
             ) : null}
           </div>

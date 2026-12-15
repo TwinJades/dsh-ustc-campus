@@ -110,7 +110,7 @@ function buildPageNumbers(current, total) {
 }
 
 const NO_INTERESTS = [];
-export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault, interests=NO_INTERESTS, onInterestsChange, youthTarget, onYouthTargetHandled }) {
+export function FeedView({ openSignup, active, accountVersion, onShowSnackbar, onReportFault, interests=NO_INTERESTS, onInterestsChange, youthTarget, onYouthTargetHandled }) {
   const [intent, setIntent] = useState('all');
   const [sort, setSort] = useState('recommended');
   const [category, setCategory] = useState('');
@@ -816,7 +816,7 @@ export function FeedView({ active, accountVersion, onShowSnackbar, onReportFault
         </nav>
       ) : null}
 
-      {youthActivity && <YouthDetailDialog key={`${accountVersion}:${youthActivity.id}`} activity={youthActivity}
+      {youthActivity && <YouthDetailDialog openSignup={openSignup} key={`${accountVersion}:${youthActivity.id}`} activity={youthActivity}
         actionResults={youthResults} registeredById={youthRegistered} onActionResult={rememberYouthResult}
         onClose={closeYouthActivity} onVerified={handleYouthVerified} />}
 

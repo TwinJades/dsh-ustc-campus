@@ -98,7 +98,7 @@ function EventInfo({ data, registered, onSelect, buttonRefs, onRetry }) {
   );
 }
 
-export function YouthDetailDialog({ activity, actionResults, registeredById, onActionResult, onClose, onVerified }) {
+export function YouthDetailDialog({ openSignup, activity, actionResults, registeredById, onActionResult, onClose, onVerified }) {
   const [child, setChild] = useState(null);
   const [busy, setBusy] = useState(false);
   const actionLock = useRef(false);
@@ -122,9 +122,10 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
   const actionText = action === 'cancel' ? '取消报名' : '报名';
   const full = data?.remainingSlots === 0 && data?.unlimited !== true;
   const form = [data?.needSignInfo && '额外报名信息', data?.marathon && '马拉松参赛资料'].filter(Boolean).join('和');
+  const ask = action === 'enroll' && data?.needSignInfo && !data.marathon && !data.isSeries && !full && openSignup;
   const block = !data || data.isSeries ? '' : action === 'cancel'
     ? (data.cancelAllowed === false ? (data.cancelRuleNote || '该活动不允许取消报名。') : '')
-    : form ? `需要本人填写${form}。请在官网「报名中」按上方活动名称查找，核对场次后提交。`
+    : ask ? '报名需额外信息。可在新对话中本人填写，核对后再确认。' : form ? `需要本人填写${form}。请在官网「报名中」按上方活动名称查找，核对场次后提交。`
       : full ? '报名名额已满。' : '';
 
   useEffect(() => {
@@ -168,6 +169,15 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
     }
   }
 
+  async function startSignup() {
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setBusy(true);
+    try { await openSignup(selected.id); onClose(); }
+    catch { remember({state:'failure', message:'未能打开报名对话，请稍后重试或在官网填写。'}); }
+    finally { actionLock.current = false; setBusy(false); }
+  }
+
   const goBack = () => {
     if (ready) { returnToAction.current = true; remember(null); }
     else if (child) { restingFocus.current = child.id; setChild(null); }
@@ -186,6 +196,7 @@ export function YouthDetailDialog({ activity, actionResults, registeredById, onA
           </> : <>
             {waiting && result.planId ? <MdButton variant="tonal" disabled={busy}
               onClick={() => void runAction('youth-status', { planId: result.planId })}>核对状态</MdButton>
+              : ask ? <MdButton variant="filled" disabled={busy} onClick={startSignup}>在 AI 对话中填写报名信息</MdButton>
               : data && !data.isSeries && !block && (
                 <MdButton buttonRef={prepareButton} variant="tonal" disabled={busy}
                   onClick={() => void runAction('youth-prepare', { action, itemId: selected.id })}>

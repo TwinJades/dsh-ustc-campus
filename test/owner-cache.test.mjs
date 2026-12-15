@@ -290,6 +290,48 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
   assert.deepEqual(upstreamCalls, ['/api/stats', '/api/sources', '/api/categories', '/api/notices', '/api/notices/deadlines', '/api/notices/sample-public']);
 });
 
+test('youth works remain on the task board outside the displayed week without taking a calendar lane', async t => {
+  const {root,file}=setup(t);
+  const cache=createSnapshotCache(file);
+  const work={id:'youth_submission',title:'征文',kind:'task',youthWork:true,deadlineLabel:'作品截止',date:'2099-01-02',start:Date.parse('2099-01-02T12:00:00+08:00')};
+  const expired={...work,id:'youth_expired',title:'过期作品',date:'2020-01-02',start:Date.parse('2020-01-02T12:00:00+08:00')};
+  await cache.refresh('enrolled',()=>({...empty,formsRead:true,state:'ok',entries:[work,expired]}));
+  await cache.refresh('timetable',()=>schedule);
+  await cache.refresh('exams',()=>empty);
+  const {post,close}=host(root);
+  t.after(close);
+  const board=await post('agenda',week(first));
+  assert.deepEqual(board.youth.tasks,[work,expired]);
+  assert.deepEqual(board.entries.map(x=>x.title),['First course']);
+  const hidden=await post('item-mutate',{action:'remove',id:work.id,date:work.date});
+  assert.equal(hidden.status,'hidden_imported');
+  assert.deepEqual((await post('agenda',week(first))).youth.tasks,[expired]);
+});
+
+test('an old enrollment snapshot is re-read and excluded from recommendations until fresh', async t => {
+  const {dir}=setup(t);
+  const cache=createSnapshotCache(join(dir,'school-cache.json'));
+  const oldWork={id:'youth_old',title:'旧作品',kind:'event',date:first,start:Date.parse(`${first}T12:00:00+08:00`),end:Date.parse(`${first}T13:00:00+08:00`)};
+  await cache.refresh('enrolled',()=>({...empty,state:'ok',complete:true,entries:[oldWork]}));
+  let reads=0;
+  const school={status:()=>({state:'connected'}),ownsCachedData:()=>true,isLive:()=>false,feedAccountKey:()=> 'acct',
+    credentialStatus:async()=>({enabled:false}),semesterAgenda:()=>schedule,
+    sliceAgenda:(snapshot,{from,through})=>({...snapshot,entries:snapshot.entries.filter(row=>row.date>=from&&row.date<=through)})};
+  const personal=createAccountData({dir,school,
+    youth:{read:async()=>{reads++;return {...empty,state:'ok',complete:true,formsRead:true,entries:[]};}},
+    bb:null,libraryBooking:null,hsLibrary:null,
+    createExams:cache=>({snapshot:()=>cache.refresh('exams',async()=>empty)})});
+  t.after(()=>personal.close());
+  const before=personal.recommendationSnapshot();
+  assert.equal(before.complete,false);
+  assert.deepEqual(before.schoolEntries,[]);
+  await personal.agenda({...week(first),refresh:true});
+  assert.ok(reads>=1);
+  const snapshot=personal.cache.get('enrolled')?.value;
+  assert.equal(snapshot.formsRead,true);
+  assert.deepEqual(personal.recommendationSnapshot().schoolEntries,[]);
+});
+
 test('owner restart slices school snapshots and logout removes the signed-in feed and disk data', async t => {
   const { root, file } = setup(t);
   const cache = createSnapshotCache(file);

@@ -75,7 +75,7 @@ export function apply(ctx) {
     for(const [name,param,description,run] of [
       ['campus_submit_library_booking','planId','提交已准备的西区研讨室预约（使用 library_request_booking 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。',async (args,approve,signal)=>libraryFeedback(await ctx.ustcLibraryBooking.confirm(args,approve,signal))],
       ['campus_submit_hs_library','planId','提交已准备的高新园区图书馆预约或取消请求（使用 hs_library_request_booking 或 hs_library_request_cancel 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。',async (args,approve,signal)=>ctx.ustcHsLibrary.confirm(args,approve,signal)],
-      ['campus_submit_youth_action','planId','提交已准备的二课报名或取消请求（使用 youth_request_enroll 或 youth_request_cancel 返回的 planId）。在对话中核对活动信息并经本人确认后提交，随后核对官方记录。',async (args,approve,signal)=>ctx.ustcYouthActions.confirm(args,approve,signal)]
+      ['campus_submit_youth_action','planId','提交已准备的二课报名或取消请求（使用 youth_request_enroll 或 youth_request_cancel 返回的 planId）。需填表时由本人在 Ask 输入，禁止向模型提供答案；核对并确认后才提交，随后核对官方记录。',async (args,approve,signal)=>ctx.ustcYouthActions.confirm(args,approve,signal)]
     ]) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
@@ -93,5 +93,34 @@ export function apply(ctx) {
         }
       }));
     }
+    scope.tools.register(defineTool({
+      name: 'campus_submit_youth_work',
+      description: '首次提交本人已报名二课作品。先查我的二课和活动详情；仅用本人指定的文件，核对名称、文件和活动，经本人确认后才上传。结果不明时仅传 planId 核对，不重交。',
+      parameters: {
+        itemId: optional('活动 ID，首次提交必填'), worksName: optional('作品名称，首次提交必填'),
+        filePaths: optional('本机文件完整绝对路径，每行一个，最多十个。不要传目录。'),
+        planId: optional('仅用于核对上次提交结果；提供时不得再传其他参数')
+      }, output: toolOutput,
+      async execute(args, exec) {
+        if (!exec.agent || exec.agent.session.header.origin === 'subagent') return JSON.stringify({ state:'unavailable', message:'请在主对话中办理。' });
+        if (args.planId !== undefined && (args.itemId !== undefined || args.worksName !== undefined || args.filePaths !== undefined)) {
+          return JSON.stringify({ state: 'invalid', requestSent: false, message: '仅核对状态时只传 planId，不要同时传活动或文件参数。' });
+        }
+        try {
+          const result = args.planId !== undefined
+            ? await ctx.ustcYouthActions.workStatus({planId:args.planId})
+            : await ctx.ustcYouthActions.submitWork(args, conversationApproval(scope,exec), exec.signal);
+          return JSON.stringify(stripFaultAndAttachReport('campus_submit_youth_work', result, observe));
+        } catch (error) {
+          if (error?.name === 'CampusInputError' || bbAuth(error?.code) || error?.name === 'BbError' && error.code !== 'upstream_error') {
+            return JSON.stringify({ state: 'incomplete', message: error.message });
+          }
+          const fault = classifyError(error, 'uncertain');
+          observeFault(observe, 'campus_submit_youth_work', fault);
+          const offer = reportOffer('campus_submit_youth_work', fault);
+          return JSON.stringify({ state: 'unavailable', message: '本次提交结果未核实，请先核对官方记录，不要重复提交。', ...(offer ? { report: offer } : {}) });
+        }
+      }
+    }));
   });
 }
