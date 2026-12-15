@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, truncateSync, symlinkSync, appendFileSync, readFileSync, renameSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -303,6 +305,88 @@ test('revalidates files after approval and refuses files deleted, changed or swa
   assert.equal(swapped.state, 'invalid');
   assert.match(swapped.message, /已变化或无法读取/);
   assert.equal(fakeSwap.calls.submit.length, 0);
+});
+
+test('an abort during pre-approval file checks returns cancelled without asking or reading', async t => {
+  const dir = tempDir(t);
+  const path = writeFiles(dir, [file('abort-precheck.pdf', 'synthetic-bytes')])[0];
+  const original = fsp.lstat;
+  const controller = new AbortController();
+  let hooked = false;
+  fsp.lstat = async (...args) => {
+    const value = await original(...args);
+    if (!hooked && args[0] === path) {
+      hooked = true;
+      controller.abort();
+    }
+    return value;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsp.lstat = original; syncBuiltinESMExports(); });
+  const fake = fakeWorks();
+  let asked = 0;
+  const result = await submitYouthWorkInChat(fake.works, {
+    itemId: ITEM_ID, worksName: '作品', filePaths: path
+  }, async () => { asked += 1; return 'approved'; }, controller.signal);
+  assert.equal(hooked, true);
+  assert.equal(result.state, 'cancelled');
+  assert.equal(result.requestSent, false);
+  assert.equal(asked, 0);
+  assert.equal(fake.calls.submit.length, 0);
+});
+
+test('an abort during readFile and a close failure after abort stay cancelled', async t => {
+  const dir = tempDir(t);
+  const path = writeFiles(dir, [file('abort-read.pdf', 'synthetic-bytes')])[0];
+  const original = fsp.open;
+  for (const failClose of [false, true]) {
+    const controller = new AbortController();
+    const wrapped = [];
+    fsp.open = async (...args) => {
+      const handle = await original(...args);
+      const readFile = handle.readFile.bind(handle);
+      const close = handle.close.bind(handle);
+      handle.readFile = async options => {
+        controller.abort();
+        return readFile(options);
+      };
+      if (failClose) handle.close = async () => { await close(); throw new Error('close failed'); };
+      wrapped.push(handle);
+      return handle;
+    };
+    syncBuiltinESMExports();
+    const fake = fakeWorks();
+    const result = await submitYouthWorkInChat(fake.works, {
+      itemId: ITEM_ID, worksName: '作品', filePaths: path
+    }, async () => 'approved', controller.signal);
+    assert.equal(result.state, 'cancelled');
+    assert.equal(result.requestSent, false);
+    assert.equal(fake.calls.submit.length, 0);
+    assert.ok(wrapped.length >= 1);
+  }
+  fsp.open = original;
+  syncBuiltinESMExports();
+});
+
+test('an unexpected attachment read error is an explicit unsubmitted failure, not a path hint', async t => {
+  const dir = tempDir(t);
+  const path = writeFiles(dir, [file('read-fails.pdf', 'synthetic-bytes')])[0];
+  const original = fsp.open;
+  fsp.open = async (...args) => {
+    const handle = await original(...args);
+    handle.readFile = async () => { throw Object.assign(new Error('too many open files'), { code: 'EMFILE' }); };
+    return handle;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsp.open = original; syncBuiltinESMExports(); });
+  const fake = fakeWorks();
+  const result = await submitYouthWorkInChat(fake.works, {
+    itemId: ITEM_ID, worksName: '作品', filePaths: path
+  }, async () => 'approved', new AbortController().signal);
+  assert.equal(result.state, 'failed');
+  assert.equal(result.requestSent, false);
+  assert.match(result.message, /读取附件失败/);
+  assert.equal(fake.calls.submit.length, 0);
 });
 
 test('conversation approval enforces availability, read-only workspace and exact option selection', async () => {

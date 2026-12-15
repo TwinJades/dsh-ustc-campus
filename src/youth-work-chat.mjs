@@ -3,8 +3,11 @@ import { basename, isAbsolute, join, parse, resolve } from 'node:path';
 import { approvalFailure, approvalText } from './approval.mjs';
 
 const invalid = message => ({ state: 'invalid', requestSent: false, message });
+const failed = message => ({ state: 'failed', requestSent: false, message });
 const changed = '附件已变化或无法读取，请重新选择并确认。未上传。';
 const cancelled = (message = '已取消，未上传。') => ({ state: 'cancelled', requestSent: false, message });
+const aborted = (signal, error) => signal?.aborted || error?.name === 'AbortError'
+  || error?.code === 'ABORT_ERR' || /aborted|operation was aborted/i.test(String(error?.message ?? ''));
 
 // Reject a link/junction anywhere in the user-supplied path. On Windows this
 // is case-insensitive by construction (lstat accepts the requested casing),
@@ -35,10 +38,12 @@ export async function submitYouthWorkInChat(works, { itemId, worksName, filePath
   let total = 0;
   try {
     for (const path of paths) {
+      if (aborted(signal)) return cancelled();
       const full = resolve(path), filename = basename(full), key = filename.toLowerCase();
       if (!filename || filename.length > 255 || filename === '.' || filename === '..'
         || /[\x00-\x1f\x7f/\\]/.test(filename)) return invalid('附件文件名无效。');
       const info = await lstat(full);
+      if (aborted(signal)) return cancelled();
       if (!info.isFile() || info.size === 0 || !await linkFreePath(full) || names.has(key)) return invalid('附件须为不重名的非空普通文件，不能使用链接。');
       if (!plan.extensions.some(ext => key.endsWith(`.${ext}`) && key.length > ext.length + 1)) return invalid('附件格式不符合该活动要求。');
       names.add(key);
@@ -46,7 +51,9 @@ export async function submitYouthWorkInChat(works, { itemId, worksName, filePath
       if (info.size > 300 * 1024 * 1024 || total > 300 * 1024 * 1024) return invalid('作品附件总计最多 300 MiB。');
       files.push({full,filename,info});
     }
-  } catch { return invalid(changed); }
+  } catch (error) {
+    return aborted(signal, error) ? cancelled() : invalid(changed);
+  }
   if (signal?.aborted) return cancelled();
   const details = [`活动：${approvalText(plan.title)}`, `活动编号：${plan.itemId}`, `作品名称：${approvalText(worksName.trim())}`,
     ...files.map(({full,info}) => `附件：${approvalText(full)}（${info.size} 字节）`),
@@ -60,20 +67,26 @@ export async function submitYouthWorkInChat(works, { itemId, worksName, filePath
   const attachments = [];
   try {
     for (const {full,filename,info} of files) {
-      if (signal?.aborted) return cancelled();
+      if (aborted(signal)) return cancelled();
       if (!await linkFreePath(full)) return invalid(changed);
       const file = await open(full, 'r');
+      let closeError = null;
       try {
         const same = stat => stat.isFile() && ['dev','ino','size','mtimeMs','ctimeMs'].every(key => stat[key] === info[key]);
         if (!same(await file.stat())) return invalid(changed);
         const data = await file.readFile({signal});
-        if (signal?.aborted) return cancelled();
+        if (aborted(signal)) return cancelled();
         if (data.length !== info.size || !same(await file.stat())) return invalid(changed);
         attachments.push({filename,data});
-      } finally { await file.close(); }
+      } finally {
+        try { await file.close(); } catch (error) { closeError = error; }
+      }
+      if (closeError) throw closeError;
     }
-  } catch {
-    return signal?.aborted ? cancelled() : invalid(changed);
+  } catch (error) {
+    if (aborted(signal, error)) return cancelled();
+    if (error && ['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return invalid(changed);
+    return failed('读取附件失败，未上传。请稍后重试或重新选择文件。');
   }
   if (signal?.aborted) return cancelled();
   return works.submit({planId:plan.planId,worksName:worksName.trim(),files:attachments},signal);
