@@ -40,7 +40,8 @@ function fail(message) {
 
 function runTar(args) {
   try {
-    return execFileSync('tar', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const tar = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+    return execFileSync(tar, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (error) {
     const detail = String(error?.stderr ?? error?.message ?? error).trim();
     fail(`无法读取安装包归档：${detail}`);

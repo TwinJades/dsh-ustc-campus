@@ -330,27 +330,28 @@ test('a locked profile is reported at once and never reopened with another brows
 });
 
 test('all missing, partially broken and unloadable drivers classify correctly', async (t) => {
+  const profiles = tempDir(t);
   for (const [name, candidates, handlers, expected] of [
     ['no candidates', [], {}, 'browser_missing'],
     ['all missing', [
-      { id: 'chrome', engine: 'chromium', channel: 'chrome', profileDir: '/p' },
-      { id: 'firefox', engine: 'firefox', channel: 'moz-firefox', executablePath: '/usr/bin/firefox', profileDir: '/f' }
+      { id: 'chrome', engine: 'chromium', channel: 'chrome', profileDir: join(profiles, 'school-browser') },
+      { id: 'firefox', engine: 'firefox', channel: 'moz-firefox', executablePath: '/usr/bin/firefox', profileDir: join(profiles, 'school-browser-firefox') }
     ], {
       all: (call) => { throw call.engine === 'firefox' ? FIREFOX_MISSING() : MISSING(); }
     }, 'browser_missing'],
     ['partially broken', [
-      { id: 'chrome', engine: 'chromium', channel: 'chrome', profileDir: '/p' },
-      { id: 'firefox', engine: 'firefox', executablePath: '/usr/bin/firefox', profileDir: '/f' }
+      { id: 'chrome', engine: 'chromium', channel: 'chrome', profileDir: join(profiles, 'school-browser') },
+      { id: 'firefox', engine: 'firefox', executablePath: '/usr/bin/firefox', profileDir: join(profiles, 'school-browser-firefox') }
     ], {
       all: (call) => { throw call.engine === 'firefox' ? MISSING() : new Error('browser exited before a connection could be made'); }
     }, 'browser_launch_failed'],
     ['damaged managed build', [
-      { id: 'managed', engine: 'chromium', executablePath: '/browsers/chromium-1255/chrome', profileDir: '/p' }
+      { id: 'managed', engine: 'chromium', executablePath: '/browsers/chromium-1255/chrome', profileDir: join(profiles, 'school-browser') }
     ], {
       chromium: () => { throw new Error('browser exited before a connection could be made'); }
     }, 'browser_launch_failed'],
     ['BiDi incompatible', [
-      { id: 'firefox', engine: 'firefox', executablePath: '/usr/bin/firefox', profileDir: '/f' }
+      { id: 'firefox', engine: 'firefox', executablePath: '/usr/bin/firefox', profileDir: join(profiles, 'school-browser-firefox') }
     ], {
       firefox: () => { throw new Error('WebDriver BiDi protocol version 1 is not supported by this Firefox'); }
     }, 'browser_launch_failed']
