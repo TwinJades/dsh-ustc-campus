@@ -13,7 +13,7 @@ import {
 } from '../src/school.mjs';
 import { SCHOOL_SOURCE } from '../src/school-url.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
-import { SCHOOL_BROWSERS_DIR } from '../src/school-browser.mjs';
+import { SCHOOL_BROWSERS_DIR } from '../src/school-browser-install.mjs';
 
 const INFO_URL = 'https://jw.ustc.edu.cn/for-std/course-table/info/123456';
 const PASSPORT_URL = 'https://passport.ustc.edu.cn/login?service=https%3A%2F%2Fjw.ustc.edu.cn';
@@ -339,10 +339,31 @@ test('a restored official session serves dependent operations without opening an
   const launcher = makeLauncher({context:()=>fakeContext({request:mockRequest()})});
   const school = createSchool({dir,launcher});
   t.after(()=>school.close());
-  const contexts = await Promise.all([school.withSchoolContext(ctx=>ctx),school.withSchoolContext(ctx=>ctx)]);
+  const contexts = await Promise.all([school.withSchoolRequest(ctx=>ctx),school.withSchoolRequest(ctx=>ctx)]);
   assert.equal(contexts[0], contexts[1]);
   assert.equal(launcher.launches.length, 1);
-  assert.equal(contexts[0].closed, false);
+  assert.equal(school.withSchoolContext, undefined);
+  assert.deepEqual(Object.keys(contexts[0]), ['request']);
+  assert.ok(Object.isFrozen(contexts[0]));
+  const page = await school.withSchoolPage(ctx => ctx);
+  assert.equal(page, await school.withSchoolPage(ctx => ctx));
+  assert.equal(page.request, contexts[0].request);
+  assert.ok(Object.isFrozen(page));
+});
+
+test('compatibility distinguishes launch, verified profile resume and logout from local status', async t => {
+  const dir = tempDir(t), events = [];
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), {recursive:true});
+  writeConnectedStatus(dir);
+  const launcher = makeLauncher({context:()=>fakeContext({request:mockRequest()})});
+  const school = createSchool({dir, launcher, observeCheck: (name, result) => events.push([name,result])});
+  t.after(() => school.close());
+  school.status();
+  assert.deepEqual(events, []);
+  await school.summary();
+  assert.deepEqual(events, [['browser','pass'],['login','pass'],['resume','pass']]);
+  const cleared = await school.logout();
+  assert.deepEqual(events.at(-1), ['logout', cleared.cookiesCleared && cleared.credentialsRemoved ? 'pass' : 'fail']);
 });
 
 test('summary reports expired when a previous session now lands on the identity provider', async (t) => {
@@ -487,6 +508,7 @@ test('missing browser or launch failure is unavailable with a display message', 
   assert.equal(result.fault, undefined);
   assert.match(result.message, /Chromium 内核浏览器/);
   assert.equal(result.count, null);
+  assert.equal(result.canInstallBrowser, true);
   assert.equal((await school.status()).state, 'unavailable');
   await school.close();
 });
@@ -1120,7 +1142,7 @@ test('logout clears only the dedicated profile and returns signed_out', async (t
   assert.equal(result.cookiesCleared, true);
   assert.equal(clears, 1);
   assert.equal(context.closed, true);
-  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [false, true]);
+  assert.deepEqual(launcher.launches.map(entry => entry.options.headless), [false, true, true]);
   assert.ok(launcher.launches.every((entry) => entry.profileDir === join(dir, SCHOOL_PROFILE_DIR)));
 
   const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
@@ -1161,6 +1183,202 @@ test('logout without a dedicated profile opens no browser', async (t) => {
   assert.equal(result.cookiesCleared, true);
   assert.equal(launcher.launches.length, 0);
   await school.close();
+});
+
+test('logout reports failed cookie cleanup for any partition and succeeds on retry', async (t) => {
+  const dir = tempDir(t);
+  const chromiumProfile = join(dir, SCHOOL_PROFILE_DIR);
+  const firefoxProfile = join(dir, 'school-browser-firefox');
+  mkdirSync(chromiumProfile, { recursive: true });
+  mkdirSync(firefoxProfile, { recursive: true });
+  const launches = [];
+  const cleared = [];
+  let failFirefox = true;
+  const launcher = async (profileDir) => {
+    launches.push(profileDir);
+    return {
+      async clearCookies() {
+        if (profileDir === firefoxProfile && failFirefox) throw new Error('profile is already in use');
+        cleared.push(profileDir);
+      },
+      async close() {}
+    };
+  };
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+
+  const first = await school.logout();
+  assert.equal(first.state, 'signed_out');
+  assert.equal(first.reason, 'logout');
+  assert.equal(first.cookiesCleared, false, 'one failed partition is never reported as cleared');
+  assert.deepEqual(cleared, [chromiumProfile], 'the other existing partition is still attempted');
+  assert.deepEqual(launches, [chromiumProfile, firefoxProfile]);
+
+  failFirefox = false;
+  const second = await school.logout();
+  assert.equal(second.state, 'signed_out');
+  assert.equal(second.cookiesCleared, true);
+  assert.deepEqual(launches, [chromiumProfile, firefoxProfile, chromiumProfile, firefoxProfile]);
+  assert.deepEqual(cleared, [chromiumProfile, chromiumProfile, firefoxProfile]);
+  await school.close();
+});
+
+test('failed logout cookie cleanup persists and blocks old session reuse until retried', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  let failClear = true;
+  let launches = 0;
+  const launcher = async () => {
+    launches += 1;
+    const context = fakeContext({ request: mockRequest() });
+    context.clearCookies = async () => {
+      if (failClear) throw new Error('profile is already in use');
+    };
+    return context;
+  };
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+
+  const first = await school.logout();
+  assert.equal(first.state, 'signed_out');
+  assert.equal(first.reason, 'logout');
+  assert.equal(first.cookiesCleared, false);
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.cleanupPending, true);
+  assert.equal(stored.credentialPause, true);
+  assert.equal((await school.credentialStatus()).requiresLogout, true);
+  const afterFailure = launches;
+
+  assert.equal((await school.summary()).state, 'signed_out');
+  assert.equal((await school.login({ manual: true })).state, 'signed_out');
+  assert.equal((await school.agenda({ from: '2026-09-14', through: '2026-09-20' })).state, 'signed_out');
+  assert.equal(launches, afterFailure, 'the uncleared profile is never reused');
+  await school.close();
+
+  const restarted = createSchool({ dir, launcher });
+  t.after(() => restarted.close());
+  assert.equal(restarted.status().state, 'signed_out');
+  assert.equal((await restarted.summary()).state, 'signed_out');
+  assert.equal((await restarted.login({ manual: true })).state, 'signed_out');
+  assert.equal(launches, afterFailure, 'a restart keeps the profile blocked');
+
+  failClear = false;
+  const retried = await restarted.logout();
+  assert.equal(retried.state, 'signed_out');
+  assert.equal(retried.cookiesCleared, true);
+  const cleared = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(cleared.cleanupPending, false);
+  const beforeLogin = launches;
+  assert.equal((await restarted.login({ manual: true })).state, 'pending');
+  assert.equal(launches, beforeLogin + 1);
+});
+
+test('summary rejects a different account owner before handing over the session', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  const previousOwner = 'a'.repeat(64);
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'connected', count: 2, scheduleAvailable: true,
+    checkedAt: Date.now(), connectedAt: Date.now(), accountKey: previousOwner,
+    reason: null, credentialPause: false, cleanupPending: false, autoFor: null
+  }));
+  const invalidated = [];
+  const verified = [];
+  const launcher = makeLauncher({ context: () => fakeContext({ request: mockRequest() }) });
+  const school = createSchool({
+    dir, launcher,
+    invalidateAccountData: () => invalidated.push('invalidate'),
+    onAccountVerified: key => verified.push(key)
+  });
+  t.after(() => school.close());
+
+  const result = await school.summary();
+  assert.equal(result.state, 'expired');
+  assert.equal(result.connected, false);
+  assert.equal(result.count, null);
+  assert.equal(launcher.contexts[0].closed, true);
+  assert.equal(school.isLive(), false);
+  assert.deepEqual(verified, []);
+  assert.deepEqual(invalidated, []);
+  const stored = JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8'));
+  assert.equal(stored.accountKey, previousOwner, 'the previous owner is not overwritten');
+});
+
+test('withSchoolRequest resume does not execute while the saved profile belongs to another owner', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  const previousOwner = 'c'.repeat(64);
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'connected', count: 2, scheduleAvailable: true,
+    checkedAt: Date.now(), connectedAt: Date.now(), accountKey: previousOwner,
+    reason: null, credentialPause: false, cleanupPending: false, autoFor: null
+  }));
+  const verified = [];
+  let calls = 0;
+  const launcher = makeLauncher({ context: () => fakeContext({ request: mockRequest() }) });
+  const school = createSchool({ dir, launcher, onAccountVerified: key => verified.push(key) });
+  t.after(() => school.close());
+
+  await assert.rejects(
+    school.withSchoolRequest(() => { calls += 1; return 'should not run'; }),
+    { code: 'SCHOOL_NOT_CONNECTED' }
+  );
+  assert.equal(calls, 0);
+  assert.equal(launcher.contexts[0].closed, true);
+  assert.deepEqual(verified, []);
+  assert.equal(JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8')).accountKey, previousOwner);
+});
+
+test('a verified session remembers the fixed browser source and ignores a choice write failure', async (t) => {
+  const dir = tempDir(t);
+  const school = createSchool({ dir, launcher: makeLauncher({ context: () => fakeContext({ request: mockRequest() }) }) });
+  t.after(() => school.close());
+  assert.equal((await school.summary()).state, 'connected');
+  const choice = JSON.parse(readFileSync(join(dir, 'browser-choice.json'), 'utf8'));
+  assert.deepEqual(Object.keys(choice).sort(), ['partitions', 'source']);
+  assert.equal(choice.source, 'chromium');
+  assert.deepEqual(choice.partitions, ['chromium']);
+  assert.equal(JSON.stringify(choice).includes(dir), false, 'no profile path is persisted');
+
+  const failedDir = tempDir(t);
+  const failed = createSchool({
+    dir: failedDir,
+    launcher: makeLauncher({ error: new Error('no chrome or edge') })
+  });
+  t.after(() => failed.close());
+  const unavailable = await failed.login({ manual: true });
+  assert.equal(unavailable.reason, 'browser_missing');
+  assert.equal(existsSync(join(failedDir, 'browser-choice.json')), false);
+  await failed.close();
+
+  const blockedDir = tempDir(t);
+  mkdirSync(join(blockedDir, 'browser-choice.json'));
+  const blocked = createSchool({
+    dir: blockedDir,
+    launcher: makeLauncher({ context: () => fakeContext({ request: mockRequest() }) })
+  });
+  t.after(() => blocked.close());
+  assert.equal((await blocked.summary()).state, 'connected', 'a choice write failure must not fail login');
+  assert.equal(existsSync(join(blockedDir, 'browser-choice.json')), true);
+});
+
+test('a connected status needs the chosen browser partition rather than only the legacy profile', async t => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  writeFileSync(join(dir, 'browser-choice.json'), JSON.stringify({ source: 'firefox', partitions: ['firefox'] }));
+  writeConnectedStatus(dir, 3);
+  const launcher = makeLauncher({ error: new Error('must not launch') });
+  const school = createSchool({ dir, launcher });
+  t.after(() => school.close());
+  const missing = school.status();
+  assert.equal(missing.state, 'expired');
+  assert.equal(missing.reason, 'profile_missing');
+  assert.equal(missing.count, null);
+  assert.equal(launcher.launches.length, 0);
+
+  mkdirSync(join(dir, 'school-browser-firefox'), { recursive: true });
+  assert.equal(school.status().state, 'connected');
+  assert.equal(launcher.launches.length, 0);
 });
 
 test('logout cancels a pending login and awaits its browser cleanup', async (t) => {
@@ -1644,6 +1862,36 @@ test('saving a different account is refused while the old session is live', asyn
   await school.close();
 });
 
+test('automatic login rejects a different account owner before saving the session', async (t) => {
+  const dir = tempDir(t);
+  mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
+  const previousOwner = 'a'.repeat(64);
+  writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
+    version: 1, state: 'expired', count: null, scheduleAvailable: null,
+    checkedAt: Date.now(), connectedAt: Date.now() - 60_000, accountKey: previousOwner,
+    reason: null, credentialPause: false, cleanupPending: false, autoFor: null
+  }));
+  const verified = [];
+  const invalidated = [];
+  const cas = fakeCasPage({ afterSubmit: async () => cas.advance(INFO_URL) });
+  const launcher = makeLauncher({ context: () => fakeContext({ page: cas, request: mockRequest() }) });
+  const school = createSchool({
+    dir, launcher, vault: fakeVault({ username: 'PB000031', password: 'synthetic-password' }),
+    pollIntervalMs: 1, loginTimeoutMs: 300,
+    invalidateAccountData: () => invalidated.push('invalidate'),
+    onAccountVerified: key => verified.push(key)
+  });
+  t.after(() => school.close());
+
+  assert.equal((await school.login()).state, 'pending');
+  await waitFor(() => launcher.contexts[0]?.closed === true && !school.status().pending, 'automatic login did not reject the owner');
+  await waitFor(async () => (await school.status()).state === 'expired', 'automatic login did not expire');
+  assert.equal(school.isLive(), false);
+  assert.deepEqual(verified, []);
+  assert.deepEqual(invalidated, []);
+  assert.equal(JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8')).accountKey, previousOwner);
+});
+
 test('logout deletes saved credentials and persists a pause that survives restart', async (t) => {
   const dir = tempDir(t);
   const vault = fakeVault({ username: 'PB000009', password: 'old-password' });
@@ -1812,7 +2060,7 @@ test('saving another account purges disk and rejects late old-account snapshots 
   assert.equal(createSnapshotCache(file).get('grades'), undefined);
 });
 
-test('withSchoolContext allows concurrent readers without serial deadlock', async (t) => {
+test('withSchoolRequest allows concurrent readers without serial deadlock', async (t) => {
   const dir = tempDir(t);
   const page = fakePage();
   const context = fakeContext({ page, request: mockRequest() });
@@ -1825,12 +2073,12 @@ test('withSchoolContext allows concurrent readers without serial deadlock', asyn
   const secondStarted = new Promise((resolve) => { markSecondStarted = resolve; });
   let bothOverlapped = false;
 
-  const first = school.withSchoolContext(async () => {
+  const first = school.withSchoolRequest(async () => {
     await secondStarted;
     bothOverlapped = true;
     return 'one';
   });
-  const second = school.withSchoolContext(async () => {
+  const second = school.withSchoolRequest(async () => {
     markSecondStarted();
     return 'two';
   });
@@ -1840,7 +2088,7 @@ test('withSchoolContext allows concurrent readers without serial deadlock', asyn
   await school.close();
 });
 
-test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session when credentials are stored', async (t) => {
+test('withSchoolRequest coalesces and auto-refreshes an expired CAS SSO session when credentials are stored', async (t) => {
   const dir = tempDir(t);
   writeConnectedStatus(dir, 2);
   const vault = fakeVault({ username: 'PB000099', password: 'cas-refresh-password' });
@@ -1885,8 +2133,8 @@ test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session 
   const school = createSchool({ dir, launcher, vault, pollIntervalMs: 1, loginTimeoutMs: 300 });
 
   const results = await Promise.all([
-    school.withSchoolContext(async () => (casAuthed ? { state: 'ok', item: 1 } : { state: 'not_connected' })),
-    school.withSchoolContext(async () => (casAuthed ? { state: 'ok', item: 2 } : { state: 'not_connected' }))
+    school.withSchoolRequest(async () => (casAuthed ? { state: 'ok', item: 1 } : { state: 'not_connected' })),
+    school.withSchoolRequest(async () => (casAuthed ? { state: 'ok', item: 2 } : { state: 'not_connected' }))
   ]);
 
   assert.deepEqual(results, [{ state: 'ok', item: 1 }, { state: 'ok', item: 2 }]);
@@ -1896,7 +2144,7 @@ test('withSchoolContext coalesces and auto-refreshes an expired CAS SSO session 
   await school.close();
 });
 
-test('withSchoolContext resumes a persisted owner after restart instead of demanding a new sign-in', async (t) => {
+test('withSchoolRequest resumes a persisted owner after restart instead of demanding a new sign-in', async (t) => {
   const dir = tempDir(t);
   mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive: true });
   writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({
@@ -1908,20 +2156,20 @@ test('withSchoolContext resumes a persisted owner after restart instead of deman
   const school = createSchool({ dir, launcher });
   t.after(() => school.close());
 
-  const context = await school.withSchoolContext(ctx => ctx);
+  const context = await school.withSchoolRequest(ctx => ctx);
   assert.ok(context, 'the resumed session is handed to the operation');
   assert.equal(launcher.launches.length, 1, 'the saved profile is checked once');
   assert.equal((await school.status()).state, 'connected');
 });
 
-test('withSchoolContext never opens a browser for an account-less profile', async (t) => {
+test('withSchoolRequest never opens a browser for an account-less profile', async (t) => {
   const dir = tempDir(t);
   const launcher = makeLauncher();
   const school = createSchool({ dir, launcher });
   t.after(() => school.close());
 
   await assert.rejects(
-    () => school.withSchoolContext(() => null),
+    () => school.withSchoolRequest(() => null),
     error => error.code === 'SCHOOL_NOT_CONNECTED'
   );
   assert.equal(launcher.launches.length, 0);
@@ -1939,10 +2187,10 @@ test('a failed owned-session resume cools down instead of opening a browser per 
   const school = createSchool({ dir, launcher });
   t.after(() => school.close());
 
-  await assert.rejects(() => school.withSchoolContext(() => null));
+  await assert.rejects(() => school.withSchoolRequest(() => null));
   assert.equal((await school.status()).state, 'expired');
   assert.equal(launcher.launches.length, 1);
-  await assert.rejects(() => school.withSchoolContext(() => null));
+  await assert.rejects(() => school.withSchoolRequest(() => null));
   assert.equal(launcher.launches.length, 1, 'the failed resume is not retried within its cooldown');
 });
 
@@ -1974,16 +2222,16 @@ test('Blackboard recovers through Passport once for concurrent reads without rep
     blackboardLauncher: async () => { manualWindows++; throw new Error('No manual window is needed'); } });
   t.after(() => { gate.resolve(); return school.close(); });
   await school.summary();
-  await assert.rejects(school.withSchoolContext(() => { writes++; throw bbExpired(); }, { blackboard: true }), { code: 'BB_SESSION_EXPIRED' });
+  await assert.rejects(school.withSchoolRequest(() => { writes++; throw bbExpired(); }, { blackboard: true }), { code: 'BB_SESSION_EXPIRED' });
   assert.equal(writes, 1);
   assert.equal(pages, 0);
   const read = async () => { reads++; if (!authenticated) throw bbExpired(); return 'courses'; };
-  const result = Promise.all([school.withSchoolContext(read, bbAccess), school.withSchoolContext(read, bbAccess)]);
+  const result = Promise.all([school.withSchoolRequest(read, bbAccess), school.withSchoolRequest(read, bbAccess)]);
   result.catch(() => {});
   await started.promise;
   assert.equal(school.status().state, 'connected');
   assert.equal(school.status().blackboard.state, 'pending');
-  assert.equal(await school.withSchoolContext(() => 'EAMS', { refreshCas: false }), 'EAMS');
+  assert.equal(await school.withSchoolRequest(() => 'EAMS', { refreshCas: false }), 'EAMS');
   const manual = school.openBlackboardLogin();
   gate.resolve();
   assert.deepEqual(await result, ['courses', 'courses']);
@@ -2019,7 +2267,7 @@ test('Blackboard starts at its portal and completes the off-campus gateway and a
   const school = createSchool({ dir, vault, launcher: makeLauncher({ context: () => context }), pollIntervalMs: 1 });
   t.after(() => school.close());
   await school.summary();
-  const result = await school.withSchoolContext(() => {
+  const result = await school.withSchoolRequest(() => {
     if (page.clicks < 2) throw bbExpired();
     return 'courses';
   }, bbAccess);
@@ -2049,7 +2297,7 @@ test('guest portal in a Blackboard frame must pass CAS before the course read re
   const school = createSchool({ dir, launcher: makeLauncher({ context: () => context }) });
   t.after(() => school.close());
   await school.summary();
-  assert.equal(await school.withSchoolContext(() => {
+  assert.equal(await school.withSchoolRequest(() => {
     if (!connected) throw bbExpired();
     return 'personal courses';
   }, bbAccess), 'personal courses');
@@ -2075,7 +2323,7 @@ test('each new Blackboard access can recover immediately after a failed login or
   t.after(() => school.close());
   await school.summary();
   assert.equal(launches, 0, '教务核对不触发 BB 登录');
-  const read = () => school.withSchoolContext(() => {
+  const read = () => school.withSchoolRequest(() => {
     if (!authenticated) throw bbExpired();
     return 'courses';
   }, bbAccess);
@@ -2115,11 +2363,11 @@ test('a manual Blackboard click during silent recovery carries MFA into the veri
     } });
   t.after(() => { challenge.resolve(); return school.close(); });
   await school.summary();
-  const recover = assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+  const recover = assert.rejects(school.withSchoolRequest(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
   await submitted.promise;
   const opened = Promise.all([school.openBlackboardLogin(), school.openBlackboardLogin()]);
   assert.equal(school.status().blackboard.state, 'pending');
-  assert.equal(await school.withSchoolContext(() => 'EAMS', { refreshCas: false }), 'EAMS');
+  assert.equal(await school.withSchoolRequest(() => 'EAMS', { refreshCas: false }), 'EAMS');
   challenge.resolve();
   const [first, second] = await opened;
   await recover;
@@ -2129,7 +2377,7 @@ test('a manual Blackboard click during silent recovery carries MFA into the veri
     assert.equal(status.blackboard.state, 'mfa');
     assert.equal(status.blackboard.interactive, true);
   }
-  await assert.rejects(school.withSchoolContext(() => assert.fail('no BB read during MFA'), bbAccess), { code: 'BB_MFA_REQUIRED' });
+  await assert.rejects(school.withSchoolRequest(() => assert.fail('no BB read during MFA'), bbAccess), { code: 'BB_MFA_REQUIRED' });
 });
 
 test('Blackboard MFA stays separate and manual recovery imports only same-owner Blackboard cookies', { timeout: 3000 }, async t => {
@@ -2157,12 +2405,12 @@ test('Blackboard MFA stays separate and manual recovery imports only same-owner 
       blackboardLauncher: async () => ({ context: windowContext, close: async () => { windowClosed = true; } }) });
     t.after(() => school.close());
     await school.summary();
-    await assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
-    await assert.rejects(school.withSchoolContext(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+    await assert.rejects(school.withSchoolRequest(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
+    await assert.rejects(school.withSchoolRequest(() => { throw bbExpired(); }, bbAccess), { code: 'BB_MFA_REQUIRED' });
     assert.equal(recovery.clicks, 1);
     assert.equal(school.status().state, 'connected');
     assert.equal((await school.openBlackboardLogin()).blackboard.interactive, true);
-    assert.equal(await school.withSchoolContext(() => 'still connected', { refreshCas: false }), 'still connected');
+    assert.equal(await school.withSchoolRequest(() => 'still connected', { refreshCas: false }), 'still connected');
     await waitFor(() => windowClosed && !school.status().blackboard?.interactive);
     assert.equal(opened, 2);
     assert.equal(school.status().blackboard.state, sameOwner ? 'connected' : 'expired');
@@ -2177,7 +2425,7 @@ test('school login in progress does not execute a Blackboard operation or report
   const school = createSchool({ dir, launcher: makeLauncher({ context: () => fakeContext({ page }) }), pollIntervalMs: 1 });
   t.after(() => school.close());
   assert.equal((await school.login({ manual: true })).state, 'pending');
-  await assert.rejects(school.withSchoolContext(() => assert.fail('no Blackboard read during login'), bbAccess), { code: 'SCHOOL_LOGIN_PENDING' });
+  await assert.rejects(school.withSchoolRequest(() => assert.fail('no Blackboard read during login'), bbAccess), { code: 'SCHOOL_LOGIN_PENDING' });
 });
 
 test('readIdentity follows /for-std/student-info redirect to /info/<id> and rejects unexpected paths', async t => {
@@ -2220,6 +2468,70 @@ test('readIdentity follows /for-std/student-info redirect to /info/<id> and reje
   assert.deepEqual(await badSchool.readIdentity(), { kind: 'unavailable', reason: 'incompatible' });
 });
 
+test('mode switch reopens the same session source and retries a transient lock', async (t) => {
+  const dir = tempDir(t);
+  const loginPage = fakePage();
+  const loginContext = fakeContext({ page: loginPage, request: mockRequest() });
+  const schoolCookie = { name: 'school', value: 'session', domain: '.ustc.edu.cn', path: '/' };
+  loginContext.cookies = () => [schoolCookie, { ...schoolCookie, domain: 'foreign.example' }];
+  const connectedContext = fakeContext({ request: mockRequest() });
+  const imported = [];
+  connectedContext.addCookies = cookies => imported.push(...cookies);
+  let attempts = 0;
+  const launcher = async (profileDir, options) => {
+    attempts += 1;
+    if (attempts === 1) return loginContext;
+    if (attempts === 2) throw new Error('ProcessSingleton: profile is already in use');
+    assert.equal(options.headless, true);
+    assert.equal(loginContext.closed, true, 'the previous context is released before reopening');
+    return connectedContext;
+  };
+  const school = createSchool({ dir, launcher, pollIntervalMs: 5, loginTimeoutMs: 500, launchRetryDelays: [1, 1] });
+  t.after(() => school.close());
+
+  assert.equal((await school.login({ manual: true })).state, 'pending');
+  loginPage.advance(INFO_URL);
+  await waitFor(async () => (await school.status()).state === 'connected', 'mode switch did not connect');
+  assert.equal(attempts, 3, 'the lock is retried on the same reopened candidate');
+  assert.deepEqual(imported, [schoolCookie]);
+  assert.equal(school.isLive(), true);
+  assert.equal(connectedContext.closed, false);
+  await school.close();
+  assert.equal(connectedContext.closed, true);
+});
+
+test('browser installation blocks profile hand-over and close waits for its cancellation', async t => {
+  const dir = tempDir(t);
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const school = createSchool({
+    dir,
+    launcher: makeLauncher({ context: () => fakeContext({ request: mockRequest() }) }),
+    browserInstaller: async (browsersDir) => {
+      calls += 1;
+      assert.equal(browsersDir, join(dir, SCHOOL_BROWSERS_DIR));
+      await gate.promise;
+      return { ok: true };
+    }
+  });
+  assert.equal(calls, 0);
+  const first = school.installBrowser();
+  assert.equal(school.installBrowser(), first, 'a concurrent request shares the same install');
+  await waitFor(() => calls === 1, 'install did not start');
+  assert.throws(() => school.prepareReplacement(), { code: 'SCHOOL_BUSY' });
+
+  let closed = false;
+  const closing = school.close().then(() => { closed = true; });
+  await sleep(10);
+  assert.equal(closed, false, 'close waits for the in-flight installation');
+  gate.resolve();
+  assert.deepEqual(await first, { ok: true });
+  await closing;
+  assert.equal(closed, true);
+  assert.deepEqual(await school.installBrowser(), { ok: false, message: '校园会话已关闭。' });
+  assert.equal(calls, 1);
+});
+
 test('browser launch failures distinguish all 5 causes and allow transient profile locks to expire', async (t) => {
   const cases = [
     {
@@ -2259,6 +2571,7 @@ test('browser launch failures distinguish all 5 causes and allow transient profi
     assert.equal(res.state, 'unavailable', item.reason);
     assert.equal(res.reason, item.reason, item.reason);
     assert.match(res.message, item.messageRe, item.reason);
+    assert.equal(res.canInstallBrowser, item.reason === 'browser_missing' || item.reason === 'browser_launch_failed', item.reason);
     if (item.reportable) {
       assert.deepEqual(res.fault, { category: 'browser', code: item.reason, reportable: true }, item.reason);
     } else {
@@ -2355,7 +2668,7 @@ test('installBrowser runs only on request, into the plugin directory, and report
   assert.equal(calls.length, 1, 'a closed session must not download');
 });
 
-test('withSchoolContext waits briefly for in-flight auto login while failing fast on manual or MFA login', async (t) => {
+test('withSchoolRequest waits briefly for in-flight auto login while failing fast on manual or MFA login', async (t) => {
   // 1. Headless auto login waits until connected and runs callback
   {
     const dir = tempDir(t);
@@ -2385,7 +2698,7 @@ test('withSchoolContext waits briefly for in-flight auto login while failing fas
 
     const loginRes = await school.login({ manual: false });
     assert.equal(loginRes.state, 'pending');
-    const pendingOp = school.withSchoolContext(async (context) => {
+    const pendingOp = school.withSchoolRequest(async (context) => {
       assert.ok(context);
       return 'ok-after-auto';
     });
@@ -2407,7 +2720,7 @@ test('withSchoolContext waits briefly for in-flight auto login while failing fas
     assert.equal((await school.login({ manual: true })).state, 'pending');
     const started = Date.now();
     await assert.rejects(
-      school.withSchoolContext(() => assert.fail('must not run during manual login')),
+      school.withSchoolRequest(() => assert.fail('must not run during manual login')),
       { code: 'SCHOOL_LOGIN_PENDING' }
     );
     assert.ok(Date.now() - started < 500);
@@ -2442,12 +2755,12 @@ function reconnectScenario(t, { cas, headed = null, onCheck = null } = {}) {
   return { school, launcher, spend: (ms) => { clock += ms; } };
 }
 
-test('withSchoolContext spends one wait budget on the reconnect that the saved-profile check starts', { timeout: 4000 }, async t => {
+test('withSchoolRequest spends one wait budget on the reconnect that the saved-profile check starts', { timeout: 4000 }, async t => {
   // The reconnect finishes inside the budget: the operation runs on the restored session.
   {
     const cas = fakeCasPage();
     const { school, launcher } = reconnectScenario(t, { cas });
-    const reading = school.withSchoolContext(() => 'read-after-reconnect');
+    const reading = school.withSchoolRequest(() => 'read-after-reconnect');
     await waitFor(() => school.status().reason === 'auto', 'the expiry check did not start a reconnect');
     cas.advance(INFO_URL);
     assert.equal(await reading, 'read-after-reconnect');
@@ -2460,7 +2773,7 @@ test('withSchoolContext spends one wait budget on the reconnect that the saved-p
     const cas = fakeCasPage();
     const { school, spend } = reconnectScenario(t, { cas, onCheck: () => spend(AUTO_WAIT_MS / 2) });
     const rejected = assert.rejects(
-      school.withSchoolContext(() => assert.fail('no operation while the reconnect is pending')),
+      school.withSchoolRequest(() => assert.fail('no operation while the reconnect is pending')),
       { code: 'SCHOOL_LOGIN_PENDING' }
     );
     await waitFor(() => school.status().reason === 'auto', 'the expiry check did not start a reconnect');
@@ -2475,14 +2788,14 @@ test('a reconnect that turns into MFA ends the wait at once with the verificatio
   const { school } = reconnectScenario(t, { cas, headed });
 
   await assert.rejects(
-    school.withSchoolContext(() => assert.fail('no operation while MFA is pending')),
+    school.withSchoolRequest(() => assert.fail('no operation while MFA is pending')),
     { code: 'SCHOOL_MFA_REQUIRED' }
   );
   assert.equal(headed.closed, false, 'the verification window stays open for the person');
   assert.equal(cas.clicks, 1);
 });
 
-test('withSchoolContext waits for a sign-in with saved credentials that is still starting', { timeout: 4000 }, async t => {
+test('withSchoolRequest waits for a sign-in with saved credentials that is still starting', { timeout: 4000 }, async t => {
   {
     const dir = tempDir(t);
     const gate = Promise.withResolvers();
@@ -2499,7 +2812,7 @@ test('withSchoolContext waits for a sign-in with saved credentials that is still
     t.after(() => school.close());
     const login = school.login({ manual: false });
 
-    const reading = school.withSchoolContext(() => 'read-after-sign-in');
+    const reading = school.withSchoolRequest(() => 'read-after-sign-in');
     await waitFor(() => starting, 'the sign-in did not reach its launch');
     gate.resolve();
     assert.equal((await login).state, 'pending');
@@ -2522,7 +2835,7 @@ test('withSchoolContext waits for a sign-in with saved credentials that is still
     void school.login({ manual: true });
     const started = Date.now();
     await assert.rejects(
-      school.withSchoolContext(() => assert.fail('no operation while a sign-in window opens')),
+      school.withSchoolRequest(() => assert.fail('no operation while a sign-in window opens')),
       { code: 'SCHOOL_LOGIN_PENDING' }
     );
     assert.ok(Date.now() - started < 1_000);
@@ -2564,7 +2877,7 @@ test('prepareReplacement refuses while a launch, a sign-in window or an operatio
     const release = Promise.withResolvers();
     let writes = 0;
     const { school, first } = await connectedSchool(t);
-    const writing = school.withSchoolContext(async () => {
+    const writing = school.withSchoolRequest(async () => {
       writes += 1;
       await release.promise;
       return 'written';
@@ -2638,7 +2951,7 @@ test('an unconfirmed close hands over nothing and this copy stays usable', { tim
   const normalClose = first.close;
   first.close = async () => { throw new Error('browser process did not exit'); };
   await assert.rejects(school.prepareReplacement(), { code: 'SCHOOL_BROWSER_RELEASE_FAILED' });
-  assert.equal(await school.withSchoolContext(context => context), first);
+  assert.equal(await school.withSchoolRequest(context => context.request), first.request);
   assert.equal(launcher.launches.length, 1);
   first.close = normalClose;
 

@@ -1,0 +1,97 @@
+name: Campus platform
+on:
+  push:
+    branches: [main, feat/cross-platform, preview/0.6.0, release/0.6.0]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  campus:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Isolate GitHub CLI and install locked dependencies
+        run: |
+          echo "GH_CONFIG_DIR=$RUNNER_TEMP/campus-no-gh" >> "$GITHUB_ENV"
+          npm ci --ignore-scripts
+          npm run build
+      - name: Run targeted regressions
+        run: |
+          node --test test/school-browser*.test.mjs test/school.test.mjs test/owner-cache.test.mjs test/check-observations.test.mjs test/grades.test.mjs test/exams.test.mjs test/training-plan.test.mjs test/youth.test.mjs test/youth-forms.test.mjs test/bb.test.mjs test/library-spaces.test.mjs test/library-booking.test.mjs test/hs-library.test.mjs test/planning.test.mjs test/demo-agenda.test.mjs
+          node --test test/update-history.test.mjs test/updater.test.mjs test/issue-report.test.mjs test/automatic-feedback.test.mjs test/agenda-faults.test.mjs test/mcp.test.mjs test/client-v2.test.mjs test/theme.test.mjs
+      - name: Verify and load the packaged Host
+        run: |
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")
+          node scripts/package-smoke.mjs "$RUNNER_TEMP/$archive"
+      - name: Windows Firefox, Credential Manager and browser smoke
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $firefox = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
+          if (!(Test-Path -LiteralPath $firefox -PathType Leaf)) {
+            $installer = "$env:RUNNER_TEMP\firefox.exe"
+            Invoke-WebRequest 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US' -OutFile $installer
+            $dest = "$env:RUNNER_TEMP\campus-firefox"
+            $process = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @('/S', "/InstallDirectoryPath=`"$dest`"")
+            if ($process.ExitCode) { throw 'Firefox installation failed' }
+            $firefox = "$dest\firefox.exe"
+          }
+          node --test test/school-vault.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/platform-smoke.mjs --firefox $firefox
+      - name: macOS Firefox, temporary Keychain and browser smoke
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          firefox='/Applications/Firefox.app/Contents/MacOS/firefox'
+          if [[ ! -x "$firefox" ]]; then
+            curl -fLsS 'https://download.mozilla.org/?product=firefox-latest-ssl&os=osx&lang=en-US' -o "$RUNNER_TEMP/firefox.dmg"
+            hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/mozilla" "$RUNNER_TEMP/firefox.dmg"
+            ditto "$RUNNER_TEMP/mozilla/Firefox.app" "$RUNNER_TEMP/Firefox.app"
+            hdiutil detach "$RUNNER_TEMP/mozilla"
+            firefox="$RUNNER_TEMP/Firefox.app/Contents/MacOS/firefox"
+          fi
+          old=$(security default-keychain -d user | cut -d '"' -f 2)
+          keychain="$RUNNER_TEMP/campus.keychain-db"
+          password=$(openssl rand -hex 20)
+          security create-keychain -p "$password" "$keychain"
+          trap 'security default-keychain -d user -s "$old"; security delete-keychain "$keychain"' EXIT
+          security default-keychain -d user -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          DSH_VAULT_LIVE=1 node --test test/school-vault.test.mjs
+          node scripts/platform-smoke.mjs --firefox "$firefox"
+      - name: Linux Firefox, Secret Service and browser smoke
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsecret-tools gnome-keyring dbus-x11 xvfb xauth
+          sudo "$(command -v node)" node_modules/playwright-core/cli.js install-deps chromium
+          firefox=$(command -v firefox || true)
+          if [[ -z "$firefox" || "$firefox" == /snap/* ]] || grep -aq '/snap/bin/firefox' "$firefox"; then
+            curl -fLsS 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' | tar -xJ -C "$RUNNER_TEMP"
+            firefox="$RUNNER_TEMP/firefox/firefox"
+          fi
+          export FIREFOX="$firefox"
+          dbus-run-session -- xvfb-run -a bash -eu -o pipefail <<'SH'
+          export XDG_DATA_HOME="$RUNNER_TEMP/secrets"
+          mkdir -m 700 "$XDG_DATA_HOME"
+          openssl rand -hex 20 | gnome-keyring-daemon --unlock --components=secrets
+          DSH_VAULT_LIVE=1 node --test test/school-vault.test.mjs
+          node scripts/platform-smoke.mjs --firefox "$FIREFOX"
+          SH

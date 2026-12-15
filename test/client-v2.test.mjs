@@ -1005,6 +1005,63 @@ test('an exam read retried after verification keeps its original account UI and 
   assert.doesNotMatch(text, /登录学校账号/);
 });
 
+test('settings never show unsaved defaults and revert a failed switch independently', async () => {
+  const r = createHookRunner();
+  const { AppearanceSettings } = runBundled(await bundleClientModule('src/client/AppearanceSettings.jsx'), r.react, {
+    fetch: async (_,init) => {
+      const {op,data} = JSON.parse(init.body);
+      const value = {autoFaults:true,compatibility: data.key !== 'compatibility', error: op === 'feedback-set' && data.key === 'autoFaults' ? '未能保存' : null};
+      return {ok:true, json:async()=>({value})};
+    }
+  });
+  const render = () => r.render(AppearanceSettings,{});
+  const switches = () => r.find(render(), n=>n.props?.role==='switch');
+  r.mount(AppearanceSettings,{});
+  await r.flushEffects(); await r.settle();
+  assert.equal(switches().length,2);
+  switches()[0].props.onClick();
+  await r.settle();
+  assert.equal(switches()[0].props['aria-checked'],true);
+  assert.match(r.textOf(render()),/未能保存/);
+  switches()[1].props.onClick();
+  await r.settle();
+  assert.deepEqual(switches().map(n=>n.props['aria-checked']),[true,false]);
+});
+
+test('tour resumes through toolbar steps, pauses for account dialog, skips and replays without changing feedback', async () => {
+  const code = await bundleClientModule('src/client/CampusApp.jsx');
+  for (const old of [false,true]) {
+    const r = createHookRunner(), steps = [], writes = [];
+    const { CampusApp } = runBundled(code, r.react, {
+      fetch: async (_,init) => {
+        const {op,data} = JSON.parse(init.body);
+        if (op === 'onboarding-set') steps.push(data.step);
+        if (op === 'feedback-set') writes.push(data);
+        const value = op === 'onboarding-get' ? {step:1,started:false} : {state:'signed_out'};
+        return {ok:true,json:async()=>({value})};
+      },
+      localStorage:{getItem:()=>old?'dark':null},window:{addEventListener(){}},document:{head:null,addEventListener(){}},setInterval:()=>0
+    });
+    r.mount(CampusApp, {});
+    await r.flushEffects(); await r.settle();
+    const props = name => r.find(r.render(CampusApp, {}), n => n.type?.name === name)[0].props;
+    const tour = () => props('CampusTour');
+    assert.equal(tour().step, old?0:1);
+    if (old) props('AppearanceSettings').onReplayTour();
+    props('AccountStatusPill').onClick();
+    assert.equal(tour().paused,true);
+    props('SchoolAccountDialog').onClose();
+    assert.equal(tour().step,2);
+    assert.equal(tour().targetRef,props('PluginInfoDrawer').tourTargetRef);
+    tour().onStep(3); tour().onStep(4);
+    assert.equal(tour().targetRef,props('AppearanceSettings').tourTargetRef);
+    tour().onStep(0);
+    await r.settle();
+    assert.deepEqual(steps, old?[0,1,2,3,4,0]:[1,2,3,4,0]);
+    assert.deepEqual(writes,[]);
+  }
+});
+
 test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, and preserves blackboard & schoolLogin hooks', async () => {
   const runner = createHookRunner();
   const code = await bundleClientModule('src/client/CampusApp.jsx');
@@ -1144,13 +1201,17 @@ test('missing browser requires explicit download; failed downloads can be retrie
       return { ok: true, status: 200, json: async () => ({ value }) };
     }
   });
-  const props = { open: true, schoolStatus: { state: 'unavailable', reason: 'browser_missing' } };
+  const props = { open: true, schoolStatus: { state: 'unavailable', reason: 'browser_missing', canInstallBrowser: true } };
   r.mount(SchoolAccountDialog, props);
   await r.flushEffects();
   await r.settle();
   const render = () => r.render(SchoolAccountDialog, props);
   const buttons = () => r.find(render(), n => n.props?.onClick && r.textOf(n) === '下载并安装专用 Chromium');
   assert.deepEqual(installs, []);
+  props.schoolStatus = { reason: 'browser_launch_failed', canInstallBrowser: false };
+  assert.equal(buttons().length, 0);
+  props.schoolStatus = { reason: 'browser_launch_failed', canInstallBrowser: true };
+  assert.equal(buttons().length, 1);
   assert.match(r.textOf(render()), /网页手动登录/);
   await buttons()[0].props.onClick();
   assert.match(r.textOf(render()), /下载失败/);
@@ -1158,6 +1219,36 @@ test('missing browser requires explicit download; failed downloads can be retrie
   assert.deepEqual(installs, [{ confirm: true }, { confirm: true }]);
   assert.equal(buttons().length, 0);
   assert.match(r.textOf(render()), /已安装/);
+});
+
+test('browser repair resumes only the pending login once while its dialog remains open', async () => {
+  const code = await bundleClientModule('src/client/SchoolAccountDialog.jsx');
+  for (const close of [false, true]) {
+    const r = createHookRunner(), logins = [];
+    let finish;
+    const props = { open: true, schoolStatus: { state: 'signed_out' }, onStatusUpdate(value) { props.schoolStatus = value; } };
+    const { SchoolAccountDialog } = runBundled(code, r.react, { fetch: async (_, init) => {
+      const { op, data } = JSON.parse(init.body);
+      if (op === 'school-login') logins.push(data);
+      if (op === 'school-install-browser') await new Promise(resolve => { finish = resolve; });
+      const value = op === 'school-login' ? { state: 'unavailable', reason: 'browser_launch_failed', canInstallBrowser: true } : { ok: true };
+      return { ok: true, json: async () => ({ value }) };
+    } });
+    r.mount(SchoolAccountDialog, props);
+    const button = text => r.find(r.render(SchoolAccountDialog, props), n => n.props?.onClick && r.textOf(n) === text)[0];
+    await r.flushEffects();
+    await button('网页手动登录').props.onClick();
+    const pending = button('下载并安装专用 Chromium').props.onClick();
+    if (close) {
+      button('关闭').props.onClick();
+      props.open = false;
+      r.render(SchoolAccountDialog, props);
+      await r.flushEffects();
+    }
+    finish();
+    await pending;
+    assert.deepEqual(logins, close ? [{manual:true}] : [{manual:true},{manual:true}]);
+  }
 });
 
 test('account dialog offers a retry after partial logout and clears it on success', async () => {
@@ -1287,6 +1378,345 @@ test('managed drawer never asks for a release or shows self-update controls', as
   assert.match(text, /宿主统一更新/);
   assert.doesNotMatch(text, /检查更新|立即更新|更新通道|尝鲜版/);
   assert.deepEqual(ops, ['plugin-info']);
+});
+
+test('PluginInfoDrawer renders rollback history variants and hides them when self-update is disabled', async () => {
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  const mountWith = async (info, checkValue = { currentVersion: info.version, latestVersion: info.version, hasUpdate: false }) => {
+    const r = createHookRunner();
+    const calls = [];
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const { op } = JSON.parse(init.body);
+        calls.push(op);
+        const value = op === 'plugin-info' ? info : checkValue;
+        return { ok: true, status: 200, json: async () => ({ value }) };
+      }
+    });
+    r.mount(PluginInfoDrawer, {});
+    await r.flushEffects();
+    await r.settle();
+    return { r, calls, tree: r.render(PluginInfoDrawer, {}) };
+  };
+
+  {
+    const { r, calls, tree } = await mountWith({
+      version: '0.6.0',
+      betaEnabled: true,
+      history: [
+        { version: '0.6.0-beta.2', installedAt: Date.UTC(2026, 4, 1, 2, 3) },
+        { version: '0.5.2', installedAt: null }
+      ]
+    });
+    assert.equal(r.find(tree, n => n.type === 'details').length, 1);
+    const summary = r.find(tree, n => n.type === 'summary');
+    assert.equal(summary.length, 1);
+    assert.equal(r.textOf(summary[0]), '历史版本');
+    const text = r.textOf(tree);
+    assert.ok(text.indexOf('v0.6.0-beta.2') < text.indexOf('v0.5.2'), 'newest version first');
+    assert.match(text, /v0\.6\.0-beta\.2[\s\S]*Beta/);
+    assert.ok(text.includes('安装于 2026-05-01 10:03'));
+    assert.ok(text.includes('安装时间未知'));
+    const buttons = r.find(tree, n => n.props?.onClick && n.props?.['aria-label']?.startsWith('回退到 '));
+    assert.deepEqual(buttons.map(button => button.props['aria-label']), ['回退到 v0.6.0-beta.2', '回退到 v0.5.2']);
+    assert.deepEqual(calls, ['plugin-info', 'plugin-check-update']);
+  }
+
+  {
+    const { r, tree } = await mountWith({ version: '0.6.0', history: [] });
+    assert.ok(r.textOf(tree).includes('暂无可回退的历史版本'));
+    assert.equal(r.find(tree, n => n.type === 'details').length, 1);
+    assert.equal(r.find(tree, n => n.props?.['aria-label']?.startsWith('回退到 ')).length, 0);
+  }
+
+  {
+    const { r, tree } = await mountWith(
+      { version: '0.6.0', history: [{ version: '0.5.2', installedAt: 1 }], historyError: '历史索引损坏' },
+      { currentVersion: '0.6.0', latestVersion: '0.6.1', hasUpdate: true, tgzAvailable: true }
+    );
+    const text = r.textOf(tree);
+    assert.ok(text.includes('历史版本不可用：历史索引损坏'));
+    assert.equal(r.find(tree, n => n.props?.['aria-label']?.startsWith('回退到 ')).length, 0);
+    assert.equal(r.find(tree, n => n.props?.onClick && r.textOf(n) === '立即更新').length, 1, 'ordinary update stays available');
+  }
+
+  {
+    const { r, calls, tree } = await mountWith({
+      version: '1.0.0',
+      selfUpdate: false,
+      history: [{ version: '0.5.2', installedAt: 1 }]
+    });
+    assert.deepEqual(calls, ['plugin-info']);
+    assert.equal(r.find(tree, n => n.type === 'details').length, 0);
+    assert.equal(r.find(tree, n => n.props?.['aria-label']?.startsWith('回退到 ')).length, 0);
+    assert.doesNotMatch(r.textOf(tree), /历史版本|回退/);
+  }
+});
+
+test('PluginInfoDrawer rollback requires explicit confirmation and cancels without a request', async () => {
+  const r = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+  const calls = [];
+  let rejectRollback = false;
+  const info = { version: '0.6.0', history: [{ version: '0.5.2', installedAt: null }] };
+  const { PluginInfoDrawer } = runBundled(code, r.react, {
+    fetch: async (_, init) => {
+      const { op, data } = JSON.parse(init.body);
+      calls.push({ op, data });
+      if (op === 'plugin-rollback' && rejectRollback) {
+        return { ok: false, status: 500, json: async () => ({ error: '目标版本不在可回退历史中' }) };
+      }
+      const value = op === 'plugin-info' ? info
+        : op === 'plugin-check-update' ? { currentVersion: '0.6.0', latestVersion: '0.6.0', hasUpdate: false }
+          : { state: 'restart_required', direction: 'rollback', toVersion: '0.5.2' };
+      return { ok: true, status: 200, json: async () => ({ value }) };
+    }
+  });
+  const props = {};
+  r.mount(PluginInfoDrawer, props);
+  await r.flushEffects();
+  await r.settle();
+  let tree = r.render(PluginInfoDrawer, props);
+  r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+  tree = r.render(PluginInfoDrawer, props);
+  const dialog = r.find(tree, n => n.props?.title === '回退插件版本？')[0];
+  assert.ok(dialog);
+  assert.equal(dialog.props.open, true);
+  assert.equal(dialog.props.closedBy, 'any');
+  const body = r.textOf(dialog.children);
+  assert.ok(body.includes('当前版本'));
+  assert.ok(body.includes('v0.6.0'));
+  assert.ok(body.includes('→'));
+  assert.ok(body.includes('目标版本'));
+  assert.ok(body.includes('v0.5.2'));
+  assert.ok(body.includes('仅替换插件，不还原个人数据，旧版可能没有回退入口。'));
+  const actionButtons = r.find(dialog, n => n.props?.onClick && ['取消', '回退到 v0.5.2'].includes(r.textOf(n)));
+  const cancel = actionButtons.find(n => r.textOf(n) === '取消');
+  const confirm = actionButtons.find(n => r.textOf(n) === '回退到 v0.5.2');
+  assert.ok(cancel && confirm);
+  const attrs = {};
+  cancel.props.buttonRef({ setAttribute: (name, value) => { attrs[name] = value; } });
+  assert.equal(attrs.autofocus, '');
+  cancel.props.onClick();
+  tree = r.render(PluginInfoDrawer, props);
+  assert.equal(r.find(tree, n => n.props?.title === '回退插件版本？').length, 0);
+  assert.equal(calls.filter(c => c.op === 'plugin-rollback').length, 0);
+  assert.equal(calls.filter(c => c.op === 'plugin-apply-update').length, 0);
+
+  rejectRollback = true;
+  r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+  tree = r.render(PluginInfoDrawer, props);
+  r.find(tree, n => n.props?.onClick && r.textOf(n) === '回退到 v0.5.2')[0].props.onClick();
+  await r.settle();
+  tree = r.render(PluginInfoDrawer, props);
+  const rejectedText = r.textOf(tree);
+  assert.ok(rejectedText.includes('目标版本不在可回退历史中'));
+  assert.doesNotMatch(rejectedText, /正在还原/);
+  assert.equal(calls.filter(c => c.op === 'plugin-rollback').length, 1);
+  assert.equal(r.find(tree, n => n.props?.onClick && r.textOf(n) === '检查更新')[0].props.disabled, false);
+});
+
+test('PluginInfoDrawer rollback reloads with restore wording after success and disconnect polling', async () => {
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+
+  {
+    const r = createHookRunner();
+    let reloaded = 0;
+    let scheduledReload = null;
+    const calls = [];
+    const snackbars = [];
+    const info = { version: '0.6.0', history: [{ version: '0.5.2', installedAt: null }] };
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const { op, data } = JSON.parse(init.body);
+        calls.push({ op, data });
+        const value = op === 'plugin-info' ? info
+          : op === 'plugin-check-update' ? { currentVersion: '0.6.0', latestVersion: '0.6.0', hasUpdate: false }
+            : op === 'plugin-rollback' ? { state: 'updated_hot', direction: 'rollback', fromVersion: '0.6.0', toVersion: '0.5.2', message: '已回退至旧版' }
+              : {};
+        return { ok: true, status: 200, json: async () => ({ value }) };
+      },
+      setTimeout: (fn, ms) => { if (ms === 1000) { scheduledReload = fn; return 1; } return setTimeout(fn, 0); },
+      window: { location: { reload: () => { reloaded++; } }, addEventListener() {}, removeEventListener() {} }
+    });
+    const props = { onShowSnackbar: (entry) => snackbars.push(entry) };
+    r.mount(PluginInfoDrawer, props);
+    await r.flushEffects();
+    await r.settle();
+    let tree = r.render(PluginInfoDrawer, props);
+    const checksBefore = calls.filter(c => c.op === 'plugin-check-update').length;
+    r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+    tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.onClick && r.textOf(n) === '回退到 v0.5.2')[0].props.onClick();
+    await r.settle();
+    tree = r.render(PluginInfoDrawer, props);
+    assert.ok(r.textOf(tree).includes('已还原至 v0.5.2，正在刷新界面…'));
+    assert.deepEqual(calls.filter(c => c.op === 'plugin-rollback'), [{ op: 'plugin-rollback', data: { targetVersion: '0.5.2' } }]);
+    assert.equal(calls.filter(c => c.op === 'plugin-check-update').length, checksBefore, 'rollback must not check for upgrades');
+    assert.equal(calls.filter(c => c.op === 'plugin-apply-update').length, 0, 'rollback must not auto-upgrade');
+    assert.equal(calls.filter(c => c.op === 'plugin-set-beta').length, 0);
+    scheduledReload?.();
+    assert.equal(reloaded, 1);
+    assert.equal(snackbars.length, 1);
+    assert.equal(snackbars[0].message, '已还原至 v0.5.2，正在刷新界面…');
+  }
+
+  {
+    const r = createHookRunner();
+    let infoPolls = 0;
+    const calls = [];
+    let reloaded = 0;
+    let scheduledReload = null;
+    const fetch = async (_, init) => {
+      const { op, data } = JSON.parse(init.body);
+      calls.push({ op, data });
+      if (op === 'plugin-info') {
+        infoPolls++;
+        const done = infoPolls >= 2;
+        return { ok: true, status: 200, json: async () => ({ value: {
+          version: done ? '0.5.2' : '0.6.0',
+          betaEnabled: true,
+          history: done ? [{ version: '0.6.0', installedAt: null }] : [{ version: '0.5.2', installedAt: null }],
+          updateJob: done ? { state: 'updated_hot', direction: 'rollback', fromVersion: '0.6.0', toVersion: '0.5.2', message: '已回退' } : null
+        } }) };
+      }
+      if (op === 'plugin-check-update') {
+        return { ok: true, status: 200, json: async () => ({ value: { currentVersion: '0.6.0', latestVersion: '0.6.0', hasUpdate: false } }) };
+      }
+      if (op === 'plugin-rollback') throw new TypeError('Failed to fetch');
+      return { ok: true, status: 200, json: async () => ({ value: {} }) };
+    };
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch,
+      setTimeout: (fn, ms) => { if (ms === 1000) { scheduledReload = fn; return 1; } return setTimeout(fn, 0); },
+      window: { location: { reload: () => { reloaded++; } }, addEventListener() {}, removeEventListener() {} }
+    });
+    const props = { onShowSnackbar: () => {} };
+    r.mount(PluginInfoDrawer, props);
+    await r.flushEffects();
+    await r.settle();
+    let tree = r.render(PluginInfoDrawer, props);
+    const checksBefore = calls.filter(c => c.op === 'plugin-check-update').length;
+    r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+    tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.onClick && r.textOf(n) === '回退到 v0.5.2')[0].props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(infoPolls >= 2, 'disconnect during rollback must poll plugin-info until updated_hot');
+    tree = r.render(PluginInfoDrawer, props);
+    const text = r.textOf(tree);
+    assert.ok(text.includes('已还原至 v0.5.2，正在刷新界面…'));
+    assert.ok(text.includes('当前版本 v0.5.2'));
+    const radios = r.find(tree, n => n.props?.type === 'radio');
+    assert.equal(radios.find(radio => radio.props.value === 'beta').props.checked, true);
+    assert.deepEqual(calls.filter(c => c.op === 'plugin-rollback'), [{ op: 'plugin-rollback', data: { targetVersion: '0.5.2' } }]);
+    assert.equal(calls.filter(c => c.op === 'plugin-check-update').length, checksBefore);
+    assert.equal(calls.filter(c => c.op === 'plugin-apply-update').length, 0);
+    scheduledReload?.();
+    assert.equal(reloaded, 1);
+  }
+});
+
+test('PluginInfoDrawer rollback shows busy state, restart wording, and manual fallback copy', async () => {
+  const code = await bundleClientModule('src/client/PluginInfoDrawer.jsx');
+
+  {
+    const r = createHookRunner();
+    const pending = Promise.withResolvers();
+    const calls = [];
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const { op } = JSON.parse(init.body);
+        calls.push(op);
+        if (op === 'plugin-info') {
+          return { ok: true, status: 200, json: async () => ({ value: { version: '0.6.0', history: [{ version: '0.5.2', installedAt: null }] } }) };
+        }
+        if (op === 'plugin-check-update') {
+          return { ok: true, status: 200, json: async () => ({ value: { currentVersion: '0.6.0', latestVersion: '0.6.0', hasUpdate: false } }) };
+        }
+        if (op === 'plugin-rollback') {
+          const value = await pending.promise;
+          return { ok: true, status: 200, json: async () => ({ value }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ value: {} }) };
+      }
+    });
+    const props = {};
+    r.mount(PluginInfoDrawer, props);
+    await r.flushEffects();
+    await r.settle();
+    let tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+    tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.onClick && r.textOf(n) === '回退到 v0.5.2')[0].props.onClick();
+    await r.settle();
+    tree = r.render(PluginInfoDrawer, props);
+    assert.ok(r.textOf(tree).includes('正在还原至 v0.5.2，请勿关闭应用…'));
+    assert.equal(r.find(tree, n => n.props?.title === '回退插件版本？').length, 0);
+    const radios = r.find(tree, n => n.props?.type === 'radio');
+    assert.equal(radios.length, 2);
+    assert.ok(radios.every(radio => radio.props.disabled === true));
+    const checkButton = r.find(tree, n => n.props?.onClick && r.textOf(n) === '检查更新')[0];
+    assert.equal(checkButton.props.disabled, true);
+    const rollbackButtons = r.find(tree, n => n.props?.['aria-label']?.startsWith('回退到 '));
+    assert.ok(rollbackButtons.length > 0);
+    assert.ok(rollbackButtons.every(button => button.props.disabled === true));
+
+    pending.resolve({ state: 'restart_required', direction: 'rollback', fromVersion: '0.6.0', toVersion: '0.5.2', restartRequired: true, message: '旧版已安装，请重启 DSH 生效' });
+    await r.settle();
+    tree = r.render(PluginInfoDrawer, props);
+    assert.ok(r.textOf(tree).includes('旧版 v0.5.2 已自动安装完成，重启 DSH 后生效'));
+    assert.equal(r.find(tree, n => n.props?.onClick && r.textOf(n) === '检查更新')[0].props.disabled, false);
+    assert.equal(calls.filter(op => op === 'plugin-check-update').length, 1);
+    assert.equal(calls.includes('plugin-apply-update'), false);
+    assert.equal(calls.includes('plugin-set-beta'), false);
+  }
+
+  {
+    const r = createHookRunner();
+    const copied = [];
+    const path = 'C:\\tmp\\dsh-ustc-campus-0.5.2.tgz';
+    const { PluginInfoDrawer } = runBundled(code, r.react, {
+      fetch: async (_, init) => {
+        const { op } = JSON.parse(init.body);
+        if (op === 'plugin-info') {
+          return { ok: true, status: 200, json: async () => ({ value: { version: '0.6.0', history: [{ version: '0.5.2', installedAt: null }] } }) };
+        }
+        if (op === 'plugin-check-update') {
+          return { ok: true, status: 200, json: async () => ({ value: { currentVersion: '0.6.0', latestVersion: '0.6.0', hasUpdate: false } }) };
+        }
+        if (op === 'plugin-rollback') {
+          return { ok: true, status: 200, json: async () => ({ value: {
+            state: 'fallback_manual',
+            direction: 'rollback',
+            fromVersion: '0.6.0',
+            toVersion: '0.5.2',
+            localTgzPath: path,
+            message: '无法自动回退，请手动安装。'
+          } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ value: {} }) };
+      },
+      navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } }
+    });
+    const props = {};
+    r.mount(PluginInfoDrawer, props);
+    await r.flushEffects();
+    await r.settle();
+    let tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.onClick();
+    tree = r.render(PluginInfoDrawer, props);
+    r.find(tree, n => n.props?.onClick && r.textOf(n) === '回退到 v0.5.2')[0].props.onClick();
+    await r.settle();
+    tree = r.render(PluginInfoDrawer, props);
+    const text = r.textOf(tree);
+    assert.ok(text.includes('无法自动回退，请手动安装。'));
+    assert.ok(text.includes(path));
+    assert.ok(text.includes('完成回退安装'));
+    await r.find(tree, n => n.props?.onClick && r.textOf(n) === '一键复制路径')[0].props.onClick();
+    assert.deepEqual(copied, [path]);
+    assert.equal(r.find(tree, n => n.props?.onClick && r.textOf(n) === '检查更新')[0].props.disabled, false);
+    assert.equal(r.find(tree, n => n.props?.['aria-label'] === '回退到 v0.5.2')[0].props.disabled, false);
+  }
 });
 
 test('SchoolAccountDialog and PluginInfoDrawer surface reportable faults', async () => {

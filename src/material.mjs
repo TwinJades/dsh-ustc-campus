@@ -1,3 +1,5 @@
+import { tourStyles } from './client/tour-styles.mjs';
+import { settingsStyles } from './client/settings-styles.mjs';
 import { agendaStyles } from './client/agenda-style.mjs';
 import { feedStyles } from './client/feed-style.mjs';
 
@@ -3183,6 +3185,8 @@ ${coursePalette.map((_, slot) => `
 
 ${agendaStyles}
 ${feedStyles}
+${settingsStyles}
+${tourStyles}
 `;
 
 let cachedStyleEl = null;

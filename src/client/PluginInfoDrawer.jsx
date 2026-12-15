@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl } from './api.mjs';
+import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl, shClock, shIsoDate } from './api.mjs';
 import { CopyIcon, GitHubIcon, InfoIcon, QQIcon, RefreshIcon } from './icons.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import { MdBadge, MdButton, MdDialog, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
@@ -7,6 +7,19 @@ import { MdBadge, MdButton, MdDialog, MdIconButton, MdStatusBanner, SafeLink } f
 const POLL_INTERVAL_MS = 1500;
 const POLL_TIMEOUT_MS = 20_000;
 const QQ_GROUP_NUMBER = '1139146562';
+
+function isRollbackJob(job) {
+  return job?.direction === 'rollback';
+}
+
+function formatInstalledAt(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '安装时间未知';
+  try {
+    return `安装于 ${shIsoDate(ms)} ${shClock(ms)}`;
+  } catch {
+    return '安装时间未知';
+  }
+}
 
 function isDisconnectError(err) {
   const msg = String(err?.message ?? '');
@@ -16,7 +29,7 @@ function isDisconnectError(err) {
   );
 }
 
-export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
+export function PluginInfoDrawer({ onShowSnackbar, onReportFault, tourStep, tourTargetRef }) {
   const drawerId = useId();
   const triggerRef = useRef(null);
   const drawerRef = useRef(null);
@@ -33,6 +46,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [errorFault, setErrorFault] = useState(null);
   const [qqOpen, setQqOpen] = useState(false);
+  const [rollbackTarget, setRollbackTarget] = useState(null);
 
   const syncPosition = useCallback(() => {
     const el = drawerRef.current;
@@ -42,6 +56,30 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
     el.style.setProperty('--uc-info-x', `${Math.round(rect.right)}px`);
     el.style.setProperty('--uc-info-y', `${Math.round(rect.bottom + 6)}px`);
   }, []);
+
+  const touring = tourStep === 2;
+  useEffect(() => {
+    const panel = drawerRef.current;
+    if (!touring || !panel) return;
+    syncPosition();
+    const owned = !panel.matches(':popover-open');
+    if (owned) panel.showPopover();
+    panel.scrollTop = 0;
+    return () => { if (owned && panel.matches(':popover-open')) panel.hidePopover(); };
+  }, [touring, syncPosition]);
+
+  // showModal closes an auto popover. Keep the result and manual path visible.
+  const closeRollback = () => {
+    setRollbackTarget(null);
+    if (!drawerRef.current) return;
+    requestAnimationFrame(() => {
+      const drawer = drawerRef.current;
+      if (drawer?.isConnected && !drawer.matches(':popover-open')) {
+        syncPosition();
+        drawer.showPopover();
+      }
+    });
+  };
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current) {
@@ -95,16 +133,21 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
     };
   }, [syncPosition]);
 
-  const scheduleHotReload = useCallback((versionLabel) => {
+  const scheduleHotReload = useCallback((versionLabel, direction = 'update') => {
     setTimeout(() => {
       if (!mountedRef.current) return;
-      onShowSnackbar?.({ message: `已更新至 v${versionLabel}，正在刷新界面…` });
+      onShowSnackbar?.({
+        message: direction === 'rollback'
+          ? `已还原至 v${versionLabel}，正在刷新界面…`
+          : `已更新至 v${versionLabel}，正在刷新界面…`
+      });
       window.location?.reload?.();
     }, 1000);
   }, [onShowSnackbar]);
 
-  const pollUntilSettled = useCallback((targetVersion, startedAt = Date.now()) => {
+  const pollUntilSettled = useCallback((targetVersion, startedAt = Date.now(), direction = 'update') => {
     stopPolling();
+    const rollback = direction === 'rollback';
     const tick = async () => {
       if (!mountedRef.current) return;
       try {
@@ -112,18 +155,23 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
         if (!mountedRef.current) return;
         setInfo(nextInfo);
         if (nextInfo?.latestCheck) setCheck(nextInfo.latestCheck);
-        const nextJob = nextInfo?.updateJob?.toVersion === targetVersion ? nextInfo.updateJob : null;
+        const rawJob = nextInfo?.updateJob?.toVersion === targetVersion ? nextInfo.updateJob : null;
+        const nextJob = rawJob ? { ...rawJob, direction: rawJob.direction ?? direction } : null;
         if (nextJob) setJob(nextJob);
 
         if (nextJob?.state === 'updated_hot' || (targetVersion && nextInfo?.version === targetVersion)) {
+          const settledVersion = targetVersion ?? nextInfo?.version ?? '';
           setApplying(false);
           setJob((prev) => ({
             ...(prev ?? {}),
+            direction: rollback ? 'rollback' : (prev?.direction ?? 'update'),
             state: 'updated_hot',
-            toVersion: targetVersion ?? nextInfo?.version ?? prev?.toVersion ?? null,
-            message: `已更新至 v${targetVersion ?? nextInfo?.version}，正在刷新界面…`
+            toVersion: settledVersion || prev?.toVersion || null,
+            message: rollback
+              ? `已还原至 v${settledVersion}，正在刷新界面…`
+              : `已更新至 v${settledVersion}，正在刷新界面…`
           }));
-          scheduleHotReload(targetVersion ?? nextInfo?.version ?? '');
+          scheduleHotReload(settledVersion, direction);
           return;
         }
         if (nextJob && nextJob.state !== 'replacing') {
@@ -179,38 +227,51 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
     }
   };
 
-  const handleApplyUpdate = async () => {
-    const targetVersion = check?.latestVersion;
+  const handleApplyUpdate = async (direction = 'update', explicitTarget = null) => {
+    const rollback = direction === 'rollback';
+    const targetVersion = rollback ? explicitTarget : check?.latestVersion;
+    if (rollback && !targetVersion) return;
+    if (rollback) closeRollback();
     setApplying(true);
     setErrorMsg('');
     setErrorFault(null);
     setJob({
       state: 'replacing',
+      direction: rollback ? 'rollback' : 'update',
       fromVersion: info?.version ?? check?.currentVersion ?? '',
       toVersion: targetVersion ?? null,
       localTgzPath: null,
-      message: '正在下载并替换插件，请勿关闭应用…',
+      message: rollback
+        ? `正在还原至 v${targetVersion}，请勿关闭应用…`
+        : '正在下载并替换插件，请勿关闭应用…',
       copyHint: null,
       restartRequired: false
     });
     try {
-      const result = await campusApi('plugin-apply-update', targetVersion ? { targetVersion } : {});
+      const result = await campusApi(
+        rollback ? 'plugin-rollback' : 'plugin-apply-update',
+        targetVersion ? { targetVersion } : {}
+      );
       if (!mountedRef.current) return;
-      setJob(result);
-      if (result?.state === 'replacing') {
-        pollUntilSettled(targetVersion ?? result.toVersion);
+      const nextResult = rollback
+        ? { ...result, direction: result?.direction ?? 'rollback' }
+        : result;
+      setJob(nextResult);
+      if (nextResult?.state === 'replacing') {
+        pollUntilSettled(targetVersion ?? nextResult.toVersion, Date.now(), rollback ? 'rollback' : 'update');
         return;
       }
       setApplying(false);
-      if (result?.state === 'updated_hot') {
-        scheduleHotReload(result.toVersion ?? targetVersion ?? '');
+      if (nextResult?.state === 'updated_hot') {
+        scheduleHotReload(nextResult.toVersion ?? targetVersion ?? '', rollback ? 'rollback' : 'update');
       }
     } catch (err) {
       if (!mountedRef.current) return;
       if (isDisconnectError(err)) {
-        pollUntilSettled(targetVersion);
+        pollUntilSettled(targetVersion, Date.now(), rollback ? 'rollback' : 'update');
       } else {
         setApplying(false);
+        setJob((prev) => (prev?.state === 'replacing' ? null : prev));
         setErrorMsg(err.message);
         setErrorFault(faultOf(err));
       }
@@ -232,6 +293,14 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
   const hasUpdate = Boolean(check?.hasUpdate && check?.latestVersion);
   const checkFault = faultOf(check);
   const jobFault = faultOf(job);
+  const showHistory = Boolean(
+    info
+    && info.selfUpdate !== false
+    && (Array.isArray(info.history) || info.historyError)
+  );
+  const historyEntries = Array.isArray(info?.history)
+    ? info.history.filter((entry) => typeof entry?.version === 'string' && entry.version && entry.version !== versionText)
+    : [];
 
   return (
     <div className="uc-info-trigger-wrap">
@@ -248,7 +317,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
       <div
         id={drawerId}
         ref={drawerRef}
-        popover="auto"
+        popover={touring ? 'manual' : 'auto'}
         className="uc-info-drawer"
         role="region"
         aria-label="插件信息与更新"
@@ -260,7 +329,7 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
               {versionText ? `当前版本 v${versionText}` : '正在读取版本信息…'}
             </div>
           </div>
-          <div className="uc-account-row">
+          <div className="uc-account-row" ref={tourTargetRef}>
             <MdIconButton label="查看 QQ 群号" aria-haspopup="dialog" onClick={() => setQqOpen(true)}>
               <QQIcon />
             </MdIconButton>
@@ -340,12 +409,16 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
             ) : null}
             {job.state === 'updated_hot' ? (
               <MdStatusBanner tone="success">
-                {`已更新至 v${job.toVersion ?? ''}，正在刷新界面…`}
+                {isRollbackJob(job)
+                  ? `已还原至 v${job.toVersion ?? ''}，正在刷新界面…`
+                  : `已更新至 v${job.toVersion ?? ''}，正在刷新界面…`}
               </MdStatusBanner>
             ) : null}
             {job.state === 'restart_required' ? (
               <MdStatusBanner tone="success">
-                {`新版 v${job.toVersion ?? ''} 已自动安装完成，重启 DSH 后生效`}
+                {isRollbackJob(job)
+                  ? `旧版 v${job.toVersion ?? ''} 已自动安装完成，重启 DSH 后生效`
+                  : `新版 v${job.toVersion ?? ''} 已自动安装完成，重启 DSH 后生效`}
               </MdStatusBanner>
             ) : null}
             {job.state === 'fallback_manual' ? (
@@ -372,7 +445,9 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
                   </>
                 ) : null}
                 <span className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
-                  请在 DSH 插件管理页粘贴该 `.tgz` 路径完成安装。
+                  {isRollbackJob(job)
+                    ? '请在 DSH 插件管理页粘贴该 `.tgz` 路径完成回退安装。'
+                    : '请在 DSH 插件管理页粘贴该 `.tgz` 路径完成安装。'}
                 </span>
               </div>
             ) : null}
@@ -385,6 +460,67 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
               </MdStatusBanner>
             ) : null}
           </div>
+        ) : null}
+
+        {showHistory ? (
+          <details className="uc-update-history">
+            <summary
+              className="uc-muted"
+              style={{
+                cursor: 'pointer',
+                fontSize: 'var(--md-sys-typescale-body-small-size)',
+                fontWeight: 500
+              }}
+            >
+              历史版本
+            </summary>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+              {info.historyError ? (
+                <MdStatusBanner tone="warning">
+                  {`历史版本不可用：${info.historyError}`}
+                </MdStatusBanner>
+              ) : historyEntries.length === 0 ? (
+                <span className="uc-muted" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+                  暂无可回退的历史版本
+                </span>
+              ) : historyEntries.map((entry, index) => {
+                const busy = applying || checking;
+                return (
+                  <div
+                    key={`${entry.version}-${index}`}
+                    className="uc-account-row uc-account-row--spread"
+                    style={{ gap: 8 }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                      <div className="uc-account-row" style={{ gap: 6, alignItems: 'center' }}>
+                        <span className="uc-tabular">{`v${entry.version}`}</span>
+                        {/-/.test(entry.version) ? <MdBadge tone="neutral">Beta</MdBadge> : null}
+                      </div>
+                      <span
+                        className="uc-muted uc-tabular"
+                        style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}
+                      >
+                        {formatInstalledAt(entry.installedAt)}
+                      </span>
+                    </div>
+                    <MdButton
+                      variant="outlined"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`回退到 v${entry.version}`}
+                      onClick={() => {
+                        setErrorMsg('');
+                        setErrorFault(null);
+                        setRollbackTarget(entry.version);
+                      }}
+                    >
+                      回退
+                    </MdButton>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
         ) : null}
 
         {info?.selfUpdate === false ? <span className="uc-muted">此版本由宿主统一更新。</span> : info ? (
@@ -427,6 +563,41 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault }) {
       >
         <p className="uc-tabular" style={{ margin: 0 }}>群号：<strong>{QQ_GROUP_NUMBER}</strong></p>
       </MdDialog>
+      {rollbackTarget ? (
+        <MdDialog
+          open
+          onClose={() => { if (!applying) closeRollback(); }}
+          closedBy={applying ? 'none' : 'any'}
+          size="sm"
+          title="回退插件版本？"
+          footer={(
+            <>
+              <MdButton
+                buttonRef={(button) => button?.setAttribute('autofocus', '')}
+                variant="text"
+                disabled={applying}
+                onClick={closeRollback}
+              >
+                取消
+              </MdButton>
+              <MdButton
+                variant="filled"
+                disabled={applying || checking}
+                onClick={() => void handleApplyUpdate('rollback', rollbackTarget)}
+              >
+                {`回退到 v${rollbackTarget}`}
+              </MdButton>
+            </>
+          )}
+        >
+          <p className="uc-tabular" style={{ margin: 0 }}>
+            当前版本 <strong>{`v${versionText ?? '…'}`}</strong> → 目标版本 <strong>{`v${rollbackTarget}`}</strong>
+          </p>
+          <p className="uc-muted" style={{ margin: 0 }}>
+            仅替换插件，不还原个人数据，旧版可能没有回退入口。
+          </p>
+        </MdDialog>
+      ) : null}
     </div>
   );
 }

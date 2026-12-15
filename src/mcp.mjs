@@ -45,6 +45,7 @@ import {
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
+import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, BLACKBOARD_LOGIN_LINK, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
@@ -287,7 +288,7 @@ function errorResult(message) {
 
 // Only explicit operational failures are reportable. Tool validation, auth,
 // an empty result and an offline fallback with usable data stay ordinary results.
-function reportOffer(tool, code, fault = null) {
+function resolveReportOffer(tool, code, fault = null) {
   const resolved = sanitizeFault(fault)
     ?? (code === 'timeout'
       ? makeFault('timeout', 'ipc_timeout')
@@ -299,6 +300,26 @@ function reportOffer(tool, code, fault = null) {
   return buildReportOffer(tool, resolved);
 }
 
+// Notify the host of a reportable fault without blocking or changing the tool
+// result. The host is the only publisher; failures of this notification are
+// swallowed and never trigger another notification.
+function notifyReportOffer(offer) {
+  if (!offer || process.env.CAMPUS_MCP_FEEDBACK !== '1') return offer;
+  const tool = offer?.args?.tool;
+  const kind = offer?.args?.kind;
+  if (!isReportableTool(tool) || !isReportableKind(kind)) return offer;
+  try {
+    void requestHost('feedback-fault', { tool, kind }).catch(() => {});
+  } catch {
+    /* the original result must not change because feedback failed */
+  }
+  return offer;
+}
+
+function reportOffer(tool, code, fault = null) {
+  return notifyReportOffer(resolveReportOffer(tool, code, fault));
+}
+
 function operationalError(message, tool, code, fault = null) {
   const offer = reportOffer(tool, code, fault);
   return offer ? { ...errorResult(message), content: [{ type: 'text', text: message }, { type: 'text', text: JSON.stringify({ report: offer }) }] }
@@ -307,7 +328,7 @@ function operationalError(message, tool, code, fault = null) {
 
 function withReport(result, tool, code = null) {
   const fault = classifyResultFault(result);
-  const offer = fault ? buildReportOffer(tool, fault) : (fault === null && result?.fault ? null : reportOffer(tool, code));
+  const offer = fault ? notifyReportOffer(buildReportOffer(tool, fault)) : (fault === null && result?.fault ? null : reportOffer(tool, code));
   if (result && typeof result === 'object' && 'fault' in result) {
     const clean = { ...result };
     delete clean.fault;
@@ -924,7 +945,7 @@ function registerTools(server) {
       const status = safeStatus(reply.ok ? reply.value : { status: 'unavailable', fault: reply.fault });
       const clean = 'fault' in status ? (({ fault: _f, ...rest }) => rest)(status) : status;
       const offer = reply.ok
-        ? (status.fault ? buildReportOffer('school_timetable_status', status.fault) : (status.status === 'error' ? reportOffer('school_timetable_status', 'failed') : null))
+        ? (status.fault ? notifyReportOffer(buildReportOffer('school_timetable_status', status.fault)) : (status.status === 'error' ? reportOffer('school_timetable_status', 'failed') : null))
         : reportOffer('school_timetable_status', reply.code, reply.fault);
       return textResult(offer ? { ...clean, report: offer } : clean);
     }
@@ -1233,7 +1254,7 @@ function registerTools(server) {
               offset: Math.trunc(offset), pageSize: Math.trunc(limit)
             });
           const value = reply.ok ? reply.value : null;
-          if (!reply.ok && reportOffer('campus_public_search', reply.code, reply.fault)) {
+          if (!reply.ok && resolveReportOffer('campus_public_search', reply.code, reply.fault)) {
             return operationalError('NotifAI 暂时无法查询，请稍后重试。', 'campus_public_search', reply.code, reply.fault);
           }
           if (noticeId !== undefined) {

@@ -1,12 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   classifyBrowserLaunchError,
-  installManagedChromium,
-  LaunchError,
-  launchBrowser,
-  SCHOOL_BROWSERS_DIR
+  createSchoolBrowserRuntime,
+  LaunchError
 } from './school-browser.mjs';
 import {
   BB_AUTH_ORIGINS, BB_GATEWAY_PATH, BB_ORIGIN, BB_RECOVERY_TIMEOUT_MS,
@@ -149,12 +147,13 @@ function normalizeStored(raw) {
   const connectedAt = Number.isFinite(raw.connectedAt) ? raw.connectedAt : null;
   const scheduleAvailable = typeof raw.scheduleAvailable === 'boolean' ? raw.scheduleAvailable : null;
   const credentialPause = raw.credentialPause === true;
+  const cleanupPending = raw.cleanupPending === true;
   const autoFor = Number.isFinite(raw.autoFor) ? raw.autoFor : null;
   const accountKey = typeof raw.accountKey === 'string' && /^[a-f0-9]{64}$/.test(raw.accountKey) ? raw.accountKey : null;
   if (state === 'connected' && count === null) {
     return {
       state: 'unavailable', count: null, scheduleAvailable: null, checkedAt, connectedAt,
-      reason: 'incomplete', credentialPause, autoFor
+      reason: 'incomplete', credentialPause, cleanupPending, autoFor
     };
   }
   return {
@@ -165,6 +164,7 @@ function normalizeStored(raw) {
     connectedAt,
     reason,
     credentialPause,
+    cleanupPending,
     accountKey,
     autoFor
   };
@@ -187,21 +187,6 @@ function usableVault(vault) {
   }
   return vault;
 }
-
-const defaultLauncher = (browsersDir) => (dir, options) => launchBrowser(options, dir, browsersDir);
-
-async function launchBlackboardWindow(browsersDir) {
-  const browser = await launchBrowser({ headless: false, timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
-    args: ['--no-first-run', '--no-default-browser-check'] }, null, browsersDir);
-  try {
-    const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
-    return { context, close: () => browser.close() };
-  } catch (error) {
-    await browser.close();
-    throw error;
-  }
-}
-
 
 async function locatorCount(locator) {
   try {
@@ -424,7 +409,7 @@ export function createSchool({
   launcher = null,
   now = Date.now,
   blackboardLauncher = null,
-  browserInstaller = installManagedChromium,
+  browserInstaller = null,
   loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -432,6 +417,7 @@ export function createSchool({
   launchRetryDelays = [500, 1000, 1500],
   vault = null,
   invalidateAccountData = () => {},
+  observeCheck = () => {},
   onAccountVerified = () => {}
 } = {}) {
   if (typeof dir !== 'string' || !dir) throw new TypeError('dir must be a non-empty string');
@@ -439,16 +425,13 @@ export function createSchool({
   if (blackboardLauncher != null && typeof blackboardLauncher !== 'function') {
     throw new TypeError('blackboardLauncher must be a function');
   }
-  if (typeof browserInstaller !== 'function') throw new TypeError('browserInstaller must be a function');
+  if (browserInstaller != null && typeof browserInstaller !== 'function') {
+    throw new TypeError('browserInstaller must be a function');
+  }
   if (vault != null && !usableVault(vault)) {
     throw new TypeError('vault must provide read, save, remove and exists');
   }
 
-  const profileDir = join(dir, SCHOOL_PROFILE_DIR);
-  // A browser downloaded for this plugin never shares a machine-wide directory.
-  const browsersDir = join(dir, SCHOOL_BROWSERS_DIR);
-  const openSchoolBrowser = launcher ?? defaultLauncher(browsersDir);
-  const openBlackboardWindow = blackboardLauncher ?? (() => launchBlackboardWindow(browsersDir));
   const statusPath = join(dir, SCHOOL_STATUS_FILE);
   const courseKeyPath = join(dir, 'course-color-key');
   let courseKeySeed;
@@ -464,6 +447,7 @@ export function createSchool({
   const { agendaView, sliceAgenda } = reader;
 
   mkdirSync(dir, { recursive: true });
+  const runtime = createSchoolBrowserRuntime({ dir, launcher, blackboardLauncher, browserInstaller });
   let record = loadRecord();
   let closed = false;
   let activeLogin = null;
@@ -487,6 +471,7 @@ export function createSchool({
   let manualBlackboard = null;
   let loginStartingManual = false;
   let launching = 0;
+  let installing = null;
   let queuedReads = 0;
   let replacing = false;
   let closing = null;
@@ -542,7 +527,7 @@ export function createSchool({
     } catch (error) {
       return error && error.code === 'ENOENT' ? null : {
         state: 'unknown', count: null, scheduleAvailable: null, checkedAt: null,
-        connectedAt: null, reason: null, credentialPause: false, autoFor: null
+        connectedAt: null, reason: null, credentialPause: false, cleanupPending: false, autoFor: null
       };
     }
     return normalizeStored(raw);
@@ -593,6 +578,7 @@ export function createSchool({
       message: messageFor(state, reason, { vault: vaultAvailable() }),
       checkedAt: iso(checkedAt),
       reason,
+      canInstallBrowser: runtime.canInstall(reason),
       ...(fault ? { fault } : {})
     };
   }
@@ -620,10 +606,17 @@ export function createSchool({
       accountKey: state === 'signed_out' ? null : accountKey,
       reason,
       credentialPause: record?.credentialPause === true,
+      cleanupPending: state === 'connected' ? false : record?.cleanupPending === true,
       autoFor: state === 'connected' ? null : record?.autoFor ?? null
     };
     persist();
     return viewRecord();
+  }
+
+  /** Automatic recovery may only accept the account this profile already owns. */
+  function acceptsOwner(result) {
+    const expected = record?.accountKey;
+    return !expected || result?.accountKey === expected;
   }
 
   function saveConnected(result) {
@@ -637,7 +630,11 @@ export function createSchool({
       scheduleAvailable: result.scheduleAvailable === true,
       accountKey: result.accountKey
     });
-    if (saved.state === 'connected') onAccountVerified(result.accountKey);
+    if (saved.state === 'connected') {
+      onAccountVerified(result.accountKey);
+      observed('login', 'pass', activeLogin?.context ?? live?.context);
+      if (activeLogin?.reason === 'mfa') observed('mfa', 'pass', activeLogin.context);
+    }
     return saved;
   }
 
@@ -649,7 +646,7 @@ export function createSchool({
     return save({ state: priorConnected ? 'expired' : 'signed_out', reason });
   }
 
-  function saveLoggedOut() {
+  function saveLoggedOut(cookiesCleared = true) {
     if (closed) return view('unavailable', { reason: 'closed' });
     record = {
       state: 'signed_out',
@@ -659,6 +656,7 @@ export function createSchool({
       connectedAt: null,
       reason: 'logout',
       credentialPause: true,
+      cleanupPending: cookiesCleared === false,
       autoFor: null
     };
     persist();
@@ -700,6 +698,7 @@ export function createSchool({
       || startingContext
       || verifyContext
       || record?.state === 'connected'
+      || record?.cleanupPending === true
     );
   }
 
@@ -716,14 +715,14 @@ export function createSchool({
   function emptySignedOutRecord() {
     return {
       state: 'signed_out', count: null, scheduleAvailable: null, checkedAt: now(),
-      connectedAt: null, reason: null, credentialPause: false, autoFor: null
+      connectedAt: null, reason: null, credentialPause: false, cleanupPending: false, autoFor: null
     };
   }
 
   /** Boolean-only summary: never expose the stored account or password. */
   async function credentialStatus() {
     if (!credentialsVault || !vaultAvailable()) {
-      return { saved: false, available: false, enabled: false, requiresLogout: false };
+      return { saved: false, available: false, enabled: false, requiresLogout: saveRequiresLogout() };
     }
     let saved = false;
     try {
@@ -784,8 +783,8 @@ export function createSchool({
       const cleared = await clearDedicatedCookies();
       if (!cleared || saveRequiresLogout()) {
         record = record
-          ? { ...record, credentialPause: true, autoFor: null }
-          : { ...emptySignedOutRecord(), credentialPause: true };
+          ? { ...record, credentialPause: true, autoFor: null, ...(cleared ? {} : { cleanupPending: true }) }
+          : { ...emptySignedOutRecord(), credentialPause: true, ...(cleared ? {} : { cleanupPending: true }) };
         persist();
         return {
           saved: false, available: true, enabled: false,
@@ -798,8 +797,10 @@ export function createSchool({
 
     try {
       await credentialsVault.save(credentials);
+      observed('vault', 'pass');
     } catch (error) {
       const invalid = error?.code === 'invalid-input';
+      if (!invalid) observed('vault', 'fail');
       return { saved: false, available: invalid, enabled: false, requiresLogout: saveRequiresLogout(),
         reason: invalid ? 'invalid_input' : 'vault_unavailable' };
     }
@@ -842,7 +843,7 @@ export function createSchool({
   function maybeAutoReconnect() {
     if (closed || loggingOut || changingAccount || activeLogin || loginStarting || verifying || autoStarting) return null;
     if (!credentialsVault || !vaultAvailable()) return null;
-    if (!record || record.state !== 'expired' || record.credentialPause === true) return null;
+    if (!record || record.state !== 'expired' || record.credentialPause === true || record.cleanupPending === true) return null;
     if (!Number.isFinite(record.connectedAt) || record.autoFor === record.connectedAt) return null;
     const epoch = record.connectedAt;
     record = { ...record, autoFor: epoch };
@@ -860,29 +861,27 @@ export function createSchool({
     return autoTask;
   }
 
-  async function launch(headless = true, { allowDuringLogout = false } = {}) {
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  async function launch(headless = true, { previousContext = null } = {}) {
     const launchOptions = {
       headless,
       timeout: DEFAULT_LAUNCH_TIMEOUT_MS,
-      locale: 'zh-CN',
-      timezoneId: 'Asia/Shanghai',
-      viewport: { width: 1100, height: 780 },
-      args: ['--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble']
+      ...(previousContext ? { previousContext } : {})
     };
     for (let attempt = 0; ; attempt += 1) {
-      if (closed || replacing || (loggingOut && !allowDuringLogout)) throw new LaunchError('closed');
+      if (closed || replacing || loggingOut) throw new LaunchError('closed');
       let context;
       launching += 1;
       try {
-        context = await openSchoolBrowser(profileDir, launchOptions);
+        context = await runtime.open(launchOptions);
+        observed('browser', 'pass', context);
       } catch (error) {
         if (error?.reason === 'network') throw new LaunchError('network');
         const reason = classifyBrowserLaunchError(error);
-        if (reason === 'browser_profile_locked' && attempt < launchRetryDelays.length && !closed && !replacing && (!loggingOut || allowDuringLogout)) {
+        if (reason === 'browser_profile_locked' && attempt < launchRetryDelays.length && !closed && !replacing && !loggingOut) {
           await sleep(launchRetryDelays[attempt]);
           continue;
         }
+        if (reason === 'browser_launch_failed' || reason === 'browser_module_failed') observed('browser', 'fail');
         throw new LaunchError(reason);
       } finally {
         launching -= 1;
@@ -903,7 +902,7 @@ export function createSchool({
     const cookies = (await context.cookies?.() ?? []).filter(cookie => officialHost(cookie.domain.replace(/^\./, '')));
     await context.close();
     if (closed || loggingOut) return null;
-    const next = await launch(headless);
+    const next = await launch(headless, { previousContext: context });
     try {
       if (closed || loggingOut) {
         await closeQuietly(next);
@@ -955,6 +954,16 @@ export function createSchool({
       live.casReady = true;
       live.casRefreshedAt = now();
     }
+  }
+
+  function observed(check, outcome, context) {
+    if (closed || (loggingOut && check !== 'logout')) return;
+    try { observeCheck(check, outcome, context ? runtime.browserInfo(context) : undefined); }
+    catch { /* local observations cannot change authentication */ }
+  }
+
+  function rememberVerified(context) {
+    try { runtime.rememberVerified(context); } catch { /* browser choice is best effort */ }
   }
 
   async function ensureCasSession(liveRef, { force = false } = {}) {
@@ -1196,7 +1205,7 @@ export function createSchool({
     session.task = (async () => {
       let result = 'expired';
       try {
-        session.browser = await openBlackboardWindow();
+        session.browser = await runtime.openBlackboard({ timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
         if (!active()) return;
         const { context } = session.browser;
         session.page = await blackboardPage(context, requestMs);
@@ -1242,19 +1251,39 @@ export function createSchool({
   }
 
   async function showChallenge(session, url) {
-    const next = await switchMode(session.context, false);
+    let next;
+    try {
+      next = await switchMode(session.context, false);
+    } catch (error) {
+      if (!closed && !loggingOut && !session.stopped) {
+        const reason = launchFailureReason(error);
+        if (reason === 'window_closed') saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
+        else saveUnavailable(reason === 'closed' ? 'browser' : reason);
+      }
+      return;
+    }
     if (!next) return;
     session.context = next;
     if (session.stopped) return;
-    session.page = await pickPage(next);
-    await session.page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: requestMs });
+    try {
+      session.page = await pickPage(next);
+      await session.page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: requestMs });
+    } catch (error) {
+      if (!closed && !loggingOut && !session.stopped) {
+        const reason = launchFailureReason(error);
+        if (reason === 'window_closed') saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
+        else if (error instanceof LaunchError) saveUnavailable(reason === 'closed' ? 'browser' : reason);
+        else saveUnavailable('network');
+      }
+      return;
+    }
     session.reason = 'mfa';
     await runLogin(session);
   }
 
   function beginCasMfa(liveRef, url) {
     if (activeLogin || closed || loggingOut || live !== liveRef) return;
-    const session = { context: liveRef.context, reason: 'auto', stopped: false };
+    const session = { context: liveRef.context, reason: 'auto', stopped: false, automatic: true };
     activeLogin = session;
     // Do not wait for readers inside their CAS refresh. Drain them before
     // reopening the persistent profile, and block new readers meanwhile.
@@ -1297,15 +1326,24 @@ export function createSchool({
           const inspected = await serialized(() => reader.inspect(session.context, { priorConnected: Boolean(record?.connectedAt) }));
           if (inspected.kind === 'connected') {
             if (closed || loggingOut || session.stopped) return;
+            if (session.automatic && !acceptsOwner(inspected)) {
+              saveNotConnected(Boolean(record?.connectedAt));
+              return;
+            }
             try {
               session.context = await switchMode(session.context, true);
-            } catch {
-              saveUnavailable('browser');
+            } catch (error) {
+              if (!closed && !loggingOut && !session.stopped) {
+                const reason = launchFailureReason(error);
+                if (reason === 'window_closed') saveNotConnected(Boolean(record?.connectedAt), 'window_closed');
+                else saveUnavailable(reason === 'closed' ? 'browser' : reason);
+              }
               return;
             }
             if (closed || loggingOut || session.stopped || !session.context) return;
             retainSession(session);
-            saveConnected(inspected);
+            const saved = saveConnected(inspected);
+            if (saved.state === 'connected') rememberVerified(session.context);
             return;
           }
           if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
@@ -1408,8 +1446,15 @@ export function createSchool({
           if (closed || loggingOut || record?.credentialPause === true) return;
           if (inspected.kind === 'connected') {
             if (closed || loggingOut || session.stopped) return;
+            if (!acceptsOwner(inspected)) {
+              saveNotConnected(Boolean(record?.connectedAt));
+              return;
+            }
             const saved = saveConnected(inspected);
-            if (saved.state === 'connected') retainSession(session);
+            if (saved.state === 'connected') {
+              retainSession(session);
+              rememberVerified(session.context);
+            }
             return;
           }
           if (inspected.kind === 'expired' || inspected.kind === 'signed_out') {
@@ -1471,6 +1516,7 @@ export function createSchool({
   async function startLogin(credentials = null) {
     if (closed) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
+    if (record?.cleanupPending === true) return view('signed_out', { reason: 'logout' });
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (live && credentials) return summary();
     if (verifying) {
@@ -1526,6 +1572,7 @@ export function createSchool({
         page,
         stopped: false,
         followedUnified: false,
+        automatic: Boolean(credentials),
         reason: credentials ? 'auto' : 'auth'
       };
       activeLogin = session;
@@ -1547,6 +1594,7 @@ export function createSchool({
   async function login({manual = false} = {}) {
     if (closed || replacing) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
+    if (record?.cleanupPending === true) return view('signed_out', { reason: 'logout' });
     if (manualBlackboard && manual) await stopBlackboardLogin();
     if (activeLogin) {
       const session = activeLogin;
@@ -1581,6 +1629,7 @@ export function createSchool({
   async function summary() {
     if (closed || replacing) return view('unavailable', { reason: 'closed' });
     if (loggingOut || changingAccount) return view('signed_out', { reason: 'logout' });
+    if (record?.cleanupPending === true) return status();
     if (activeLogin || loginStarting || autoStarting) return status();
     if (verifying) return verifying;
 
@@ -1590,7 +1639,15 @@ export function createSchool({
       if (live) {
         const result = await reader.inspect(live.context, { priorConnected: true });
         if (closed || loggingOut) return status();
-        if (result.kind === 'connected') { saveConnected(result); return status(); }
+        if (result.kind === 'connected') {
+          if (!acceptsOwner(result)) {
+            await dropLive();
+            return saveNotConnected(Boolean(record?.connectedAt));
+          }
+          const saved = saveConnected(result);
+          if (saved.state === 'connected') rememberVerified(live.context);
+          return status();
+        }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
           await dropLive();
           const saved = saveNotConnected(result.kind === 'expired');
@@ -1602,6 +1659,7 @@ export function createSchool({
 
       let context;
       try {
+        const resuming = Boolean(record?.connectedAt) && runtime.hasProfile();
         context = await launch();
         verifyContext = context;
         if (closed) return view('unavailable', { reason: 'closed' });
@@ -1609,10 +1667,16 @@ export function createSchool({
         if (closed) return view('unavailable', { reason: 'closed' });
         if (loggingOut) return view('signed_out', { reason: 'logout' });
         if (result.kind === 'connected') {
-          retainContext(context);
+          if (!acceptsOwner(result)) return saveNotConnected(Boolean(record?.connectedAt));
+          const retained = context;
+          retainContext(retained);
           verifyContext = null;
           const saved = saveConnected(result);
           context = null;
+          if (saved.state === 'connected') {
+            rememberVerified(retained);
+            if (resuming) observed('resume', 'pass', retained);
+          }
           return saved;
         }
         if (result.kind === 'expired' || result.kind === 'signed_out') {
@@ -1655,6 +1719,7 @@ export function createSchool({
     const readyState = () => {
       if (closed || replacing) return { state: 'unavailable', reason: 'closed' };
       if (loggingOut || changingAccount) return { state: 'signed_out', reason: 'logout' };
+      if (record?.cleanupPending === true) return { state: 'signed_out', reason: 'logout' };
       if (activeLogin || loginStarting || autoStarting) return { state: 'pending', reason: activeLogin?.reason ?? 'auth' };
     };
     const blocked = readyState();
@@ -1678,14 +1743,22 @@ export function createSchool({
         const result = await reader.readAgenda(context, Boolean(record?.connectedAt));
         if (closed || loggingOut || loginStarting) return readyState();
         if (result.kind === 'ok') {
+          const { accountKey, ...schedule } = result;
+          if (!acceptsOwner({ accountKey })) {
+            if (live?.context === context) await dropLive();
+            const saved = saveNotConnected(Boolean(record?.connectedAt));
+            return { state: saved.state, reason: saved.reason };
+          }
           if (temporary) {
             retainContext(context);
             verifyContext = null;
             temporary = false;
           }
-          const { accountKey, ...schedule } = result;
           if (record?.state !== 'connected' || record.accountKey !== accountKey) {
-            if (schedule.count !== null) saveConnected({ count: schedule.count, scheduleAvailable: true, accountKey });
+            if (schedule.count !== null) {
+              const saved = saveConnected({ count: schedule.count, scheduleAvailable: true, accountKey });
+              if (saved.state === 'connected') rememberVerified(context);
+            }
           }
           return { ...schedule, state: 'ok' };
         }
@@ -1734,40 +1807,18 @@ export function createSchool({
   }
 
   /**
-   * Clear cookies only through this module's dedicated persistent profile.
-   * Playwright is given the isolated profile directory exclusively; no everyday
-   * browser profile path is ever opened, read or modified.
+   * Clear cookies through the runtime for every campus-only profile partition.
+   * The session first releases its live context; the runtime never touches a
+   * live context, and a failure on any existing partition is reported as false
+   * so logout can be retried without claiming the cookies were cleared.
    */
   async function clearDedicatedCookies() {
     if (closed) return false;
-    let cleared = false;
-    if (live) {
-      const active = live.context;
-      try {
-        if (typeof active.clearCookies === 'function') {
-          await active.clearCookies();
-          cleared = true;
-        }
-      } catch {
-        /* retry with a fresh context on the same dedicated profile */
-      }
-      await dropLive();
-      if (cleared) return true;
-    }
-    if (!existsSync(profileDir)) return true;
-    let context;
+    if (live) await dropLive();
     try {
-      context = await launch(true, { allowDuringLogout: true });
-      verifyContext = context;
-      if (closed) return false;
-      if (typeof context.clearCookies !== 'function') return false;
-      await context.clearCookies();
-      return true;
+      return (await runtime.clearProfiles()) === true;
     } catch {
       return false;
-    } finally {
-      if (verifyContext === context) verifyContext = null;
-      if (context) await closeQuietly(context);
     }
   }
 
@@ -1800,7 +1851,8 @@ export function createSchool({
           return { ...view('unavailable', { reason: 'closed' }), cookiesCleared: false, credentialsRemoved };
         }
         const cookiesCleared = await clearDedicatedCookies();
-        const signedOut = saveLoggedOut();
+        observed('logout', cookiesCleared && credentialsRemoved ? 'pass' : 'fail');
+        const signedOut = saveLoggedOut(cookiesCleared);
         if (cacheError) throw cacheError;
         return { ...signedOut, cookiesCleared, credentialsRemoved };
       });
@@ -1826,6 +1878,7 @@ export function createSchool({
       if (activeLogin.reason === 'auth') return '学校网页登录尚未完成';
       return '学校正在静默登录';
     }
+    if (installing) return '学校浏览器正在安装';
     if (verifying || loginStarting || autoStarting || autoTask || startingContext || verifyContext) return '学校正在启动浏览器或检查登录状态';
     if (launching || queuedReads || activeReaders || draining) return '学校查询或 Blackboard 操作正在进行';
     return null;
@@ -1879,6 +1932,7 @@ export function createSchool({
     endReplacementWait();
     if (activeLogin) activeLogin.stopped = true;
     closing = (async () => {
+      const runtimeClosing = Promise.resolve(runtime.close()).catch(() => {});
       if (releasing) await Promise.allSettled([releasing]);
       await stopBlackboardLogin();
       await Promise.race([waitForReaders(), sleep(3_000)]);
@@ -1888,6 +1942,7 @@ export function createSchool({
       verifyContext = null;
       live = null;
       await Promise.allSettled(contexts.map((context) => closeQuietly(context)));
+      await runtimeClosing;
     })();
     return closing;
   }
@@ -1898,8 +1953,9 @@ export function createSchool({
     if (activeLogin) return view('pending', { reason: activeLogin.reason ?? 'auth' });
     if (loginStarting) return view('pending', { reason: 'auth' });
     if (autoStarting) return view('pending', { reason: 'auto' });
+    if (record?.cleanupPending === true) return view('signed_out', { reason: 'logout' });
     const base = viewRecord();
-    if (record?.state === 'connected' && !existsSync(profileDir)) {
+    if (record?.state === 'connected' && !runtime.hasProfile()) {
       return view('expired', {
         checkedAt: record.checkedAt,
         reason: 'profile_missing'
@@ -1934,6 +1990,25 @@ export function createSchool({
         .map(task => task.then(() => undefined, () => undefined));
       await Promise.race([...running, sleep(waitMs)]);
     }
+  }
+
+  const requests = new WeakMap();
+  const pages = new WeakMap();
+
+  function withSchoolRequest(operation, options) {
+    return withSchoolContext(context => {
+      if (!requests.has(context)) requests.set(context, Object.freeze({ request: context.request }));
+      return operation(requests.get(context));
+    }, options);
+  }
+
+  function withSchoolPage(operation, options) {
+    return withSchoolContext(context => {
+      if (!pages.has(context)) pages.set(context, Object.freeze({
+        request: context.request, newPage: () => context.newPage()
+      }));
+      return operation(pages.get(context));
+    }, options);
   }
 
   async function withSchoolContext(operation, { refreshCas = true, blackboard = false, recover = false } = {}) {
@@ -2020,7 +2095,18 @@ export function createSchool({
    */
   function installBrowser() {
     if (closed) return Promise.resolve({ ok: false, message: '校园会话已关闭。' });
-    return browserInstaller(browsersDir);
+    if (replacing) return Promise.resolve({ ok: false, message: '学校浏览器正在交给新版，请稍后重试。' });
+    if (installing) return installing;
+    let started;
+    try { started = Promise.resolve(runtime.install()); }
+    catch { return Promise.resolve({ ok: false, message: '浏览器下载失败，请检查网络后重试。' }); }
+    const run = started
+      .catch(() => ({ ok: false, message: '浏览器下载失败，请检查网络后重试。' }))
+      .finally(() => {
+        if (installing === run) installing = null;
+      });
+    installing = run;
+    return run;
   }
 
   return {
@@ -2034,11 +2120,12 @@ export function createSchool({
     semesterAgenda,
     sliceAgenda,
     ownsCachedData,
-    readIdentity: options => withSchoolContext(context => reader.readIdentity(context, Boolean(record?.connectedAt)), options),
+    readIdentity: options => withSchoolRequest(context => reader.readIdentity(context, Boolean(record?.connectedAt)), options),
     feedAccountKey: () => ownsCachedData() ? record?.accountKey ?? null : null,
     isLive: () => Boolean(live && contextUsable(live.context)),
     sessionVersion: () => sessionVersion,
-    withSchoolContext,
+    withSchoolRequest,
+    withSchoolPage,
     saveCredentials,
     forgetCredentials,
     credentialStatus,

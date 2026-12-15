@@ -38,7 +38,7 @@ export function AcademicAccess({ schoolStatus, onOpenSchoolDialog, children }) {
   );
 }
 
-export function AccountStatusPill({ schoolStatus, onClick }) {
+export function AccountStatusPill({ schoolStatus, onClick, buttonRef }) {
   const meta = describeSchoolStatus(schoolStatus);
   let variantClass = '';
   let dotClass = 'uc-status-dot';
@@ -57,6 +57,7 @@ export function AccountStatusPill({ schoolStatus, onClick }) {
   return (
     <button
       type="button"
+      ref={buttonRef}
       className={`uc-account-pill ${variantClass}`.trim()}
       onClick={onClick}
       aria-label={`学号登录：${meta.label}`}
@@ -89,6 +90,7 @@ export function SchoolAccountDialog({
   const [confirmAction, setConfirmAction] = useState(null); // null | 'forget' | 'logout'
   const formId = useId();
   const credCtrlRef = useRef(null);
+  const loginIntent = useRef(null);
 
   const meta = describeSchoolStatus(schoolStatus);
   const blackboard = schoolStatus?.blackboard;
@@ -123,27 +125,43 @@ export function SchoolAccountDialog({
     const controller = new AbortController();
     credCtrlRef.current = controller;
     void loadCredStatus(controller.signal);
-    return () => controller.abort();
+    return () => { controller.abort(); loginIntent.current = null; };
   }, [open, loadCredStatus]);
 
+  const dismiss = () => {
+    if (busy) return;
+    loginIntent.current = null;
+    onClose?.();
+  };
+
   const installBrowser = async () => {
+    const intent = loginIntent.current;
     setBrowserInstall({ pending: true, message: '正在下载专用 Chromium，可关闭此窗口。' });
     try {
       const result = await campusApi('school-install-browser', { confirm: true });
+      if (result.ok && intent && intent === loginIntent.current) {
+        loginIntent.current = null;
+        setBrowserInstall(null);
+        await signIn(intent.manual, false);
+        return;
+      }
       setBrowserInstall(result.ok
         ? { ok: true, message: '专用 Chromium 已安装，请重新登录。' }
         : { message: result.message });
     } catch {
-      setBrowserInstall({ message: '未能确认安装结果，请重新登录检查，或安装 Chrome、Edge 后重试。' });
+      setBrowserInstall({ message: '未能确认安装结果，请重新登录检查，或安装 Chrome、Edge、Firefox 后重试。' });
     }
   };
 
-  const signIn = async (manual) => {
+  const signIn = async (manual, allowRetry = true) => {
+    const intent = allowRetry ? { manual } : null;
+    loginIntent.current = intent;
     if (browserInstall?.ok) setBrowserInstall(null);
     setBusy(true);
     setStatusBanner({ tone: 'info', text: '正在连接学校…' });
     try {
       const next = await campusApi('school-login', { manual });
+      if (!next?.canInstallBrowser && loginIntent.current === intent) loginIntent.current = null;
       onStatusUpdate?.(next);
       setStatusBanner(null);
     } catch (err) {
@@ -168,6 +186,7 @@ export function SchoolAccountDialog({
   };
 
   const recheckSummary = async () => {
+    loginIntent.current = null;
     if (browserInstall?.ok) setBrowserInstall(null);
     setBusy(true);
     setStatusBanner({ tone: 'info', text: '正在核对教务课表…' });
@@ -215,6 +234,7 @@ export function SchoolAccountDialog({
   };
 
   const handleForgetCredentials = async () => {
+    loginIntent.current = null;
     setBusy(true);
     setCredError('');
     setCredFault(null);
@@ -231,6 +251,7 @@ export function SchoolAccountDialog({
   };
 
   const handleLogout = async () => {
+    loginIntent.current = null;
     setBusy(true);
     setStatusBanner(null);
     try {
@@ -251,8 +272,8 @@ export function SchoolAccountDialog({
     }
   };
 
-  const browserMissing = schoolStatus?.reason === 'browser_missing';
-  const detailLine = browserMissing && browserInstall?.ok ? '' : schoolStatus?.message ?? '';
+  const canInstall = schoolStatus?.canInstallBrowser === true;
+  const detailLine = canInstall && browserInstall?.ok ? '' : schoolStatus?.message ?? '';
   const statusFault = faultOf(schoolStatus);
 
   const credNote = credStatus
@@ -273,10 +294,10 @@ export function SchoolAccountDialog({
   return (
     <MdDialog
       open={open}
-      onClose={() => { if (!busy) onClose?.(); }}
+      onClose={dismiss}
       closedBy={busy ? 'none' : 'any'}
       title="学号登录"
-      footer={<MdButton variant="tonal" disabled={busy} onClick={onClose}>关闭</MdButton>}
+      footer={<MdButton variant="tonal" disabled={busy} onClick={dismiss}>关闭</MdButton>}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
         仅在二次验证或手动登录时打开学校窗口。选择自动登录后，密码由本机系统凭据库保管。
@@ -308,7 +329,7 @@ export function SchoolAccountDialog({
             {detailLine}
           </div>
         ) : null}
-        {browserMissing ? (
+        {canInstall ? (
           <div className="uc-account-section" aria-live="polite">
             {browserInstall && <MdStatusBanner tone={browserInstall.pending ? 'info' : browserInstall.ok ? 'success' : 'error'}>
               {browserInstall.message}

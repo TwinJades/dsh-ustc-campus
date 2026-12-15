@@ -25,6 +25,7 @@ import { BbError } from './bb.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
 import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
+import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { libraryPlanLink } from './result-links.mjs';
 import {
   ITEM_KINDS,
@@ -1119,6 +1120,23 @@ export function createHostHandlers(ctx) {
       subscriptions: ctx.ustcCampus.listCustomFeeds()
     });
   }
+  if (ctx?.ustcCampus && typeof ctx.ustcCampus.observeFault === 'function') {
+    const observeFault = ctx.ustcCampus.observeFault.bind(ctx.ustcCampus);
+    handlers['feedback-fault'] = (args = {}) => {
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return { ok: false };
+      const keys = Object.keys(args);
+      if (keys.length !== 2 || !Object.hasOwn(args, 'tool') || !Object.hasOwn(args, 'kind')) return { ok: false };
+      const { tool, kind } = args;
+      if (!isReportableTool(tool) || !isReportableKind(kind)) return { ok: false };
+      try {
+        const pending = observeFault(tool, makeFault(kind));
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      } catch {
+        /* a feedback observer failure never blocks the MCP tool or recurses */
+      }
+      return { ok: true };
+    };
+  }
   return handlers;
 }
 
@@ -1391,6 +1409,7 @@ export async function apply(ctx) {
     if(handlers['campus-shuttle']) registration.env.CAMPUS_MCP_TRANSIT='1';
     if(handlers['feed-feedback']) registration.env.CAMPUS_MCP_FEED_FEEDBACK='1';
     if(handlers['feed-tune']) registration.env.CAMPUS_MCP_FEED_TUNE='1';
+    if(handlers['feedback-fault']) registration.env.CAMPUS_MCP_FEEDBACK='1';
     ctx.mcpManager.register('ustc_campus', registration);
   } catch (error) {
     await pipe.close();

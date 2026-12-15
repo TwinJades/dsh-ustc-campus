@@ -37,6 +37,13 @@ export function saveNavOrder(order) {
 }
 export const INTERESTS_STORAGE_KEY = 'ustc-campus.interests';
 
+export function hasCampusPreferences() {
+  try {
+    return [THEME_STORAGE_KEY, PALETTE_STORAGE_KEY, NAV_STORAGE_KEY, INTERESTS_STORAGE_KEY]
+      .some(key => localStorage.getItem(key) !== null);
+  } catch { return true; }
+}
+
 /**
  * Read saved interest tags from localStorage, accepting both JSON arrays and
  * legacy comma-delimited strings so FeedView and NotifAiView stay compatible.

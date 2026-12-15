@@ -6,6 +6,17 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.0-beta.3 — 2026-12-15
+
+从尝鲜版打开 **校园 → 右上角 (i) → 检查更新**，核对版本后安装；也可以下载本页 `.tgz` 原地安装。稳定版仍为 [v0.5.2](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.5.2)。
+
+- **登录**：支持系统 Chrome、Edge、Chromium 和原版 Firefox。优先使用上次验证成功的浏览器。缺少或无法启动时，可确认下载专用 Chromium。Safari 本身不作为登录引擎。
+- **历史版本**：支持独立更新时，在信息面板中选择最近五个能从本机安装包核实的历史版本。只替换插件，不恢复数据，不改变通道。仅下载的包不算历史；首次使用可能没有记录，旧版可能没有回退入口。
+- **引导与设置**：首次进入工作台可跳过四步引导；右上角齿轮可重看、选主题和配色。
+- **公开反馈**：「设置 → 隐私与反馈」中「自动报告插件故障」「参与兼容性反馈」默认开启，可独立关闭。已登录 GitHub CLI 时，以当前 GitHub 账号自动公开提交技术故障或在[专帖 #9](https://github.com/TwinJades/dsh-ustc-campus/issues/9)反馈运行情况，无逐次预览。只发送版本、系统、架构、浏览器、预定义检查结果或工具和故障分类等固定字段，不发送原始日志、学校身份、业务内容或聊天。主对话中的建议和诊断仍需本人核对全文后批准。
+
+本机用合成数据验证了 Windows 凭据管理器和 Edge 工作台交互，包括窄窗、深色、回退断连和复制路径。三平台自动化使用本地合成网页，不等同于真实校务验收。原版 Firefox 在学校网站上的登录和本人验证、Snap 与 macOS/Linux 真机校务仍需反馈。故障请[另开 Issue](https://github.com/TwinJades/dsh-ustc-campus/issues)，不要附账号、日志或附件。
+
 ## v0.6.0-beta.2 — 2026-12-14
 
 ### 从 Beta 1 更新

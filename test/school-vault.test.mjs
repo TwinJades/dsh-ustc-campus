@@ -416,19 +416,14 @@ test('the real system credential store round trips on this platform', { skip: is
   const dir = directory(t);
   const vault = createSchoolVault(dir);
   t.after(async () => { try { await vault.remove(); } catch { /* best effort cleanup */ } });
-  if (!vault.available) {
-    await rejectsWith(vault.save(ACCOUNT), 'unavailable');
-    assert.equal(await vault.read(), null);
-    return;
-  }
-  try {
-    await vault.save(ACCOUNT);
-    assert.deepEqual(await vault.read(), ACCOUNT);
-    assert.equal(await vault.remove(), true);
-    assert.equal(await vault.read(), null);
-  } catch (error) {
-    if (error?.code !== 'credential-manager') throw error;
-    t.diagnostic(`system credential store unusable here: ${error.code}`);
-  }
+  assert.equal(vault.available, true, 'live verification requires a working system vault');
+  assert.equal(await vault.exists(), false);
+  await vault.save(ACCOUNT);
+  const reopened = createSchoolVault(dir);
+  assert.equal(await reopened.exists(), true);
+  assert.deepEqual(await reopened.read(), ACCOUNT);
+  assert.equal(await reopened.remove(), true);
+  assert.equal(await vault.exists(), false);
+  assert.equal(await vault.read(), null);
   assert.deepEqual(readdirSync(dir), [], 'the profile directory must not contain the secret');
 });

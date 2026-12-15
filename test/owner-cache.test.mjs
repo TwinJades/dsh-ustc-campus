@@ -66,7 +66,7 @@ function host(root, config) {
   const services = {};
   apply({ profileContext: { dir: root }, provide(name, value) { services[name] = value; },
     effect(callback) { close = callback(); },
-    inject(_name, callback) { callback({ connection: { fetch: { register(value) { route = value; } } } }); } }, config);
+    inject(_name, callback) { callback({ connection: { fetch: { register(value) { route = value; } } } }); } }, { feedbackRun: async () => ({ code: 'ENOENT' }), ...config });
   return { close, services, async post(op, data, status = 200) {
     const response = await route.fetch(new Request('http://localhost/api/ustc-campus', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, data })
@@ -86,9 +86,73 @@ test('managed installations retain package info but do not expose updater operat
   assert.match(await post('school-install-browser', { confirm: true }, 400), /重新核对/);
   const info = await post('plugin-info', {});
   assert.equal(info.selfUpdate, false);
+  assert.equal(existsSync(join(root, 'ustc-campus', 'updates', 'history')), false);
   assert.equal(info.name, 'dsh-ustc-campus');
-  for (const op of ['plugin-set-beta', 'plugin-check-update', 'plugin-apply-update']) {
+  for (const op of ['plugin-set-beta', 'plugin-check-update', 'plugin-apply-update', 'plugin-rollback']) {
     assert.match(await post(op, { selfUpdate: true }, 400), /未知的校园操作/);
+  }
+});
+
+test('onboarding is initialized before cache creation, resumes, and never resets on upgrade', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'campus-onboarding-'));
+  t.after(() => rmSync(root, {recursive:true,force:true}));
+  const first = host(root);
+  assert.deepEqual(await first.post('onboarding-get', {}), {step:1,started:false});
+  await first.close();
+  const second = host(root);
+  assert.deepEqual(await second.post('onboarding-get', {}), {step:1,started:false});
+  for (const step of [-1,5,1.2,'2',null]) await second.post('onboarding-set',{step},400);
+  await second.post('onboarding-set',{step:1,other:1},400);
+  await second.post('onboarding-set',{step:3});
+  await second.close();
+  const third = host(root, {selfUpdate:false});
+  assert.deepEqual(await third.post('onboarding-get',{}),{step:3,started:true});
+  await third.post('onboarding-set',{step:0});
+  await third.close();
+  const fourth = host(root);
+  t.after(fourth.close);
+  assert.equal((await fourth.post('onboarding-get',{})).step,0);
+  const old = setup(t);
+  const oldHost = host(old.root);
+  assert.equal((await oldHost.post('onboarding-get',{})).step,0);
+  await oldHost.close();
+  writeFileSync(join(old.dir,'onboarding.json'),'{');
+  const recovered = host(old.root);
+  t.after(recovered.close);
+  assert.equal((await recovered.post('onboarding-get',{})).step,0);
+  assert.deepEqual(await recovered.post('onboarding-set',{step:1}), {step:1,started:true});
+});
+
+test('desktop preferences are independent of the updater and not exposed on the chat service', async t => {
+  const { root } = setup(t);
+  const sent = [];
+  const { post, close, services } = host(root, { selfUpdate: false, feedbackRun: async (...args) => { sent.push(args); return {code:'ENOENT'}; } });
+  t.after(close);
+  const initial = await post('feedback-preferences', {});
+  assert.equal(initial.compatibility && initial.autoFaults, true);
+  assert.equal(services.ustcCampus.setPreference, undefined);
+  await post('feedback-preferences', {key:'autoFaults'}, 400);
+  for (const data of [{key:'other',enabled:true},{key:'autoFaults',enabled:1},{key:'autoFaults',enabled:false,body:'x'}]) await post('feedback-set', data, 400);
+  const off = await post('feedback-set', {key:'autoFaults',enabled:false});
+  assert.equal(off.autoFaults, false);
+  assert.equal(off.compatibility, true);
+  await services.ustcCampus.observeFault('school_exams', {category:'network',reportable:true});
+  assert.deepEqual(sent, []);
+});
+
+test('browser downloads require exact consent and a currently repairable failure', async t => {
+  for (const reason of ['browser_missing', 'browser_launch_failed', 'browser_profile_locked', 'browser_module_failed', 'network']) {
+    const { root, dir } = setup(t);
+    writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify({version: 1, state: 'unavailable', reason, checkedAt: Date.now()}));
+    const { post, close, services } = host(root, { selfUpdate: false });
+    try {
+      const status = await post('school-status', {});
+      assert.equal(status.canInstallBrowser, ['browser_missing', 'browser_launch_failed'].includes(reason));
+      for (const confirm of [1, 'true', false]) await post('school-install-browser', { confirm }, 400);
+      if (!status.canInstallBrowser) await post('school-install-browser', { confirm: true }, 400);
+      assert.equal(services.ustcSchool.withSchoolRequest, undefined);
+      assert.equal(services.ustcSchool.withSchoolPage, undefined);
+    } finally { await close(); }
   }
 });
 

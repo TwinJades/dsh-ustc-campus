@@ -1,4 +1,7 @@
 import { join } from 'node:path';
+import { createAutomaticFeedback } from './automatic-feedback.mjs';
+import { observeDesktop } from './desktop-feedback.mjs';
+import { openOnboarding } from './onboarding.mjs';
 import { openCampus } from './state.mjs';
 import { MAX_ICS } from './local-agenda.mjs';
 import { createAccountLifecycle } from './account-lifecycle.mjs';
@@ -61,7 +64,10 @@ async function readBbMaterials(request, type) {
 export const inject = ['profileContext'];
 export function apply(ctx, config) {
   const dir = join(ctx.profileContext.dir, 'ustc-campus');
+  const onboarding = openOnboarding(dir);
   const { setAccountOwner, ...campus } = openCampus(dir);
+  const feedback = createAutomaticFeedback({ dir, version: readPackageInfo().version, run: config?.feedbackRun });
+  const { observeFault, observeCheck } = feedback;
   const account = createAccountLifecycle({
     clearDrafts() {
       bbActions.clear();
@@ -78,21 +84,21 @@ export function apply(ctx, config) {
     }
   });
   const { read: readForAccount, refreshOnVerified } = account;
-  const school = createSchool({ dir, vault: createSchoolVault(dir),
+  const school = createSchool({ dir, observeCheck, vault: createSchoolVault(dir),
     invalidateAccountData: account.invalidate, onAccountVerified: setAccountOwner });
   // Session counters are local to this Host. Never expose the school owner key.
   const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
-  const bb = createBb({ withSchoolContext: school.withSchoolContext });
+  const bb = createBb({ withSchoolContext: school.withSchoolRequest, withSchoolPage: school.withSchoolPage });
   const bbActions=createBbActions({bb});
-  const youth = createYouth({withSchoolContext:school.withSchoolContext});
-  const youthActions = createYouthActions({withSchoolContext:school.withSchoolContext});
-  const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolContext,dataDir:dir});
-  const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolContext});
-  const personal = createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary,
+  const youth = createYouth({withSchoolContext:school.withSchoolRequest});
+  const youthActions = createYouthActions({withSchoolContext:school.withSchoolRequest});
+  const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
+  const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
+  const personal = createAccountData({ dir, observeCheck, school, youth, bb, libraryBooking, hsLibrary,
     currentEpoch: account.currentEpoch,
     onYouthRegistrations: campus.syncYouthRegistrationSnapshot,
-    createExams: cache => createExams({ withSchoolContext: school.withSchoolContext, cache }) });
+    createExams: cache => createExams({ observeCheck, currentEpoch: account.currentEpoch, withSchoolContext: school.withSchoolRequest, cache }) });
   const { exams } = personal;
   const notifai = createNotifAi({ dir, recommender: campus.recommender,
     recommendationContext: () => campus.recommendationContext(personal.courseTitles(), reconcileIdentity()),
@@ -102,19 +108,22 @@ export function apply(ctx, config) {
   });
   const updater = config?.selfUpdate === false ? null : createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
   const localOps = new Map([
+    ['onboarding-get', onboarding.get], ['onboarding-set', onboarding.set],
+    ['feedback-preferences', feedback.preferences], ['feedback-set', feedback.setPreference],
     ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
     ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
-    ['plugin-info', updater?.info ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
+    ['plugin-info', updater?.desktopInfo ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
   ]);
   if (updater) {
     localOps.set('plugin-set-beta', updater.setBeta);
     localOps.set('plugin-check-update', updater.checkUpdate);
     localOps.set('plugin-apply-update', updater.applyUpdate);
+    localOps.set('plugin-rollback', updater.rollback);
   }
-  const grades = createGrades({withSchoolContext:school.withSchoolContext, cache:personal.cache});
-  const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolContext});
+  const grades = createGrades({observeCheck, currentEpoch: account.currentEpoch, withSchoolContext:school.withSchoolRequest, cache:personal.cache});
+  const librarySpaces = createLibrarySpaces({withSchoolContext:school.withSchoolPage});
   const trainingPlan = createTrainingPlan({
-    withSchoolContext: school.withSchoolContext,
+    withSchoolContext: school.withSchoolRequest,
     readGrades: async () => {
       const state = school.status().state;
       if (state !== 'connected' && state !== 'pending' && !school.ownsCachedData()) {
@@ -214,7 +223,7 @@ export function apply(ctx, config) {
     if(op==='item-mutate') return campus.mutateItem(data,{includeSchool:true});
     if (op === 'school-install-browser') {
       if (data.confirm !== true) throw new CampusInputError('请先确认下载专用 Chromium');
-      if (school.status().reason !== 'browser_missing') throw new CampusInputError('请先重新核对浏览器状态');
+      if (school.status().canInstallBrowser !== true) throw new CampusInputError('请先重新核对浏览器状态');
       return school.installBrowser();
     }
     if (op === 'school-status') return desktopStatus(school.status());
@@ -284,7 +293,7 @@ export function apply(ctx, config) {
     },
   });
   ctx.provide('ustcCampus', {
-    ...campus,
+    ...campus, observeFault,
     plan:(name,args) => readForAccount(()=>plan(name,args)),
     agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
@@ -292,7 +301,8 @@ export function apply(ctx, config) {
     refresh: refreshFeed
   });
   ctx.provide('ustcNotifAi', { list: notifai.list, sync: notifai.sync, status: notifai.status, detail: notifai.detail, cachedDetail: notifai.cachedDetail });
-  ctx.provide('ustcSchool', { ...school, async agenda(data) {
+  const { withSchoolPage, withSchoolRequest, ...publicSchool } = school;
+  ctx.provide('ustcSchool', { ...publicSchool, async agenda(data) {
     campus.validateAgendaRange(data?.from, data?.through);
     return personal.timetableFor(data);
   } });
@@ -324,20 +334,29 @@ export function apply(ctx, config) {
   ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => {
     account.close();
+    const feedbackClosed = feedback.close();
     notifai.close();
     personal.close();
     campus.close();
-    await school.close();
+    await Promise.all([school.close(), feedbackClosed]);
   });
   ctx.inject(['connection'], scope => scope.connection.fetch.register({
     path: '/api/ustc-campus', methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
       const headers = { 'cache-control': 'no-store' };
       const type = request.headers.get('content-type') ?? '';
+      const epoch = account.currentEpoch();
+      let operation;
+      const observe = (value, error) => {
+        if (operation && epoch === account.currentEpoch()) observeDesktop(observeFault, operation, value, error);
+      };
       try {
         if(type.split(';',1)[0].trim().toLowerCase()==='multipart/form-data') {
           const data=await readBbMaterials(request,type);
-          return Response.json({value:await submitBb(signal=>bbActions.upload(data,signal))}, {headers});
+          operation = 'bb-upload';
+          const value = await submitBb(signal=>bbActions.upload(data,signal));
+          observe(value);
+          return Response.json({value}, {headers});
         }
         if(type.split(';',1)[0].trim().toLowerCase()!=='application/json') {
           return Response.json({ error: '支持 JSON 请求或 BB 附件表单' }, {status:415,headers});
@@ -347,9 +366,12 @@ export function apply(ctx, config) {
         try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); }
         catch { throw new CampusInputError('无法解析 JSON 请求'); }
         if (!body || typeof body !== 'object' || (body.data != null && typeof body.data !== 'object')) throw new CampusInputError('请求格式无效');
+        if (body.op !== 'plugin-check-update' || body.data?.force === true) operation = body.op;
         const value = await dispatchOwner(body.op, body.data ?? {});
+        observe(value);
         return Response.json({ value }, { headers });
       } catch (error) {
+        if (!(error instanceof BbTodoError)) observe(null, error);
         if (error instanceof GradesError || error instanceof ExamsError) {
           return error.fault
             ? Response.json({ error: error.message, fault: error.fault }, { status: 502, headers })

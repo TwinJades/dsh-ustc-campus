@@ -2,7 +2,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { registerCampusSkills } from './skills.mjs';
 import { calendarReceiptLink } from './result-links.mjs';
 import { conversationApproval } from './approval.mjs';
-import { createIssueReporter } from './issue-report.mjs';
+import { createIssueReporter, isReportableKind, isReportableTool } from './issue-report.mjs';
 import { libraryFeedback } from './mcp-host.mjs';
 import { classifyError, classifyResultFault, FAULT_CATEGORIES, reportOffer } from './faults.mjs';
 
@@ -10,10 +10,21 @@ export const inject = ['tools', 'ustcCampus', 'ustcLibraryBooking', 'ustcHsLibra
 const idParam = description => ({ type: 'string', required: true, description });
 const toolOutput = { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] };
 const optional = (description, values) => ({ type: 'string', enum: values, description });
-function stripFaultAndAttachReport(name, result) {
+function observeFault(observe, name, fault) {
+  if (!observe || !fault) return;
+  if (!isReportableTool(name) || !isReportableKind(fault.category)) return;
+  try {
+    const pending = observe(name, fault);
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch {
+    /* observing is best effort and must never change the tool result */
+  }
+}
+function stripFaultAndAttachReport(name, result, observe = null) {
   if (!result || typeof result !== 'object') return result;
   const fault = classifyResultFault(result);
   const offer = fault ? reportOffer(name, fault) : null;
+  if (fault) observeFault(observe, name, fault);
   if ('fault' in result) {
     const clean = { ...result };
     delete clean.fault;
@@ -26,13 +37,18 @@ const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_
 export function apply(ctx) {
   ctx.inject(['skills'], registerCampusSkills);
   const campus = ctx.ustcCampus;
+  const observe = typeof campus?.observeFault === 'function'
+    ? (name, fault) => campus.observeFault(name, fault)
+    : null;
   function register(name, description, parameters, run) {
     ctx.tools.register(defineTool({ name, description, parameters, output: toolOutput,
       async execute(args,exec) {
-        try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,exec))); }
+        try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,exec), observe)); }
         catch (error) {
           if (error?.name === 'CampusInputError') return JSON.stringify({ state: 'invalid', message: error.message });
-          const offer = reportOffer(name, classifyError(error, 'internal'));
+          const fault = classifyError(error, 'internal');
+          observeFault(observe, name, fault);
+          const offer = reportOffer(name, fault);
           return JSON.stringify({ state: 'unavailable', message: '当前操作失败，请稍后重试。', ...(offer ? { report: offer } : {}) });
         }
       },
@@ -64,12 +80,14 @@ export function apply(ctx) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
           if(!exec.agent || exec.agent.session.header.origin==='subagent') return JSON.stringify({state:'unavailable',message:'请在主对话中提交。'});
-          try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,conversationApproval(scope,exec),exec.signal))); }
+          try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,conversationApproval(scope,exec),exec.signal), observe)); }
           catch(error) {
             if (bbAuth(error?.code) || error?.name === 'CampusInputError' || error?.name === 'BbError' && error.code !== 'upstream_error') {
               return JSON.stringify({ state: 'incomplete', message: error.message });
             }
-            const offer = reportOffer(name, classifyError(error, 'uncertain'));
+            const fault = classifyError(error, 'uncertain');
+            observeFault(observe, name, fault);
+            const offer = reportOffer(name, fault);
             return JSON.stringify({ state: 'unavailable', message: '本次提交结果未核实，请先核对官方记录，不要重复提交。', ...(offer ? { report: offer } : {}) });
           }
         }

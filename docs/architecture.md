@@ -17,7 +17,9 @@
 
 ## 账号与数据
 
-- **浏览器安装**：只有学号登录页在缺少浏览器时提供下载操作。Host 检查缺失状态和显式确认后才调用安装；不要把它注册为 MCP 工具。恢复登录和打开验证窗口共用浏览器选择逻辑。
+**学校会话的设计边界**：业务模块只描述要查询或办理的事项，不判断本机有没有浏览器，也不选择浏览器、驱动或配置目录。学校会话层负责认证、续期、本人验证和账号隔离，按需提供带登录状态的 HTTP 请求或页面操作。业务通过 `withSchoolRequest` 使用同一会话的请求能力；西区图书馆和 Blackboard 提交才由 `withSchoolPage` 提供开页能力。不为尚未获准的接口预建另一套认证流程。公开数据继续走普通 HTTP，不依赖学校会话。
+
+- **浏览器安装**：只有学号登录页在浏览器缺失或启动失败且平台支持时提供下载操作。Host 检查可安装状态和显式确认后才调用安装；不要把它注册为 MCP 工具。恢复登录和打开验证窗口共用浏览器选择逻辑。
 - **凭据与退出**：凭据服务不可用时仍允许手动登录；退出时分别报告凭据和 Cookie 的清理结果。不要把服务故障当成凭据已删除。
 
 - **登录与续期**：[school-status.mjs](../src/client/school-status.mjs) 合并桌面的状态核对，`accountEpoch` 变化时清空旧账号界面，`sessionVersion` 变化时通知当前业务重新读取。普通状态轮询只读本机；本人验证期间不发起重复认证。教务只读请求最多重试一次，不用于写操作。
@@ -41,6 +43,9 @@
 | `notifai-list` / `notifai-sync` / `notifai-detail` | 列表和搜索只读本地缓存；显式同步及首次打开未缓存的正文才访问公开接口。截止日期是北京时间日历日。旧资讯仍走 `feed`。同步降级时只有本机一条缓存都没有（`cachedCount === 0`）才报故障；同步完成后桌面按当前筛选重读缓存列表，不用同步响应里带回的列表。 |
 | `notifai-bookmark` / `notifai-to-todo` / `notifai-feedback` | 阅读收藏和本地待办独立；只有确认待办表单才写日程。有用、不感兴趣、阅读、收藏与主动搜索复用本地兴趣画像。 |
 | `feed-profile` / `feed-profile-identity` | 共用画像提供教务自动读取的脱敏校园身份（常驻校区由课表推导，不开放手动覆盖）和中文来源名；桌面可调整关注阶段与自动识别开关。MCP 按需返回生效的粗粒度标签。 |
+| `onboarding-get` / `onboarding-set` | 仅桌面读写引导步骤，0 为结束。 |
+| `feedback-preferences` / `feedback-set` | 仅桌面修改两项反馈偏好；[Host 发布器](../src/automatic-feedback.mjs)只接收固定字段，MCP 私有通知不注册为模型工具。 |
+| `plugin-rollback` | 通过[历史归档](../src/update-history.mjs)核实已装版本及摘要，复用替换流程。仅独立更新可用。 |
 | `plugin-info` / `plugin-set-beta` / `plugin-check-update` / `plugin-apply-update` | 信息读取不联网。`plugin-set-beta` 接受 `{ enabled: boolean }`，返回含 `betaEnabled` 的插件信息。默认只看正式版；开启后也接受 GitHub Pre-release 中的 `x.y.z-beta.N`。切换后重查，不自动安装或降级。宿主管理版仅提供信息。下载失败不触碰旧版。不支持安全替换时提供已校验的本地安装包。 |
 | `campus-shuttle` | 桌面按日期自动选表，可手动覆盖；`autoScheduleType` 是自动判断，`dayType` 是本次实际用表，手动切换在 `dayBasis` 标记为 `manual_override`，标签读 `dayBadge`。MCP 不指定表型时可返回两套，不应擅自认定某套为当天运行。桌面 `force: true` 立即回源重查，失败时沿用缓存并带 `stale`；`source.fetchedAt` 是时刻表读取时间，MCP 结果一并返回 `dayBasis`、`dayBadge` 与 `fetchedAt`。桌面切换选择后先清空旧结果，新结果须与当前选择一致才显示。 |
 | `school-exams` | 桌面 `force: true` 跳过 2 小时缓存立即回源；`checkedAt` 是本次查询时间，刷新失败仍显示旧安排时桌面标「沿用缓存」。 |

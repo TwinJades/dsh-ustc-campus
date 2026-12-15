@@ -16,7 +16,7 @@ function host(root) {
   let route, close, campus;
   apply({ profileContext: { dir: root }, effect(callback) { close = callback(); },
     provide(name, value) { if (name === 'ustcCampus') campus = value; },
-    inject(_name, callback) { callback({ connection: { fetch: { register(r) { route = r; } } } }); } });
+    inject(_name, callback) { callback({ connection: { fetch: { register(r) { route = r; } } } }); } }, { feedbackRun: async () => ({ code: 'ENOENT' }) });
   return { campus, close, async post(op, data, status = 200) {
     const response = await route.fetch(new Request('http://localhost/api/ustc-campus', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, data })

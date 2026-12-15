@@ -396,12 +396,35 @@ function emptyRead(type, selected, keyword, includeDetails) {
   };
 }
 
-export function createGrades({ withSchoolContext, cache } = {}) {
+export function createGrades({ withSchoolContext, cache, observeCheck = null, currentEpoch = null } = {}) {
   if (typeof withSchoolContext !== 'function') {
     throw new TypeError('withSchoolContext must be a function');
   }
+  const observer = typeof observeCheck === 'function' ? observeCheck : null;
+  const epochNow = typeof currentEpoch === 'function' ? currentEpoch : null;
+
+  function currentEpochValue() {
+    if (!epochNow) return undefined;
+    try { return epochNow(); } catch { return Number.NaN; }
+  }
+
+  function observationFor(error) {
+    if (!(error instanceof GradesError)) return null;
+    return ['not_connected', 'authentication_required', 'context', 'invalid_input', 'not_found'].includes(error.code)
+      ? null : 'fail';
+  }
 
   async function run(operation) {
+    const startedEpoch = currentEpochValue();
+    const observe = outcome => {
+      if (!observer || !outcome || currentEpochValue() !== startedEpoch) return;
+      try {
+        const result = observer('grades', outcome);
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch {
+        // Feedback observation must never change a read.
+      }
+    };
     let value;
     try {
       await withSchoolContext(async (context) => {
@@ -412,29 +435,35 @@ export function createGrades({ withSchoolContext, cache } = {}) {
         value = await operation(context);
       });
     } catch (error) {
-      if (error instanceof GradesError) throw error;
       if (error?.code === 'SCHOOL_LOGIN_PENDING' || error?.code === 'SCHOOL_MFA_REQUIRED') throw error;
-      const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
-      if (error?.notConnected === true
-        || code === 'school_not_connected'
-        || code === 'school-not-connected'
-        || code === 'not_connected'
-        || code === 'not-connected') {
-        throw new GradesError('该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'not_connected');
+      let mapped = error;
+      if (!(error instanceof GradesError)) {
+        const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
+        if (error?.notConnected === true
+          || code === 'school_not_connected'
+          || code === 'school-not-connected'
+          || code === 'not_connected'
+          || code === 'not-connected') {
+          mapped = new GradesError('该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'not_connected');
+        } else if (code === 'authentication_required'
+          || code === 'school_authentication_required'
+          || code === 'auth_required') {
+          mapped = new GradesError('教务登录已失效，请恢复学校连接。', 'authentication_required');
+        } else if (code === 'access_denied' || code === 'forbidden') {
+          mapped = new GradesError('当前账号没有访问成绩单的权限。', 'access_denied');
+        } else {
+          mapped = new GradesError('暂时无法读取教务成绩，请稍后重试。', 'unavailable');
+        }
       }
-      if (code === 'authentication_required'
-        || code === 'school_authentication_required'
-        || code === 'auth_required') {
-        throw new GradesError('教务登录已失效，请恢复学校连接。', 'authentication_required');
-      }
-      if (code === 'access_denied' || code === 'forbidden') {
-        throw new GradesError('当前账号没有访问成绩单的权限。', 'access_denied');
-      }
-      throw new GradesError('暂时无法读取教务成绩，请稍后重试。', 'unavailable');
+      const outcome = observationFor(mapped);
+      if (outcome) observe(outcome);
+      throw mapped;
     }
     if (value === undefined) {
+      observe('fail');
       throw new GradesError('学校会话没有返回成绩。', 'unavailable');
     }
+    observe('pass');
     return value;
   }
 

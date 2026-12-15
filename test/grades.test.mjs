@@ -110,7 +110,7 @@ function fixture({
   };
 }
 
-function makeGrades(handler = fixture(), { withSchoolContext } = {}) {
+function makeGrades(handler = fixture(), { withSchoolContext, ...options } = {}) {
   const calls = [];
   const context = {
     request: {
@@ -121,7 +121,8 @@ function makeGrades(handler = fixture(), { withSchoolContext } = {}) {
     }
   };
   const grades = createGrades({
-    withSchoolContext: withSchoolContext ?? (async (callback) => callback(context))
+    withSchoolContext: withSchoolContext ?? (async (callback) => callback(context)),
+    ...options
   });
   return { grades, calls, context };
 }
@@ -137,6 +138,36 @@ async function expectCode(promise, code) {
 test('createGrades requires an owner callback', () => {
   assert.throws(() => createGrades(), TypeError);
   assert.throws(() => createGrades({}), TypeError);
+});
+
+test('observations follow real grade reads, not fresh cache hits or late epochs', async () => {
+  const observed = [];
+  const { grades } = makeGrades(fixture(), {
+    cache: createSnapshotCache(),
+    observeCheck: (check, outcome) => observed.push([check, outcome])
+  });
+  await grades.read({ semesterId: 202601 });
+  await grades.read({ semesterId: 202601 });
+  assert.deepEqual(observed, [['grades', 'pass']]);
+
+  let epoch = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const late = makeGrades((url, options) => {
+    started();
+    return gate.then(() => fixture()(url, options));
+  }, {
+    observeCheck: (check, outcome) => observed.push([check, outcome]),
+    currentEpoch: () => epoch
+  });
+  const pending = late.grades.terms();
+  await startedPromise;
+  epoch++;
+  release();
+  await pending;
+  assert.deepEqual(observed, [['grades', 'pass']]);
 });
 
 test('cold grade cache backoff reports unavailability, not a login request', async () => {

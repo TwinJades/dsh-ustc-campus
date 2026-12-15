@@ -73,7 +73,7 @@ function fixture({
   };
 }
 
-function makeExams(handler = fixture(), { withSchoolContext, cache } = {}) {
+function makeExams(handler = fixture(), { withSchoolContext, cache, ...options } = {}) {
   const calls = [];
   const context = {
     request: {
@@ -85,7 +85,8 @@ function makeExams(handler = fixture(), { withSchoolContext, cache } = {}) {
   };
   const exams = createExams({
     withSchoolContext: withSchoolContext ?? (async (callback) => callback(context)),
-    cache
+    cache,
+    ...options
   });
   return { exams, calls, context };
 }
@@ -402,6 +403,37 @@ test('redirects, content type, size and missing student id are rejected', async 
     })
   })).exams;
   await expectCode(tooLarge.read({ from: '2026-11-01', through: '2026-11-30' }), 'too_large');
+});
+
+test('observations follow real exam reads, not cached snapshots or late epochs', async () => {
+  const observed = [];
+  const range = { from: '2026-11-01', through: '2026-11-30' };
+  const { exams } = makeExams(fixture(), {
+    cache: createSnapshotCache(),
+    observeCheck: (check, outcome) => observed.push([check, outcome])
+  });
+  await exams.read(range);
+  await exams.read(range);
+  assert.deepEqual(observed, [['exams', 'pass']]);
+
+  let epoch = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const late = makeExams((url, options) => {
+    started();
+    return gate.then(() => fixture()(url, options));
+  }, {
+    observeCheck: (check, outcome) => observed.push([check, outcome]),
+    currentEpoch: () => epoch
+  });
+  const pending = late.exams.read(range);
+  await startedPromise;
+  epoch++;
+  release();
+  await pending;
+  assert.deepEqual(observed, [['exams', 'pass']]);
 });
 
 test('a cold exam cache in network backoff does not imply logout and a forced read recovers', async () => {

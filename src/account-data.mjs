@@ -15,7 +15,7 @@ import { createAccountSnapshot } from './account-snapshot.mjs';
 const RECOVERY_RETRY_MS = 60_000;
 
 export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary, createExams, onYouthRegistrations, now = Date.now,
-  readTrainingPlan: trainingPlanReader = null, currentEpoch = null }) {
+  readTrainingPlan: trainingPlanReader = null, currentEpoch = null, observeCheck = null }) {
   const cache = createSnapshotCache(join(dir, 'school-cache.json'), { now });
   if (!school.ownsCachedData()) cache.clear();
   const exams = createExams(cache);
@@ -28,9 +28,10 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   let titles = [];
   const supplementStatus = new Map();
   let lastSchoolState = school.status().state;
+  const observer = typeof observeCheck === 'function' ? observeCheck : null;
 
   function timetable(force) {
-    return cache.refresh('timetable', school.semesterAgenda, {
+    return cache.refresh('timetable', () => observedSource('timetable', () => school.semesterAgenda()), {
       maxAge: AGES.timetable, force, accept: usable, backoff: shouldBackoff
     });
   }
@@ -38,9 +39,17 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   const refreshExams = force => exams.snapshot({ force }).catch(examFailure);
   const refreshYouth = force => cache.refresh('enrolled', async () => {
     const owner = epoch;
+    const started = liveEpochValue();
     const previousKey = school.feedAccountKey?.();
     const readAt = now();
-    const snapshot = await youth.read({ includeRegistrations: Boolean(onYouthRegistrations) });
+    let snapshot;
+    try {
+      snapshot = await youth.read({ includeRegistrations: Boolean(onYouthRegistrations) });
+    } catch (error) {
+      observeOutcome('youth', failedOutcome(error), owner, started);
+      throw error;
+    }
+    observeOutcome('youth', completedOutcome(snapshot), owner, started);
     if (!snapshot?.registrations) return snapshot;
     const { registrations, registrationComplete, ...agenda } = snapshot;
     const accountKey = school.feedAccountKey?.();
@@ -50,13 +59,15 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     return agenda;
   }, { maxAge: AGES.enrolled, force, accept: value => usableEnrollment(value, cache.get('enrolled')?.value), backoff: shouldBackoff });
   function refreshSupplement(source, force) {
-    const { key, load, maxAge } = source;
+    const { key, check, load, maxAge } = source;
     return cache.refresh(key, async () => {
       const owner = epoch;
+      const started = liveEpochValue();
       let snapshot;
       try { snapshot = await load(force); }
       catch (error) { snapshot = supplementFailure(error); }
       snapshot = withLibraryFault(key, snapshot, school.status().state);
+      observeOutcome(check, completedOutcome(snapshot), owner, started);
       if (owner === epoch) {
         supplementStatus.delete(key);
         if (supplementStatus.size >= 64) supplementStatus.delete(supplementStatus.keys().next().value);
@@ -70,7 +81,7 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     return assignmentTerm(snapshot);
   }
 
-  const assignmentsSource = bb && { key: ASSIGNMENT_CACHE, maxAge: ASSIGNMENT_AGE, async load(force) {
+  const assignmentsSource = bb && { key: ASSIGNMENT_CACHE, check: 'assignments', maxAge: ASSIGNMENT_AGE, async load(force) {
     const owner = epoch;
     const current = cache.get('timetable');
     const useCache = !force && current && assignmentScope(current.value) && now() - current.at < AGES.timetable;
@@ -85,8 +96,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     return bb.agenda({term,courseCodes,courseNames,knownIds,
       rosterComplete:usable(updated) && selection?.complete === true});
   } };
-  const hsSource = hsLibrary && { key: 'library-hs', load: () => hsLibrary.agenda({}), maxAge: RESERVATION_AGE };
-  const westSource = window => ({ key: window.key, load: () => libraryBooking.agenda(window), maxAge: RESERVATION_AGE });
+  const hsSource = hsLibrary && { key: 'library-hs', check: 'hs', load: () => hsLibrary.agenda({}), maxAge: RESERVATION_AGE };
+  const westSource = window => ({ key: window.key, check: 'west', load: () => libraryBooking.agenda(window), maxAge: RESERVATION_AGE });
 
   function refreshAfterWrite(key, load) {
     const owner = epoch;
@@ -108,6 +119,62 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   const PROFILE_KEYS = Object.keys(PROFILE_AGES);
   const liveEpoch = () => (typeof currentEpoch === 'function' ? currentEpoch() : epoch);
   const ownerKey = () => (school.ownsCachedData() ? school.feedAccountKey?.() ?? null : null);
+
+  function liveEpochValue() {
+    try { return liveEpoch(); } catch { return Number.NaN; }
+  }
+
+  function observeOutcome(check, outcome, owner, started) {
+    if (!observer || !check || !outcome) return;
+    if (owner !== epoch || closed || liveEpochValue() !== started) return;
+    try {
+      const result = observer(check, outcome);
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch {
+      // Feedback observation must never change account data.
+    }
+  }
+
+  function completedOutcome(result) {
+    if (!result || typeof result !== 'object') return null;
+    if (result.state === 'ok' || result.state === 'empty') return 'pass';
+    if (result.state === 'failure' || result.state === 'partial' || result.state === 'timeout') return 'fail';
+    if (result.state === 'unavailable') {
+      if (['closed', 'logout', 'replacing', 'browser_missing', 'browser_module_failed',
+        'browser_profile_locked', 'browser_launch_failed', 'browser_page_unavailable', 'browser'].includes(result.reason)) return null;
+      return result.fault ? 'fail' : null;
+    }
+    return null;
+  }
+
+  function failedOutcome(error) {
+    const code = String(error?.code ?? error?.reason ?? '').toLowerCase();
+    if (['pending', 'not_connected', 'school_not_connected', 'authentication_required', 'school_login_pending',
+      'school_mfa_required', 'context', 'invalid_input', 'not_found', 'cancelled', 'aborted', 'closed', 'logout'].includes(code)) return null;
+    if (error?.name === 'AbortError') return null;
+    return 'fail';
+  }
+
+  function observedSource(check, load) {
+    const owner = epoch;
+    const started = liveEpochValue();
+    let result;
+    try {
+      result = load();
+    } catch (error) {
+      observeOutcome(check, failedOutcome(error), owner, started);
+      throw error;
+    }
+    if (result && typeof result.then === 'function') {
+      result.then(
+        value => observeOutcome(check, completedOutcome(value), owner, started),
+        error => observeOutcome(check, failedOutcome(error), owner, started)
+      );
+      return result;
+    }
+    observeOutcome(check, completedOutcome(result), owner, started);
+    return result;
+  }
 
   function profileValue(key) {
     const owner = ownerKey();

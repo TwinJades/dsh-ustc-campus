@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createSchoolStatusSync } from './school-status.mjs';
 import { ensureCampusStyles } from '../material.mjs';
 import {
-  getNavOrder,
+  campusApi, hasCampusPreferences, getNavOrder,
   readStoredInterests, writeStoredInterests,
   getResolvedTheme,
   getThemePalette,
@@ -13,6 +13,7 @@ import {
   subscribeTheme,
   takePendingCampusResult
 } from './api.mjs';
+import { CampusTour } from './CampusTour.jsx';
 import { AgendaView } from './AgendaView.jsx';
 import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
@@ -55,6 +56,20 @@ export function CampusApp({ openFaultDiagnosis }) {
     setInterests(next);
   }, []);
   const [schoolDialogOpen, setSchoolDialogOpen] = useState(false);
+
+  const [tourStep, setTourStep] = useState(0);
+  const accountTarget = useRef(null), linksTarget = useRef(null), settingsTarget = useRef(null);
+  const openedByTour = useRef(false), deepLink = useRef(false);
+  const writes = useRef(Promise.resolve());
+  const saveStep = useCallback(step => {
+    const request = writes.current.then(() => campusApi('onboarding-set', { step }));
+    writes.current = request.catch(() => {});
+    return request;
+  }, []);
+  const moveTour = useCallback(step => {
+    setTourStep(step);
+    void saveStep(step).catch(() => {});
+  }, [saveStep]);
 
   // Deep-link states
   const [focusTarget, setFocusTarget] = useState(null);
@@ -180,6 +195,7 @@ export function CampusApp({ openFaultDiagnosis }) {
 
   const handleOpenResult = useCallback((target) => {
     if (!target) return;
+    deepLink.current = true;
     if (target.schoolLogin) {
       openSchoolDialog();
       return;
@@ -208,6 +224,24 @@ export function CampusApp({ openFaultDiagnosis }) {
     return unsub;
   }, [handleOpenResult]);
 
+  useEffect(() => {
+    if (deepLink.current) return;
+    let disposed = false;
+    const initialQueue = writes.current;
+    void campusApi('onboarding-get').then(async record => {
+      if (disposed || deepLink.current || initialQueue !== writes.current || !Number.isInteger(record?.step)
+        || record.step < 1 || record.step > 4 || typeof record.started !== 'boolean') return;
+      if (!record.started) {
+        const step = hasCampusPreferences() ? 0 : 1;
+        await saveStep(step);
+        if (disposed || deepLink.current || !step) return;
+      }
+      setTourStep(record.step);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [saveStep]);
+
+  const tourPaused = schoolDialogOpen || bbDialogState.open || libDialogState.open || Boolean(focusTarget || youthTarget);
   const handleSchoolStateHint = useCallback((state) => {
     if (state && state !== statusRef.current?.state) refreshStatus();
   }, [refreshStatus]);
@@ -233,11 +267,12 @@ export function CampusApp({ openFaultDiagnosis }) {
           </div>
 
           <div className="uc-top-bar-actions">
-            <PluginInfoDrawer onShowSnackbar={showSnackbar} onReportFault={handleReportFault} />
-            <AppearanceSettings preference={themePreference} palette={palette} />
+            <PluginInfoDrawer tourStep={tourStep} tourTargetRef={linksTarget} onShowSnackbar={showSnackbar} onReportFault={handleReportFault} />
+            <AppearanceSettings tourStep={tourStep} tourTargetRef={settingsTarget} onReplayTour={() => moveTour(1)} preference={themePreference} palette={palette} />
             <AccountStatusPill
+              buttonRef={accountTarget}
               schoolStatus={schoolStatus}
-              onClick={openSchoolDialog}
+              onClick={() => { openedByTour.current = tourStep === 1; openSchoolDialog(); }}
             />
           </div>
         </header>
@@ -304,7 +339,11 @@ export function CampusApp({ openFaultDiagnosis }) {
       {/* School Account Dialog */}
       <SchoolAccountDialog
         open={schoolDialogOpen}
-        onClose={() => setSchoolDialogOpen(false)}
+        onClose={() => {
+          setSchoolDialogOpen(false);
+          if (openedByTour.current && tourStep === 1) moveTour(2);
+          openedByTour.current = false;
+        }}
         schoolStatus={schoolStatus}
         onStatusUpdate={receiveStatus}
       />
@@ -324,6 +363,9 @@ export function CampusApp({ openFaultDiagnosis }) {
         onClose={() => setLibDialogState({ open: false, planId: null })}
         onReportFault={handleReportFault}
       />
+
+      <CampusTour step={tourStep} onStep={moveTour} paused={tourPaused} connected={schoolStatus?.state === 'connected'}
+        targetRef={tourStep === 2 ? linksTarget : tourStep >= 3 ? settingsTarget : accountTarget} />
 
       {/* Global Snackbar */}
       <MdSnackbar snackbar={snackbar} onDismiss={dismissSnackbar} />

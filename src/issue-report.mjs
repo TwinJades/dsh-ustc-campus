@@ -40,18 +40,44 @@ const KINDS = Object.freeze({
   internal: { label: '内部错误', title: '内部错误' }
 });
 const MODES = Object.freeze({
-  automatic: { operation: 'issue_report', prefix: '[问题]' },
-  bug: { operation: 'issue_report', prefix: '[问题]' },
-  suggestion: { operation: 'issue_feedback', prefix: '[建议]' }
+  automatic: { operation: 'issue_report', prefix: '[校园插件·对话简报]', marker: 'conversation-summary:v1' },
+  bug: { operation: 'issue_report', prefix: '[校园插件·AI 诊断]', marker: 'ai-diagnosis:v1' },
+  suggestion: { operation: 'issue_feedback', prefix: '[校园插件·建议]', marker: 'suggestion:v1' }
 });
+export function isReportableTool(name) {
+  return typeof name === 'string' && REPORTABLE_TOOLS.has(name);
+}
+export function isReportableKind(kind) {
+  return typeof kind === 'string' && Object.hasOwn(KINDS, kind);
+}
 const PLATFORMS = Object.freeze({ win32: 'Windows', darwin: 'macOS', linux: 'Linux' });
 const GH_TIMEOUT_MS = 20_000;
 const GH_MAX_OUTPUT = 64 * 1024;
 const GH_OPTIONS = { encoding: 'utf8', shell: false, windowsHide: true, timeout: GH_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: GH_MAX_OUTPUT };
 const REMOVED = label => `[已移除：${label}]`;
+const CHANNEL_MARKER = marker => `<!-- ustc-campus-report:${marker} -->`;
+const REPORT_MARKER_RE = /<!--\s*ustc-campus-report:[^>\r\n]*?-->/gi;
+const PATH_START = [
+  String.raw`(?<![A-Za-z0-9_:/\\.-])[A-Za-z]:(?:\\{1,2}|\/)`,
+  String.raw`(?<![\w:/\\])(?:\/\/|\\\\)`,
+  String.raw`(?<![\w:/\\.-])~[\\/]`,
+  String.raw`(?<![\w])file:\/\/`,
+  String.raw`(?<=^|[\s"'` + '`' + String.raw`<>(\[（{=:,，;；:：])\/(?!\/)(?=[^\s"'<>）】」』》，。；！？,;])`
+].join('|');
+const INLINE_CODE_PATH = new RegExp('`(?=[^`\\r\\n]*?(?:' + PATH_START + '))[^`\\r\\n]*`', 'g');
+const QUOTED_PATH = new RegExp(`["'“”‘’](?=[^"'“”‘’\\r\\n]*?(?:${PATH_START}))[^"'“”‘’\\r\\n]*["'“”‘’]`, 'g');
 const SCRUB = [
   // Runs first so an address with a password is not mistaken for a mail address.
   [/(https?:\/\/)[^/\s@]+@/gi, '登录信息', true],
+  // Whole local paths: inline code and quoted paths first, then file URLs,
+  // drive paths, UNC paths, home paths and POSIX absolute paths. A path is
+  // hidden through spaces, Chinese text, .dsh and file names up to a clear
+  // sentence boundary; normal HTTP(S) URLs are left for the rules below.
+  [INLINE_CODE_PATH, '本机路径'],
+  [QUOTED_PATH, '本机路径'],
+  [/(?<![\w])file:(?:\/\/|\/)(?:(?!\s+https?:\/\/)[^\r\n"'`<>）】」』》，。；！？,;])*/gi, '本机路径'],
+  [/(?<![A-Za-z0-9_:\\/.-])(?:[A-Za-z]:(?:\\{1,2}|\/)|\/\/[^\s/\\]+[\\/]|\\\\|~[\\/]|\/(?:Users|home|root|opt|usr|var|tmp|etc|mnt|media|srv|bin|sbin|lib|lib64|run|private|System|Applications)(?![A-Za-z0-9_-]))(?:(?!\s+https?:\/\/)[^\r\n"'`<>）】」』》，。；！？,;])*/g, '本机路径'],
+  [/(?<=^|[\s"'`<>(\[（{=:,，;；:：])\/(?!\/)(?=[^\s"'`<>）】」』》，。；！？,;])(?:(?!\s+https?:\/\/)[^\r\n"'`<>）】」』》，。；！？,;])*/g, '本机路径'],
   // Evident secrets and anything shaped like a credential, in key=value or key: value form.
   [/((?:set-cookie|cookie|password|passwd|pwd|passcode|token|secret|session(?:id)?|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|ticket|jwt|密码|口令|令牌|密钥)\s*["']?\s*[:=：]\s*["']?)(?!\[已移除)[^\s"'<>;,，；、\n]+/gi, '疑似密钥', true],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '疑似密钥'],
@@ -64,10 +90,7 @@ const SCRUB = [
   [/\b1[3-9]\d{9}\b/g, '手机号'],
   [/\b(?:PB|SA|SB|SC|SD|BA|BB|BC|BD|GS)\d{6,10}\b/gi, '疑似学号'],
   [/\b\d{8}\b/g, '疑似学号'],
-  [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '邮箱'],
-  [/([A-Za-z]:\\Users\\)[^\\/\s]+/g, '本机用户名', true],
-  [/(\/(?:home|Users)\/)[^/\s]+/g, '本机用户名', true],
-  [/\/root(?=\/|\b)/g, '本机目录']
+  [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '邮箱']
 ];
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g;
 
@@ -80,6 +103,8 @@ function packageVersion() {
 export function scrubText(value) {
   let redactions = 0;
   let text = String(value).replace(CONTROL_RE, '');
+  // Free text cannot impersonate one of the plugin's own report channel markers.
+  text = text.replace(REPORT_MARKER_RE, () => { redactions++; return ''; });
   for (const [pattern, label, keep, hasLetter, hasDigit] of SCRUB) {
     text = text.replace(pattern, (match, prefix) => {
       if (hasLetter && !(hasLetter.test(match) && hasDigit.test(match))) return match;
@@ -94,9 +119,10 @@ function automaticReport({ tool, kind }, env) {
   const runtime = env.versions.electron ? `Electron ${env.versions.electron}（内置 Node ${env.versions.node}）` : `Node ${env.versions.node}`;
   const meta = KINDS[kind];
   return {
-    title: `[问题] ${tool} ${meta.title}（v${env.version}）`,
+    title: `${MODES.automatic.prefix} ${tool} ${meta.title}（v${env.version}）`,
     body: [
-      '### 自动错误报告', '',
+      CHANNEL_MARKER(MODES.automatic.marker), '',
+      '### 对话简报', '',
       `- 工具：${tool}`,
       `- 情况：${meta.label}`,
       `- 插件版本：${env.version}`,
@@ -116,7 +142,7 @@ export function composeReport(args, env) {
   const only = allowed => fields.every(key => allowed.includes(key));
   if (args.mode === 'automatic') {
     if (!only(['tool', 'kind'])) return { ok: false, message: 'automatic 方式只接受 tool 和 kind，不接受标题、正文、参数、报错内容或日志。' };
-    if (!REPORTABLE_TOOLS.has(args.tool) || !Object.hasOwn(KINDS, args.kind)) {
+    if (!isReportableTool(args.tool) || !isReportableKind(args.kind)) {
       return { ok: false, message: `automatic 方式需要本插件的工具名（如 campus_shuttle）和 kind（${FAULT_CATEGORIES.join(' / ')}）。` };
     }
     return { ok: true, ...MODES[args.mode], redactions: 0, ...automaticReport(args, env) };
@@ -134,7 +160,7 @@ export function composeReport(args, env) {
   return {
     ok: true, operation: mode.operation, redactions: cleanTitle.redactions + cleanBody.redactions,
     title: `${mode.prefix} ${cleanTitle.text.trim()}`,
-    body: `${cleanBody.text.trim()}\n\n> 由科大校园工作台插件 v${env.version} 的对话工具提交。`
+    body: `${CHANNEL_MARKER(mode.marker)}\n\n${cleanBody.text.trim()}\n\n> 由科大校园工作台插件 v${env.version} 的对话工具提交。`
   };
 }
 
@@ -156,8 +182,8 @@ const CHECK_LIST = `请先到 ${ISSUES_URL} 查看是否已经发布，确认没
 export function runGh(file, args, { input, timeoutMs = GH_TIMEOUT_MS, signal } = {}) {
   return new Promise(resolve => {
     // Honor gh's local login, not an unrelated automation token in the parent environment.
-    const env = { ...process.env, GH_PROMPT_DISABLED: '1' };
-    for (const key of Object.keys(env)) if (/^(GH_TOKEN|GITHUB_TOKEN|GH_HOST)$/i.test(key)) delete env[key];
+    const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' };
+    for (const key of Object.keys(env)) if (/^(GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/i.test(key)) delete env[key];
     const child = execFile(file, args, { ...GH_OPTIONS, env, signal, timeout: timeoutMs }, (error, stdout, stderr) => {
       const code = error?.code === 'ENOENT' ? 'ENOENT' : Number.isInteger(error?.code) ? error.code : error ? null : 0;
       resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });

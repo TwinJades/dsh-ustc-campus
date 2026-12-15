@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createGunzip } from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CampusInputError, makeFault } from './faults.mjs';
+import { recycleOwned } from './recycle-owned.mjs';
+import { createUpdateHistory } from './update-history.mjs';
 
 export const PLUGIN_NAME = 'dsh-ustc-campus';
 export const REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-campus';
@@ -36,6 +38,7 @@ const MAX_REDIRECTS = 4;
 /** Hosts that serve GitHub release pages and their assets; a redirect anywhere else is refused. */
 const ALLOWED_HOSTS = new Set(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const UPDATES_DIR = 'updates';
+const HISTORY_DIR = 'history';
 const JOB_FILE = 'last-update.json';
 const TAG = /^v?((?:\d+\.\d+\.\d+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 const CORE = /^(\d+)\.(\d+)\.(\d+)$/;
@@ -325,18 +328,42 @@ export function inspectTgz(file, expectedVersion) {
   });
 }
 
+/** Resolve a `file:` install spec the way npm and the host do, or null when it is not one. */
+function fileSpecPath(spec, profileDir) {
+  const match = typeof spec === 'string' ? /^file:(.*)$/s.exec(spec) : null;
+  if (!match) return null;
+  let path = match[1].replace(/\\/g, '/').replace(/^~(?=$|\/)/, () => homedir());
+  if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+  if (!path) return null;
+  return resolve(isAbsolute(path) ? path : join(profileDir ?? '.', path));
+}
+/** A regular local package file that is not a symbolic link, or null when it cannot be used. */
+function sourceFile(spec, profileDir) {
+  const path = fileSpecPath(spec, profileDir);
+  if (!path) return null;
+  try {
+    const info = lstatSync(path);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_TGZ) return null;
+  } catch { return null; }
+  return path;
+}
 /**
  * `beforeReplace` is the host's `school.prepareReplacement`: called only once `replacing` is on disk
  * and a removal is about to unload this copy, it resolves to a function that makes this copy usable
  * again, and rejects while school work is in flight or the browser cannot be confirmed released.
  */
 export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fetch, manifest = readPackageInfo(), manager, beforeReplace = null,
-  timeouts = {}, pause = ms => new Promise(ok => { setTimeout(ok, ms); }) } = {}) {
+  timeouts = {}, pause = ms => new Promise(ok => { setTimeout(ok, ms); }), recycle = null } = {}) {
   const limits = { check: CHECK_TIMEOUT, download: DOWNLOAD_TIMEOUT, prepare: PREPARE_TIMEOUT, ...timeouts };
   const host = () => managerOf(ctx, manager);
   const updatesDir = join(dir, UPDATES_DIR);
+  const historyRoot = join(updatesDir, HISTORY_DIR);
+  const recycleFn = recycle ?? recycleOwned;
+  const history = createUpdateHistory({ updatesDir, inspectTgz, now, recycle: recycleFn });
   const state = { check: null, job: readJob(), beta: readPreference() };
   let checking = null, applying = null;
+  let historyDisabled = false, historyError = null, historyEntries = [], protectedHistory = new Set();
+  let ready = null;
 
   function readJob() {
     try {
@@ -620,38 +647,220 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   const OWN = new RegExp(`^${PLUGIN_NAME}-(\\S+?)\\.tgz(?:\\.[0-9a-f-]{36}\\.part|\\.part)?$`);
   /** A download older than this is not in flight and was left behind by an earlier run. */
   const STALE_PART = 10 * 60 * 1000;
-  /**
-   * Delete downloads abandoned by earlier runs and cached packages that are neither the running
-   * version's, the one being installed nor the one a manual fallback last handed to the user.
-   * A download still in flight is younger than the age limit and is left alone.
-   */
-  function sweep(keep) {
-    let names;
-    try { names = readdirSync(updatesDir); } catch { return; }
-    for (const name of names) {
-      const match = OWN.exec(name);
-      if (!match) continue;
-      const file = join(updatesDir, name);
-      if (name.endsWith('.part')) {
-        try { if (now() - statSync(file).mtimeMs > STALE_PART) remove(file); } catch { /* already gone */ }
-      } else if (!keep.has(name)) remove(file);
-    }
+  /** The version named by an updater-owned package path, or null for anything else. */
+  function versionOfPath(file) {
+    const match = OWN.exec(basename(String(file ?? '')));
+    return match ? match[1] : null;
   }
   /**
    * The packages that must survive a sweep right now: the running version's, the one being installed,
-   * the one a manual fallback last handed to the user and the tarball the profile is installed from.
+   * the one a manual fallback last handed to the user, the tarball the profile is installed from,
+   * versions referenced by the history index and the caller's explicit protections.
    */
-  const kept = extra => new Set([manifest.version, state.job?.toVersion, state.job?.localTgzPath?.match(OWN)?.[1], cachedVersion(installSource()),
-    ...extra].filter(Boolean).map(version => `${PLUGIN_NAME}-${version}.tgz`));
+  function protectedVersions(extra = []) {
+    const disk = readJob();
+    const jobs = [state.job, disk].filter(Boolean);
+    return new Set([
+      manifest.version,
+      ...jobs.flatMap(item => [item.fromVersion, item.toVersion, versionOfPath(item.localTgzPath)]),
+      cachedVersion(installSource()), ...protectedHistory, ...extra
+    ].filter(Boolean).map(String));
+  }
+  /**
+   * Delete downloads abandoned by earlier runs and cached packages that the on-disk history index
+   * explicitly evicted, unless something still references them. Files never tracked by the index
+   * and unrelated files stay; a download still in flight is younger than the age limit and stays.
+   */
+  function sweep() {
+    let names;
+    try { names = readdirSync(updatesDir); } catch { return; }
+    for (const name of names) {
+      if (!name.endsWith('.part')) continue;
+      const file = join(updatesDir, name);
+      try { if (now() - statSync(file).mtimeMs > STALE_PART) remove(file); } catch { /* already gone */ }
+    }
+  }
   /** The cached package a `file:` install spec names, when it is one this updater stores; other specs name none. */
   function cachedVersion(spec) {
-    const match = /^file:(.*)$/s.exec(spec ?? '');
-    if (!match) return null;
-    let path = match[1].replace(/\\/g, '/').replace(/^~(?=$|\/)/, () => homedir());
-    if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
-    if (!isAbsolute(path)) path = join(ctx?.profileContext?.dir ?? '.', path);
-    if (dirname(path) !== updatesDir) return null;
-    return OWN.exec(basename(path))?.[1];
+    const path = fileSpecPath(spec, ctx?.profileContext?.dir ?? '.');
+    if (!path || dirname(path) !== updatesDir) return null;
+    return versionOfPath(path);
+  }
+
+  function refreshProtected() {
+    try {
+      const versions = history.protectedVersions();
+      if (Array.isArray(versions)) protectedHistory = new Set(versions);
+    } catch { /* the cached set stays usable */ }
+  }
+  /**
+   * Recycle root cache packages for versions the history index evicted, only after the file's digest
+   * matches the evicted entry and nothing still references it. A failed recycle leaves the file.
+   */
+  async function cleanEvicted(evicted) {
+    if (!Array.isArray(evicted) || !evicted.length) return;
+    refreshProtected();
+    const keep = protectedVersions();
+    for (const item of evicted) {
+      const version = typeof item === 'string' ? item : item?.version;
+      const expected = typeof item === 'object' ? item?.sha256 : null;
+      if (typeof version !== 'string' || typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)
+        || keep.has(version) || !TAG.test(version)) continue;
+      const file = cachePath(version);
+      let info;
+      try { info = lstatSync(file); } catch { continue; }
+      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_TGZ) continue;
+      let actual;
+      try { actual = createHash('sha256').update(readFileSync(file)).digest('hex'); } catch { continue; }
+      if (actual !== expected) continue;
+      try { await recycleFn(file, updatesDir); } catch { /* keep the redundant file */ }
+    }
+  }
+  function absorbHistory(result) {
+    if (!result || typeof result !== 'object') return;
+    if (typeof result.historyError === 'string') historyError = result.historyError;
+    else if (result.historyError === null && result.ok !== false) historyError = null;
+    if (Array.isArray(result.entries)) historyEntries = result.entries;
+    if (Array.isArray(result.previous)) historyEntries = result.previous;
+    refreshProtected();
+  }
+  async function refreshHistory() {
+    if (historyDisabled) { historyEntries = []; return; }
+    try {
+      const listed = await history.list();
+      if (Array.isArray(listed.entries)) historyEntries = listed.entries;
+      if (typeof listed.error === 'string') historyError = listed.error;
+      refreshProtected();
+    } catch (error) { historyError = messageOf(error); }
+  }
+  /** A caller-controlled migration backup for the version this update replaced, when the job proves one. */
+  /**
+   * A manual fallback candidate only becomes a confirmed history switch when the running target,
+   * the profile's declared file: source, the candidate path and its digest all agree.
+   */
+  async function manualSourceAllowed(job, sourcePath) {
+    if (!job || job.state !== 'fallback_manual' || !job.localTgzPath) return true;
+    if (job.toVersion !== manifest.version) return true;
+    if (typeof job.localSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(job.localSha256)) return false;
+    if (!sourcePath) return false;
+    try {
+      const info = await inspectTgz(sourcePath, manifest.version);
+      return info.sha256 === job.localSha256;
+    } catch { return false; }
+  }
+  function externalKeep(extra = []) {
+    const disk = readJob();
+    const jobs = [state.job, disk].filter(Boolean);
+    return [...new Set([
+      manifest.version,
+      ...jobs.flatMap(item => [item.fromVersion, item.toVersion, versionOfPath(item.localTgzPath)]),
+      cachedVersion(installSource()), ...extra
+    ].filter(Boolean).map(String))];
+  }
+  function historyKeep(extra = []) {
+    return externalKeep(extra);
+  }
+  /** Whether the profile's local package source names a different version than the running copy. */
+  async function diskSourceMismatch() {
+    const path = sourceFile(installSource(), ctx?.profileContext?.dir ?? '.');
+    if (!path) return false;
+    try { await inspectTgz(path, manifest.version); return false; }
+    catch (error) { return /与目标版本不符/.test(error?.message ?? ''); }
+  }
+  function migrationBackup(lastUpdate) {
+    if (!lastUpdate || typeof lastUpdate !== 'object') return null;
+    const { fromVersion: from, toVersion: to, state: jobState, fromSha256 } = lastUpdate;
+    if (typeof from !== 'string' || typeof to !== 'string' || from === to || to !== manifest.version) return null;
+    if (!['replacing', 'updated_hot', 'restart_required'].includes(jobState)) return null;
+    if (Number.isNaN(compareVersions(from, '0.0.0')) || Number.isNaN(compareVersions(to, '0.0.0'))) return null;
+    if (typeof fromSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fromSha256)) return null;
+    const file = join(updatesDir, from, `${PLUGIN_NAME}-${from}.tgz`);
+    let info;
+    try { info = lstatSync(file); } catch { return null; }
+    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > MAX_TGZ) return null;
+    try {
+      const actual = createHash('sha256').update(readFileSync(file)).digest('hex');
+      if (actual !== fromSha256) return null;
+    } catch { return null; }
+    return { version: from, file };
+  }
+  function historySource(spec) {
+    return sourceFile(spec, ctx?.profileContext?.dir ?? '.');
+  }
+  async function bootstrap() {
+    try {
+      const lastUpdate = readJob();
+      const sourcePath = historySource(installSource());
+      const source = await manualSourceAllowed(lastUpdate, sourcePath) ? sourcePath : null;
+      const migration = migrationBackup(lastUpdate);
+      const result = await history.initialize({ version: manifest.version, source, lastUpdate, migration, keep: historyKeep() });
+      absorbHistory(result);
+      if (result?.ok === false) {
+        if (typeof result.historyError === 'string') historyDisabled = true;
+        else if (typeof result.error === 'string') historyError = result.error;
+      }
+      await cleanEvicted(result?.evicted);
+    } catch (error) {
+      historyError = messageOf(error);
+      historyDisabled = true;
+    }
+    reconcile();
+    sweep();
+  }
+  async function beginHistory(version, localTgzPath, direction) {
+    if (historyDisabled) return { ok: true, skipped: true };
+    try {
+      const snap = history.snapshot();
+      if (snap?.error) return { ok: false, error: snap.error, historyError: snap.historyError };
+      const current = snap.current?.version === manifest.version ? snap.current : null;
+      if (direction === 'rollback') {
+        const target = (snap.previous ?? []).find(entry => entry?.version === version) ?? null;
+        if (!target) return { ok: false, error: '目标版本不在受管历史中', historyError: null };
+      }
+      const to = direction === 'rollback' ? { version } : { version, file: localTgzPath };
+      const result = await history.begin({ from: current, to });
+      if (result?.ok === false) {
+        const failure = result.error ?? result.historyError ?? '无法记录历史版本事务';
+        if (typeof result.historyError === 'string') { historyError = result.historyError; historyDisabled = true; }
+        return { ...result, ok: false, error: failure };
+      }
+      absorbHistory(result);
+      refreshProtected();
+      return { ...(result ?? { ok: true }), fromSha256: current?.sha256 ?? result?.pending?.from?.sha256 ?? null };
+    } catch (error) {
+      return { ok: false, error: messageOf(error), historyError: null };
+    }
+  }
+  async function settleHistory(version, applied, sha256 = null) {
+    if (historyDisabled) return { ok: true, skipped: true };
+    let result;
+    try {
+      result = await history.settle({
+        version, applied, keep: historyKeep(), ...(typeof sha256 === 'string' && /^[0-9a-f]{64}$/.test(sha256) ? { sha256 } : {})
+      });
+    }
+    catch (error) {
+      historyError = messageOf(error);
+      return { ok: false, historyError };
+    }
+    absorbHistory(result);
+    if (result?.ok === false) {
+      if (typeof result.historyError === 'string') { historyError = result.historyError; historyDisabled = true; }
+      else if (typeof result.error === 'string') {
+        historyError = result.error;
+        if (applied) {
+          try {
+            await history.settle({
+              version, applied: false, keep: historyKeep(),
+              ...(typeof sha256 === 'string' && /^[0-9a-f]{64}$/.test(sha256) ? { sha256 } : {})
+            });
+          } catch { /* the pending transaction stays for the next start */ }
+        }
+      }
+    }
+    await cleanEvicted(result?.evicted);
+    await refreshHistory();
+    return result ?? { ok: true };
   }
 
   /**
@@ -700,7 +909,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   /** Bring a verified tarball of `version` into the cache: reuse one already there after checking it again. */
   async function stage(url, version) {
     const target = cachePath(version);
-    sweep(kept([version]));
+    sweep();
     if (existsSync(target)) {
       try { return await inspectTgz(target, version); }
       catch { remove(target); }
@@ -724,10 +933,10 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
       throw new CampusInputError(state.beta ? '目标版本不是 Beta 版本' : '未启用 Beta，无法安装预发行版本');
     }
     if (applying) {
-      if (applying.target !== target) throw new CampusInputError('已有更新正在进行，请稍候');
-      return applying.promise;
+      if (applying.kind === 'update' && applying.target === target) return applying.promise;
+      throw new CampusInputError('已有更新正在进行，请稍候');
     }
-    const entry = { target, promise: null };
+    const entry = { kind: 'update', target, promise: null };
     entry.promise = runApply(target).finally(() => { if (applying === entry) applying = null; });
     applying = entry;
     return entry.promise;
@@ -736,6 +945,14 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   async function runApply(targetVersion) {
     let version = targetVersion, touching = false;
     try {
+      await ready;
+      if (await diskSourceMismatch()) {
+        return job('failed', {
+          toVersion: targetVersion && compareVersions(targetVersion, manifest.version) > 0 ? targetVersion : null,
+          fault: makeFault('update', 'update_failed'),
+          message: '磁盘安装源与当前运行版本不一致，请先重启 DSH 或恢复安装来源后再试。'
+        });
+      }
       if (version && compareVersions(version, manifest.version) <= 0) throw new UpdaterError('目标版本不高于当前版本');
       let tgzUrl;
       if (version) {
@@ -749,11 +966,18 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
         version = check.latestVersion; tgzUrl = check.tgzUrl;
       }
       const localTgzPath = cachePath(version);
-      await stage(tgzUrl, version);
-      if (!host()) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+      const staged = await stage(tgzUrl, version);
+      if (!host()) return job('fallback_manual', { toVersion: version, localTgzPath, localSha256: staged.sha256, copyHint: localTgzPath,
         message: `已下载新版安装包，当前宿主不支持自动替换。${MANUAL}` });
       touching = true;
-      return await replace(version, localTgzPath);
+      const result = await replace(version, localTgzPath, { sha256: staged.sha256 });
+      if (result.state === 'fallback_manual' && result.localTgzPath === localTgzPath) {
+        const saved = { ...result, localSha256: staged.sha256 };
+        state.job = saved;
+        writeJob(saved);
+        return saved;
+      }
+      return result;
     } catch (error) {
       if (error instanceof CampusInputError) throw error;
       const target = version && compareVersions(version, manifest.version) > 0 ? version : null;
@@ -761,6 +985,95 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
         toVersion: target,
         fault: makeFault('update', 'update_failed'),
         message: `更新失败，${touching ? '插件可能已被移除，请手动重新安装' : '旧版未受影响'}：${messageOf(error)}`
+      });
+    }
+  }
+
+  /** Roll back to an archived historical version through the same replacement path. */
+  function rollback(data = {}) {
+    if (data == null || typeof data !== 'object' || Array.isArray(data)) throw new CampusInputError('回退参数无效');
+    const keys = Object.keys(data);
+    if (keys.length !== 1 || keys[0] !== 'targetVersion') throw new CampusInputError('回退参数无效');
+    const target = requestedVersion(data.targetVersion);
+    if (target === manifest.version) throw new CampusInputError('不能回退到当前版本');
+    if (applying) {
+      if (applying.kind === 'rollback' && applying.target === target) return applying.promise;
+      throw new CampusInputError('已有更新正在进行，请稍候');
+    }
+    const entry = { kind: 'rollback', target, promise: null };
+    entry.promise = runRollback(target).finally(() => { if (applying === entry) applying = null; });
+    applying = entry;
+    return entry.promise;
+  }
+
+  /** Check that an archive path is an ordinary file inside the managed history root, without links. */
+  function safeHistoryArchive(entry) {
+    if (!entry || typeof entry !== 'object' || typeof entry.version !== 'string' || entry.version.length > 64
+      || !TAG.test(entry.version) || typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) return null;
+    let rootInfo;
+    try { rootInfo = lstatSync(historyRoot); } catch { return null; }
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return null;
+    const file = join(historyRoot, entry.sha256, `${PLUGIN_NAME}-${entry.version}.tgz`);
+    let current = historyRoot;
+    for (const part of relative(historyRoot, file).split(sep)) {
+      current = join(current, part);
+      let info;
+      try { info = lstatSync(current); } catch { return null; }
+      if (info.isSymbolicLink()) return null;
+      if (current === file ? !info.isFile() : !info.isDirectory()) return null;
+    }
+    try { if (lstatSync(file).size > MAX_TGZ) return null; } catch { return null; }
+    return file;
+  }
+
+  async function runRollback(targetVersion) {
+    let touching = false;
+    try {
+      await ready;
+      if (await diskSourceMismatch()) {
+        return job('failed', {
+          toVersion: targetVersion, localTgzPath: null, direction: 'rollback',
+          fault: makeFault('update', 'rollback_failed'),
+          message: '磁盘安装源与当前运行版本不一致，请先重启 DSH 或恢复安装来源后再试。'
+        });
+      }
+      if (historyDisabled) throw new UpdaterError('历史版本索引不可用，无法回退');
+      const snap = history.snapshot();
+      if (snap.error) throw new UpdaterError(`历史版本索引不可用：${snap.error}`);
+      absorbHistory(snap);
+      const entry = snap.previous.find(item => item?.version === targetVersion) ?? null;
+      if (!entry) throw new CampusInputError('目标版本不在可回退的历史版本中');
+      const expected = safeHistoryArchive(entry);
+      if (!expected) throw new UpdaterError('历史版本安装包路径无效或不是普通文件');
+      const resolved = await history.resolve(targetVersion);
+      if (!resolved.ok) throw new UpdaterError(resolved.error || '历史版本安装包缺失或校验失败');
+      if (typeof resolved.path !== 'string' || resolved.entry.version !== targetVersion
+        || resolved.entry.sha256 !== entry.sha256) throw new UpdaterError('历史版本安装包缺失或校验失败');
+      if (resolved.path !== expected) throw new UpdaterError('历史版本安装包路径越界');
+      const verified = await inspectTgz(expected, targetVersion);
+      if (verified.sha256 !== entry.sha256) throw new UpdaterError('历史版本安装包校验失败');
+      await refreshHistory();
+      if (!host()) {
+        return job('fallback_manual', {
+          toVersion: targetVersion, localTgzPath: expected, localSha256: entry.sha256, copyHint: expected, direction: 'rollback',
+          message: `已校验历史版本安装包，当前宿主不支持自动替换。${MANUAL}`
+        });
+      }
+      touching = true;
+      const result = await replace(targetVersion, expected, { direction: 'rollback', sha256: entry.sha256 });
+      if (result.state === 'fallback_manual' && result.localTgzPath === expected) {
+        const saved = { ...result, localSha256: entry.sha256 };
+        state.job = saved;
+        writeJob(saved);
+        return saved;
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof CampusInputError) throw error;
+      return job('failed', {
+        toVersion: targetVersion, localTgzPath: null, direction: 'rollback',
+        fault: makeFault('update', 'rollback_failed'),
+        message: `回退失败，${touching ? '当前版本可能已被移除，请手动重新安装' : '当前版本未受影响'}：${messageOf(error)}`
       });
     }
   }
@@ -791,60 +1104,100 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
    * Without HMR, or when the host answers `stop-profile` to the removal, the new version is installed
    * directly and takes effect after a restart.
    */
-  async function replace(version, localTgzPath) {
+  async function replace(version, localTgzPath, { direction = null, sha256 = null } = {}) {
+    const rollback = direction === 'rollback';
+    const dirPatch = rollback ? { direction: 'rollback' } : {};
+    const untouched = rollback ? '当前版本未动' : '旧版未动';
     // One service object for the whole replacement: this plugin is unloaded part-way through, after
     // which looking it up again through the context is not reliable.
     const service = host();
     const previousSpec = await previousSourceOf(service);
     const hmr = hasHmr();
     let removed = null, installed = null, restored = null, resume = null;
+    let pendingRecorded = false, leavePending = false;
+    const began = await beginHistory(version, localTgzPath, direction);
+    if (began?.ok === false) {
+      const failure = began.error ?? began.historyError;
+      if (typeof failure === 'string') historyError = failure;
+      return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
+        fault: makeFault('update', 'update_state_write_failed'),
+        message: `${rollback ? '无法保存还原状态，当前版本未动' : '无法保存更新状态，旧版未动'}。${MANUAL}` });
+    }
+    pendingRecorded = !began?.skipped;
+    const targetSha = (typeof sha256 === 'string' && /^[0-9a-f]{64}$/.test(sha256))
+      ? sha256 : began?.pending?.to?.sha256 ?? null;
+    const fromSha = began?.fromSha256 ?? began?.pending?.from?.sha256 ?? null;
     try {
       if (hmr) {
-        const pending = { state: 'replacing', fromVersion: manifest.version, toVersion: version, localTgzPath,
-          message: '正在替换插件', copyHint: null, restartRequired: false, updatedAt: now() };
-        if (!writeJob(pending)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+        const pending = { state: 'replacing', fromVersion: manifest.version, toVersion: version, localTgzPath, ...dirPatch,
+          ...(fromSha ? { fromSha256: fromSha } : {}),
+          message: rollback ? '正在还原插件' : '正在替换插件', copyHint: null, restartRequired: false, updatedAt: now() };
+        if (!writeJob(pending)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
           fault: makeFault('update', 'update_state_write_failed'),
-          message: `无法保存更新状态，旧版未动。${MANUAL}` });
+          message: `${rollback ? '无法保存还原状态，当前版本未动' : '无法保存更新状态，旧版未动'}。${MANUAL}` });
         if (typeof beforeReplace === 'function') {
           const prepared = await prepare();
-          if (prepared.timedOut) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+          if (prepared.timedOut) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
             fault: makeFault('update', 'update_release_timeout'),
-            message: `未能确认学校浏览器已关闭，为免打断正在进行的学校操作，旧版未动。请等登录或查询结束后重试。${MANUAL}` });
-          if (prepared.error) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+            message: `未能确认学校浏览器已关闭，为免打断正在进行的学校操作，${untouched}。请等登录或查询结束后重试。${MANUAL}` });
+          if (prepared.error) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
             fault: makeFault('update', 'update_release_failed'),
-            message: `无法替换旧版，已保留旧版：${messageOf(prepared.error)}。请等登录或查询结束后重试。${MANUAL}` });
+            message: `无法${rollback ? '还原' : '替换旧版'}，已保留${rollback ? '当前版本' : '旧版'}：${messageOf(prepared.error)}。请等登录或查询结束后重试。${MANUAL}` });
           resume = typeof prepared.resume === 'function' ? prepared.resume : null;
         }
         removed = await settled(() => service.removeBundle(PLUGIN_NAME));
         if (!succeeded(removed) && removed.error?.code !== 'stop-profile') {
           const held = await installedBundle(service);
           if (held?.version === manifest.version && held.enabled !== false && !held.error) {
-            return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+            return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
               fault: makeFault('update', 'update_remove_failed'),
-              message: `无法替换旧版，已保留旧版：${diagnostic(removed)}。${MANUAL}` });
+              message: `无法${rollback ? '还原' : '替换旧版'}，已保留${rollback ? '当前版本' : '旧版'}：${diagnostic(removed)}。${MANUAL}` });
           }
-          return unrecovered(version, localTgzPath, removed, null, '旧版移除失败');
+          return unrecovered(version, localTgzPath, removed, null, rollback ? '当前版本移除失败' : '旧版移除失败', direction);
         }
       }
       installed = await settled(() => service.installBundle(localTgzPath, wanted(version)));
-      if (succeeded(installed)) return done(installed, version, localTgzPath);
+      if (succeeded(installed)) {
+        if (installed.application === 'restart-required') {
+          // The target becomes current only when a later start observes its manifest; the pending
+          // transaction stays on disk until then.
+          leavePending = true;
+        } else {
+          if (pendingRecorded) {
+            pendingRecorded = false;
+            await settleHistory(version, true, targetSha);
+          }
+          state.check = null;
+        }
+        return done(installed, version, localTgzPath, direction, fromSha);
+      }
       // A failed enable keeps the new dependency on disk while a failed package step restores the old one,
       // so only the host's own listing says which version the profile holds now.
       const held = (await installedBundle(service))?.version;
-      if (held === manifest.version) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+      if (held === manifest.version) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
         fault: makeFault('update', 'update_install_failed'),
-        message: `宿主安装新版失败，旧版未受影响：${diagnostic(installed)}。${MANUAL}` });
+        message: rollback
+          ? `宿主安装历史版本失败，当前版本未受影响：${diagnostic(installed)}。${MANUAL}`
+          : `宿主安装新版失败，旧版未受影响：${diagnostic(installed)}。${MANUAL}` });
       if (previousSpec && held === version && hmr && succeeded(removed)) {
         const discarded = await settled(() => service.removeBundle(PLUGIN_NAME));
-        if (!succeeded(discarded)) return unrecovered(version, localTgzPath, installed, discarded);
+        if (!succeeded(discarded)) return unrecovered(version, localTgzPath, installed, discarded,
+          rollback ? '当前版本未能恢复' : '旧版未能恢复', direction);
       }
       const restoreAllowed = previousSpec && (held !== version || !hmr || succeeded(removed));
       restored = restoreAllowed ? await settled(() => service.installBundle(previousSpec, wanted(manifest.version))) : null;
-      if (succeeded(restored)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath,
+      if (succeeded(restored)) return job('fallback_manual', { toVersion: version, localTgzPath, copyHint: localTgzPath, ...dirPatch,
         fault: makeFault('update', 'update_install_failed'),
-        message: `宿主安装新版失败，已恢复旧版：${diagnostic(installed)}。${MANUAL}` });
-      return unrecovered(version, localTgzPath, installed, restored);
+        message: rollback
+          ? `宿主安装历史版本失败，已恢复原版本：${diagnostic(installed)}。${MANUAL}`
+          : `宿主安装新版失败，已恢复旧版：${diagnostic(installed)}。${MANUAL}` });
+      return unrecovered(version, localTgzPath, installed, restored,
+        rollback ? '当前版本未能恢复' : '旧版未能恢复', direction);
     } finally {
+      if (pendingRecorded && !leavePending) {
+        pendingRecorded = false;
+        await settleHistory(version, false, targetSha);
+      }
       // An answer of `applied` means the host swapped this copy out, or loaded another in its place;
       // otherwise this copy keeps running and must not stay closed for school work.
       const swapped = [removed, installed, restored].some(result => result?.application === 'applied');
@@ -879,15 +1232,24 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
       return { application: 'failed', error: { diagnostic: messageOf(error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) } };
     }
   }
-  function done(installed, version, path) {
+  function done(installed, version, path, direction = null, fromSha256 = null) {
     const restartRequired = installed.application === 'restart-required';
-    return job(restartRequired ? 'restart_required' : 'updated_hot', { toVersion: version, localTgzPath: path, restartRequired,
-      message: restartRequired ? '新版已安装，请重启 DSH 生效' : '已更新到最新版本' });
+    const rollback = direction === 'rollback';
+    return job(restartRequired ? 'restart_required' : 'updated_hot', {
+      toVersion: version, localTgzPath: path, restartRequired,
+      ...(rollback ? { direction: 'rollback' } : {}),
+      ...(typeof fromSha256 === 'string' && /^[0-9a-f]{64}$/.test(fromSha256) ? { fromSha256 } : {}),
+      message: restartRequired
+        ? (rollback ? '历史版本已安装，请重启 DSH 生效' : '新版已安装，请重启 DSH 生效')
+        : (rollback ? `已回退到历史版本 v${version}` : '已更新到最新版本')
+    });
   }
   /** The running copy is gone and could not be brought back: say so plainly and leave the package for a manual install. */
-  function unrecovered(version, path, failed, restore, outcome = '旧版未能恢复') {
-    const detail = restore ? `；恢复旧版也失败（${diagnostic(restore)}）` : '';
+  function unrecovered(version, path, failed, restore, outcome = '旧版未能恢复', direction = null) {
+    const rollback = direction === 'rollback';
+    const detail = restore ? `；${rollback ? '恢复原版本' : '恢复旧版'}也失败（${diagnostic(restore)}）` : '';
     return job('fallback_manual', { toVersion: version, localTgzPath: path, copyHint: path,
+      ...(rollback ? { direction: 'rollback' } : {}),
       fault: makeFault('update', 'update_unrecovered'),
       message: `${outcome}（${diagnostic(failed)}）${detail}，插件当前不可用。${MANUAL}` });
   }
@@ -919,23 +1281,64 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     const job = readJob() ?? state.job;
     if (job.state !== 'replacing') { state.job = job; return; }
     if (job.toVersion !== manifest.version) return;
-    state.job = { ...job, state: 'updated_hot', restartRequired: false, message: '已更新至最新版', updatedAt: now() };
+    state.job = { ...job, state: 'updated_hot', restartRequired: false,
+      message: job.direction === 'rollback' ? `已回退到历史版本 v${manifest.version}` : '已更新至最新版', updatedAt: now() };
     writeJob(state.job);
   }
-  /** Drop what earlier runs left behind; the running, pending and fallback packages stay. */
-  sweep(kept([]));
+
+  function validateInfo(data) {
+    if (data == null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length) throw new CampusInputError('插件信息参数无效');
+  }
 
   function info(data = {}) {
-    if (data == null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length) throw new CampusInputError('插件信息参数无效');
+    validateInfo(data);
     reconcile();
     const job = state.job;
-    const obsolete = job?.toVersion && (compareVersions(job.toVersion, manifest.version) < 0
-      || (job.toVersion === manifest.version && job.state !== 'updated_hot'));
+    // A rollback job names a lower version while it runs and may point at a historical Beta; only an
+    // unrelated running version or a stale non-hot outcome hides it.
+    const obsolete = job?.direction === 'rollback'
+      ? job.toVersion && ((manifest.version !== job.fromVersion && manifest.version !== job.toVersion)
+        || (manifest.version === job.toVersion && job.state !== 'updated_hot'))
+      : job?.toVersion && (compareVersions(job.toVersion, manifest.version) < 0
+        || (job.toVersion === manifest.version && job.state !== 'updated_hot'));
     // A manual fallback to a Beta package is not shown once Beta is off, so nothing points at that package.
-    const offChannel = job?.state === 'fallback_manual' && !state.beta && typeof job.toVersion === 'string' && prereleaseOf(job.toVersion);
+    // An explicit rollback to a historical Beta is allowed regardless of the channel and keeps its job.
+    const offChannel = job?.direction !== 'rollback' && job?.state === 'fallback_manual' && !state.beta
+      && typeof job.toVersion === 'string' && prereleaseOf(job.toVersion);
+    const seen = new Set();
+    const historyList = [];
+    for (const entry of historyEntries) {
+      if (!entry || typeof entry.version !== 'string' || entry.version === manifest.version || seen.has(entry.version)) continue;
+      seen.add(entry.version);
+      historyList.push({ version: entry.version, installedAt: Number.isFinite(entry.installedAt) ? entry.installedAt : null });
+    }
     return { name: PLUGIN_NAME, version: manifest.version, repositoryUrl: REPOSITORY_URL, releasesUrl: RELEASES_URL,
       installSource: installSource(), ...capability(), betaEnabled: state.beta, latestCheck: state.check,
+      history: historyList, historyError: historyError ?? null,
       updateJob: obsolete || offChannel ? null : job };
   }
-  return { info, setBeta, checkUpdate, applyUpdate };
+
+  async function desktopInfo(data = {}) {
+    validateInfo(data);
+    await ready;
+    if (!historyDisabled) {
+      try {
+        const lastUpdate = readJob();
+        const result = await history.refresh({ version: manifest.version, lastUpdate, keep: historyKeep() });
+        absorbHistory(result);
+        await cleanEvicted(result?.evicted);
+        if (result?.ok === false) {
+          const failure = result.historyError ?? result.error;
+          if (typeof failure === 'string') historyError = failure;
+          if (result.historyError) historyDisabled = true;
+        }
+      } catch (error) { historyError = messageOf(error); }
+      await refreshHistory();
+    }
+    reconcile();
+    return info(data);
+  }
+  // Startup protection and archiving are deferred until after this synchronous setup returns.
+  ready = Promise.resolve().then(bootstrap);
+  return { info, desktopInfo, setBeta, checkUpdate, applyUpdate, rollback };
 }

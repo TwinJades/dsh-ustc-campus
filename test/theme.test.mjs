@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  THEME_STORAGE_KEY,
+  THEME_STORAGE_KEY, hasCampusPreferences,
   getNavOrder,
   getResolvedTheme,
   getThemePalette,
@@ -195,4 +195,19 @@ test('a retired saved palette falls back to the retained default before a new se
       assert.equal(getResolvedTheme(), 'dark');
     } finally { env.cleanup(); }
   }
+});
+
+test('tour protects existing local preferences and unavailable storage', () => {
+  const env = installThemeEnv({});
+  try {
+    assert.equal(hasCampusPreferences(), false);
+    for (const name of ['theme', 'palette', 'interests', 'navigation']) {
+      const key = `ustc-campus.${name}`;
+      env.storage.setItem(key, '');
+      assert.equal(hasCampusPreferences(), true);
+      env.storage.removeItem(key);
+    }
+    env.storage.getItem = () => { throw new Error('blocked'); };
+    assert.equal(hasCampusPreferences(), true);
+  } finally { env.cleanup(); }
 });

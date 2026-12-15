@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -2090,4 +2092,277 @@ test('班车调休字段经 stdio 保留：调休上班、法定节假日与手�
 
   const weekday = parseText(await client.callTool({ name: 'campus_shuttle', arguments: { fromCampus: '东区', toCampus: '西区', date: '2026-12-03' } }));
   assert.deepEqual([weekday.autoScheduleType, weekday.dayBasis, weekday.dayBadge], ['workday', 'weekend_rule', '工作日']);
+});
+
+async function waitForNotifications(calls, count, timeout = 3000) {
+  const deadline = Date.now() + timeout;
+  while (calls.length < count) {
+    if (Date.now() > deadline) throw new Error(`expected ${count} feedback notifications, got ${calls.length}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test('feedback-fault handler accepts only whitelisted {tool,kind} and forwards sanitized faults', async () => {
+  assert.equal(Object.hasOwn(createHostHandlers({ ustcCampus: {} }), 'feedback-fault'), false);
+  const calls = [];
+  const handlers = createHostHandlers({
+    ustcCampus: {
+      observeFault(tool, fault) { calls.push({ tool, fault }); }
+    }
+  });
+  assert.equal(typeof handlers['feedback-fault'], 'function');
+  assert.deepEqual(handlers['feedback-fault']({ tool: 'school_timetable_status', kind: 'browser' }), { ok: true });
+  assert.deepEqual(calls, [{ tool: 'school_timetable_status', fault: { category: 'browser', reportable: true } }]);
+  assert.deepEqual(Object.keys(calls[0].fault).sort(), ['category', 'reportable']);
+
+  for (const args of [
+    null, [], {}, { tool: 'school_timetable_status' }, { kind: 'browser' },
+    { tool: 'school_timetable_status', kind: 'browser', message: 'PRIVATE RAW' },
+    { tool: 'school_timetable_status', kind: 'browser', code: 'private_code' },
+    { tool: 'campus_report_issue', kind: 'internal' }, { tool: 'campus_fake_tool', kind: 'browser' },
+    { tool: 'school_timetable_status', kind: 'arbitrary_private_value' },
+    { tool: '__proto__', kind: 'internal' }, { tool: 'constructor', kind: 'internal' },
+    { tool: 'school_timetable_status', kind: 'constructor' }
+  ]) {
+    assert.deepEqual(handlers['feedback-fault'](args), { ok: false });
+  }
+  assert.equal(calls.length, 1);
+
+  const throwing = createHostHandlers({ ustcCampus: { observeFault() { throw new Error('private raw'); } } });
+  assert.deepEqual(throwing['feedback-fault']({ tool: 'campus_shuttle', kind: 'timeout' }), { ok: true });
+  const rejecting = createHostHandlers({ ustcCampus: { observeFault: () => Promise.reject(new Error('private raw')) } });
+  assert.deepEqual(rejecting['feedback-fault']({ tool: 'campus_shuttle', kind: 'timeout' }), { ok: true });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+});
+
+test('MCP feedback-fault reports generated offers asynchronously without changing results', async (t) => {
+  const calls = [];
+  let summaryResult = {
+    state: 'unavailable', reason: 'browser_launch_failed', message: 'PRIVATE RAW TEXT',
+    fault: { category: 'browser', code: 'browser_launch_failed', reportable: true }
+  };
+  let mode = 'ok';
+  const observeFault = (tool, fault) => {
+    calls.push({ tool, fault });
+    if (mode === 'throw') throw new Error('observer failed');
+    if (mode === 'reject') return Promise.reject(new Error('observer rejected'));
+    if (mode === 'hang') return new Promise(() => {});
+  };
+  const withoutObserver = await registrationFor(t, async () => ({ state: 'connected', count: 1 }));
+  assert.equal(withoutObserver.env.CAMPUS_MCP_FEEDBACK, undefined);
+
+  const uncertainId = '00000000-0000-4000-8000-000000000001';
+  const timeoutId = '00000000-0000-4000-8000-000000000002';
+  const verifiedId = '00000000-0000-4000-8000-000000000003';
+  const entry = await registrationFor(t, async () => summaryResult, {
+    campus: { observeFault },
+    libraryBooking: {
+      status: async ({ planId }) => {
+        if (planId === timeoutId) throw Object.assign(new Error('timeout'), { code: 'IPC_TIMEOUT' });
+        if (planId === uncertainId) {
+          return {
+            state: 'uncertain', campus: '西区图书馆', operation: 'reserve', planId,
+            requestSent: true, accepted: null, requiresUserAction: false, untrustedContent: true,
+            fault: { category: 'uncertain', code: 'library_receipt_uncertain', reportable: true }
+          };
+        }
+        return { state: 'verified', planId };
+      }
+    }
+  });
+  assert.equal(entry.env.CAMPUS_MCP_FEEDBACK, '1');
+  const client = await connect(t, entry);
+  const toolNames = (await client.listTools()).tools.map((tool) => tool.name);
+  assert.equal(toolNames.includes('feedback-fault'), false, 'no model-facing tool is added');
+  assert.equal(toolNames.includes('school_timetable_status'), true);
+  assert.equal(toolNames.includes('library_booking_status'), true);
+
+  const status = parseText(await client.callTool({ name: 'school_timetable_status', arguments: {} }));
+  assert.equal(status.report?.args?.tool, 'school_timetable_status');
+  assert.equal(status.report?.args?.kind, 'browser');
+  await waitForNotifications(calls, 1);
+  assert.deepEqual(calls[0], { tool: 'school_timetable_status', fault: { category: 'browser', reportable: true } });
+  assert.doesNotMatch(JSON.stringify(calls), /PRIVATE|browser_launch_failed|message/);
+
+  const lib = parseText(await client.callTool({ name: 'library_booking_status', arguments: { planId: uncertainId } }));
+  assert.equal(lib.report?.args?.kind, 'uncertain');
+  await waitForNotifications(calls, 2);
+  assert.deepEqual(calls[1], { tool: 'library_booking_status', fault: { category: 'uncertain', reportable: true } });
+
+  const timeoutResult = await client.callTool({ name: 'library_booking_status', arguments: { planId: timeoutId } });
+  assert.equal(timeoutResult.isError, true);
+  const timeout = JSON.parse(timeoutResult.content.at(-1).text);
+  assert.equal(timeout.report?.args?.kind, 'timeout');
+  await waitForNotifications(calls, 3);
+  assert.deepEqual(calls[2], { tool: 'library_booking_status', fault: { category: 'timeout', reportable: true } });
+
+  summaryResult = { state: 'connected', count: 3 };
+  const healthy = parseText(await client.callTool({ name: 'school_timetable_status', arguments: {} }));
+  assert.equal(healthy.report, undefined);
+  const verified = parseText(await client.callTool({ name: 'library_booking_status', arguments: { planId: verifiedId } }));
+  assert.equal(verified.report, undefined);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(calls.length, 3, 'healthy and verified results emit nothing');
+
+  summaryResult = {
+    state: 'unavailable', reason: 'browser_launch_failed', message: 'PRIVATE RAW TEXT',
+    fault: { category: 'browser', code: 'browser_launch_failed', reportable: true }
+  };
+  for (const [nextMode, expected] of [['throw', 4], ['reject', 5], ['hang', 6]]) {
+    mode = nextMode;
+    const started = Date.now();
+    const out = parseText(await Promise.race([
+      client.callTool({ name: 'school_timetable_status', arguments: {} }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('tool blocked on feedback observer')), 2000))
+    ]));
+    assert.equal(out.report?.args?.kind, 'browser', nextMode);
+    await waitForNotifications(calls, expected);
+    assert.ok(Date.now() - started < 2000, nextMode);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(calls.length, 6, 'observer failures do not retry or recurse');
+
+  mode = 'ok';
+  const offlineEntry = { ...entry, env: { ...entry.env } };
+  delete offlineEntry.env.CAMPUS_MCP_PIPE;
+  delete offlineEntry.env.CAMPUS_MCP_IPC_TOKEN;
+  const offlineClient = await connect(t, offlineEntry);
+  const offline = parseText(await offlineClient.callTool({ name: 'school_timetable_status', arguments: {} }));
+  assert.equal(offline.status, 'unavailable');
+  assert.equal(calls.length, 6, 'missing pipe swallows the feedback notification');
+});
+
+test('native tools forward only reportable sanitized faults to observeFault and never observe the report tool', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-tools-observe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const toolsUrl = new URL('../src/tools.mjs', import.meta.url).href;
+  const stub = name => `data:text/javascript,${encodeURIComponent(name === 'dsh-tools' ? 'export const defineTool = tool => tool;' : 'export const inject = []; export function apply() {}')}`;
+  const hook = join(dir, 'hooks.mjs'), child = join(dir, 'child.mjs'), outPath = join(dir, 'out.json');
+  writeFileSync(hook, `export async function resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-tools') return { url: ${JSON.stringify(stub('dsh-tools'))}, shortCircuit: true };
+    if (specifier.startsWith('@deepseek-ai/')) return { url: ${JSON.stringify(stub('other'))}, shortCircuit: true };
+    return next(specifier, context);
+  }`);
+  writeFileSync(child, `
+    import { register } from 'node:module';
+    import { writeFileSync } from 'node:fs';
+    register(${JSON.stringify(pathToFileURL(hook).href)});
+    const { apply } = await import(${JSON.stringify(toolsUrl)});
+    const calls = [];
+    let observeMode = 'ok';
+    const observeFault = (tool, fault, ...rest) => {
+      calls.push({ tool, fault, restCount: rest.length });
+      if (observeMode === 'throw') throw new Error('observer failed');
+      if (observeMode === 'reject') return Promise.reject(new Error('observer rejected'));
+      if (observeMode === 'hang') return new Promise(() => {});
+    };
+    const registered = new Map(), scopes = [];
+    const ctx = {
+      ustcCampus: {
+        observeFault,
+        saveEvent: ({ id }) => {
+          if (id === 'throw') throw new Error('PRIVATE RAW FAILURE');
+          if (id === 'input') throw Object.assign(new Error('bad input'), { name: 'CampusInputError' });
+          if (id === 'not-found') return { state: 'not_found', message: 'not found' };
+          if (id === 'fault-result') return { state: 'unavailable', message: 'PRIVATE RAW', fault: { category: 'storage', code: 'storage_error', reportable: true } };
+          return { state: 'saved', item: { id, title: 'x', date: '2026-12-08' } };
+        }
+      },
+      ustcLibraryBooking: {
+        confirm: async ({ planId }) => {
+          if (planId === 'uncertain-plan') return { state: 'uncertain', planId, message: '待核实', requestSent: true };
+          if (planId === 'throw-plan') throw new Error('PRIVATE SUBMIT FAILURE');
+          if (planId === 'auth-plan') throw Object.assign(new Error('login required'), { code: 'SCHOOL_NOT_CONNECTED' });
+          if (planId === 'not-found') return { state: 'not_found', planId };
+          return { state: 'verified', planId };
+        }
+      },
+      ustcHsLibrary: { confirm: async () => ({ state: 'verified' }) },
+      ustcYouthActions: { confirm: async () => ({ state: 'verified' }) },
+      tools: { register: tool => registered.set(tool.name, tool) },
+      inject(deps, callback) { if (deps.includes('userQuestions')) scopes.push(callback); },
+      get(key) { return key === 'userQuestions' ? { async ask() { return { answers: [] }; } } : null; }
+    };
+    apply(ctx);
+    for (const cb of scopes) cb({ ...ctx, tools: { register: tool => registered.set(tool.name, tool) } });
+    const exec = { agent: { session: { header: { origin: 'main' } } }, signal: new AbortController().signal };
+    const saveTool = registered.get('campus_save_event');
+    const libTool = registered.get('campus_submit_library_booking');
+    const reportTool = registered.get('campus_report_issue');
+    const observe = async (fn) => {
+      const before = calls.length;
+      const out = await Promise.race([
+        fn(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('tool blocked on observer')), 2000))
+      ]);
+      return { out: JSON.parse(out), added: calls.slice(before) };
+    };
+    const results = {};
+    results.saveResult = await observe(() => saveTool.execute({ id: 'fault-result' }, exec));
+    results.saveThrow = await observe(() => saveTool.execute({ id: 'throw' }, exec));
+    results.saveInput = await observe(() => saveTool.execute({ id: 'input' }, exec));
+    results.saveNotFound = await observe(() => saveTool.execute({ id: 'not-found' }, exec));
+    results.libUncertain = await observe(() => libTool.execute({ planId: 'uncertain-plan' }, exec));
+    results.libThrow = await observe(() => libTool.execute({ planId: 'throw-plan' }, exec));
+    results.libAuth = await observe(() => libTool.execute({ planId: 'auth-plan' }, exec));
+    results.libNotFound = await observe(() => libTool.execute({ planId: 'not-found' }, exec));
+    results.report = await observe(() => reportTool.execute({ mode: 'automatic', tool: 'campus_shuttle', kind: 'timeout' }, { agent: { session: { header: { origin: 'subagent' } } }, signal: exec.signal }));
+    observeMode = 'throw';
+    results.observeThrow = await observe(() => saveTool.execute({ id: 'fault-result' }, exec));
+    observeMode = 'reject';
+    results.observeReject = await observe(() => saveTool.execute({ id: 'fault-result' }, exec));
+    observeMode = 'hang';
+    results.observeHang = await observe(() => saveTool.execute({ id: 'fault-result' }, exec));
+    writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({ calls, results }));
+  `);
+  await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, ['--no-warnings', child], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    proc.stderr.on('data', chunk => { stderr += chunk; });
+    proc.on('error', reject);
+    proc.on('exit', code => code === 0 ? resolve() : reject(new Error(stderr)));
+  });
+  const { calls, results } = JSON.parse(readFileSync(outPath, 'utf8'));
+
+  assert.equal(results.saveResult.added.length, 1);
+  assert.deepEqual(results.saveResult.added[0], {
+    tool: 'campus_save_event',
+    fault: { category: 'storage', code: 'storage_error', reportable: true },
+    restCount: 0
+  });
+  assert.equal(results.saveResult.out.report?.args?.tool, 'campus_save_event');
+  assert.equal(results.saveResult.out.fault, undefined);
+
+  assert.equal(results.saveThrow.added.length, 1);
+  assert.deepEqual(results.saveThrow.added[0].fault, { category: 'internal', code: 'unexpected_error', reportable: true });
+  assert.equal(results.saveThrow.out.state, 'unavailable');
+  assert.equal(results.saveThrow.out.report?.args?.kind, 'internal');
+
+  assert.equal(results.saveInput.added.length, 0);
+  assert.equal(results.saveInput.out.state, 'invalid');
+  assert.equal(results.saveNotFound.added.length, 0);
+  assert.equal(results.saveNotFound.out.report, undefined);
+
+  assert.equal(results.libUncertain.added.length, 1);
+  assert.equal(results.libUncertain.added[0].tool, 'campus_submit_library_booking');
+  assert.deepEqual(results.libUncertain.added[0].fault, { category: 'uncertain', code: 'receipt_uncertain', reportable: true });
+  assert.equal(results.libUncertain.out.report?.args?.kind, 'uncertain');
+
+  assert.equal(results.libThrow.added.length, 1);
+  assert.deepEqual(results.libThrow.added[0].fault, { category: 'uncertain', code: 'unexpected_error', reportable: true });
+  assert.equal(results.libThrow.out.report?.args?.kind, 'uncertain');
+
+  assert.equal(results.libAuth.added.length, 0);
+  assert.equal(results.libAuth.out.state, 'incomplete');
+  assert.equal(results.libNotFound.added.length, 0);
+  assert.equal(results.report.added.length, 0);
+  assert.equal(results.report.out.state, 'unavailable');
+
+  for (const key of ['observeThrow', 'observeReject', 'observeHang']) {
+    assert.equal(results[key].added.length, 1, key);
+    assert.equal(results[key].out.state, 'unavailable', key);
+    assert.equal(results[key].out.report?.args?.kind, 'storage', key);
+  }
+  assert.doesNotMatch(JSON.stringify(calls), /PRIVATE|message/);
+  assert.equal(calls.some((call) => call.restCount !== 0), false);
 });

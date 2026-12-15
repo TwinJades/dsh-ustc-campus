@@ -10,7 +10,7 @@ import { CONTENT, COURSE, createFake } from './fixtures/bb-browser.mjs';
 
 function makeBb() {
   const fake = createFake();
-  const bb = createBb({ withSchoolContext: callback => callback(fake.context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: fake.context.request }), withSchoolPage: callback => callback(fake.context) });
   return { bb, fake };
 }
 
@@ -49,7 +49,7 @@ test('bulk status checks overlap four at a time and preserve catalogue order wit
     }
     return get(url, options);
   };
-  const bb = createBb({ withSchoolContext: callback => callback(fake.context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: fake.context.request }), withSchoolPage: callback => callback(fake.context) });
   const result = bb.listAssignments({ courseId: COURSE, checkStatus: true });
   await fourStarted.promise;
   assert.equal(count, 4);
@@ -121,6 +121,20 @@ test('重交、迟交选项仍按校方页面判断；同一份作业不并发�
   assert.equal(fake.sim.downloads,0);
 });
 
+test('提交需要页面权限，预读后更换会话不会写入', async () => {
+  const first = createFake(), second = createFake();
+  const input = { courseId: COURSE, contentId: CONTENT, files: [material()] };
+  const withSchoolContext = () => assert.fail('提交不得回退到请求入口');
+  await assert.rejects(createBb({ withSchoolContext }).submitAssignment(input), /页面访问/);
+  const recovery = [];
+  const bb = createBb({ withSchoolContext, withSchoolPage(callback, options) {
+    recovery.push(options.recover);
+    return callback(recovery.length === 1 ? first.context : second.context);
+  }});
+  assert.equal((await bb.submitAssignment(input)).state, 'stopped_before_write');
+  assert.deepEqual(recovery, [true, false]);
+  assert.equal(first.sim.posts + second.sim.posts, 0);
+});
 test('提交表单夹带额外附件时中止，网络结果不明时不自动再发',async()=>{
   const {bb,fake}=makeBb();
   const input={courseId:COURSE,contentId:CONTENT,files:[material()]};
@@ -167,7 +181,7 @@ test('inspectAssignment detects unsubmitted and draft upload forms without openi
       }
     }
   };
-  const draftBb = createBb({ withSchoolContext: async (cb) => cb(draftContext) });
+  const draftBb = createBb({ withSchoolContext: callback => callback({ request: draftContext.request }), withSchoolPage: async (cb) => cb(draftContext) });
   const draft = await draftBb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
   assert.equal(draft.pageKind, 'upload_form_draft');
   assert.equal(draft.submissionState, 'draft_present');
@@ -222,7 +236,7 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
       }
     }
   };
-  const bb = createBb({ withSchoolContext: async (cb) => cb(context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
   const result = await bb.listAssignments({ courseId: COURSE, checkStatus: true });
   assert.equal(result.statusChecked, true);
   assert.equal(result.attemptsOpened, false);
@@ -309,7 +323,7 @@ test('listAssignments prioritizes date/time deadline lines over generic closing 
       }
     }
   };
-  const bb = createBb({ withSchoolContext: async (cb) => cb(context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
   const checked = await bb.listAssignments({ courseId: COURSE, checkStatus: true });
   assert.equal(checked.assignments.length, 1);
   assert.match(checked.assignments[0].dueText[0], /2026年12月7日|最后提交时限/);
@@ -360,7 +374,7 @@ test('BB agenda reports exact todo deadlines and only confirmed submissions as s
       }
     }
   };
-  const bb = createBb({ withSchoolContext: callback => callback(context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: callback => callback(context) });
   const result = await bb.agenda({ term: '2026FA' });
   assert.equal(result.complete, false);
   assert.deepEqual(result.items.map(({ title, date, time, courseTitle, submitted, status }) =>
@@ -411,7 +425,7 @@ function termAgendaContext(portal) {
     }
   };
   return {
-    bb: createBb({ withSchoolContext: callback => callback(context) }),
+    bb: createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: callback => callback(context) }),
     scanned,
     reviewed
   };
@@ -527,7 +541,7 @@ test('BB course listings expose parsed terms and fall back to portal term headin
       return page;
     } }
   };
-  const bb = createBb({ withSchoolContext: callback => callback(context) });
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: callback => callback(context) });
   const all = await bb.listCourses({});
   assert.deepEqual(all.courses.map(({ courseId, term, courseCode }) => [courseId, term, courseCode]), [
     ['_1_1', '2025FA', 'MATH3011'],

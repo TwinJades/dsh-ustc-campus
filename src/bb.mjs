@@ -1096,15 +1096,14 @@ async function sendForm(context, plan, current, signal, onPost) {
   }
 }
 
-export function createBb({ withSchoolContext } = {}) {
+export function createBb({ withSchoolContext, withSchoolPage } = {}) {
   if (typeof withSchoolContext !== 'function') throw new TypeError('withSchoolContext must be a function');
   const sending = new Set();
 
-  const run = async (callback, recover = false) => {
+  const run = async (callback, recover = false, access = withSchoolContext) => {
     let result;
-    await withSchoolContext(async (context) => {
-      requireValue(context && typeof context.newPage === 'function'
-        && context.request && typeof context.request.get === 'function',
+    await access(async (context) => {
+      requireValue(typeof context?.request?.get === 'function',
       '该功能需要登录学校账号，请在左侧「校园」页右上角登录后再试。', 'context');
       result = await callback(context);
       return result;
@@ -1198,11 +1197,12 @@ export function createBb({ withSchoolContext } = {}) {
       requireValue(!sending.has(key),'该作业正在提交。');
       sending.add(key);
       try {
+        requireValue(typeof withSchoolPage === 'function', '缺少提交所需的页面访问权限。', 'context');
         const materials = validateLocalMaterials(files);
         const {owner,assignment,current} = await run(async context => {
           const assignment = await locate(context,courseId,contentId);
           return {owner:context, assignment, current:await readSnapshot(context,assignment)};
-        },true);
+        },true,withSchoolPage);
         const target = {courseId,contentId,title:assignment.title,reviewUrl:current.target};
         requireValue((current.kind === 'history') === resubmit,
           '已有提交请指定重交；首次提交不能使用重交模式。','state_mismatch');
@@ -1211,9 +1211,9 @@ export function createBb({ withSchoolContext } = {}) {
         let posted = false;
         try {
           const response = await run(context => {
-            requireValue(context === owner,'账号会话已变化，未提交。');
+            requireValue(context === owner && typeof context.newPage === 'function','账号会话已变化，未提交。');
             return sendForm(context,{assignment,files:materials,comment},current,signal,()=>{ posted=true; });
-          });
+          }, false, withSchoolPage);
           if (response.httpStatus >= 200 && response.httpStatus < 300) {
             return {state:'submitted',assignment:target,message:'已向 Blackboard 提交。'};
           }

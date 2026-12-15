@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { compareVersions, createUpdater, inspectTgz } from '../src/updater.mjs';
 import { CampusInputError } from '../src/faults.mjs';
 
@@ -251,7 +251,7 @@ test('the download follows HTTPS redirects and the verified package takes its fi
   assert.equal(job.localTgzPath, join(dir, 'updates', 'dsh-ustc-campus-9.9.9.tgz'));
   assert.equal(readFileSync(job.localTgzPath).length, bytes.length);
   assert.ok(requests.some(r => r.method === 'GET' && r.url === CDN));
-  assert.deepEqual(readdirSync(join(dir, 'updates')).sort(), ['dsh-ustc-campus-9.9.9.tgz', 'last-update.json']);
+  assert.deepEqual(readdirSync(join(dir, 'updates')).sort(), ['dsh-ustc-campus-9.9.9.tgz', 'history', 'last-update.json']);
 });
 
 test('a redirect is refused before the request unless it is HTTPS on a GitHub release host', async t => {
@@ -291,7 +291,7 @@ test('more than four redirects, a redirect without a target and a failed downloa
     const job = await jobOf(updater, { targetVersion: '9.9.9' });
     assert.equal(job.state, 'failed');
     assert.match(job.message, item.message);
-    assert.deepEqual(readdirSync(join(dir, 'updates')), ['last-update.json']);
+    assert.deepEqual(readdirSync(join(dir, 'updates')).sort(), ['history', 'last-update.json']);
   }
 });
 
@@ -309,7 +309,7 @@ test('a download that stalls past its deadline fails, releases the body and leav
   assert.match(job.message, /超时/);
   assert.ok(cancelled, 'the stalled body is cancelled');
   assert.ok(Date.now() - started < 5000, 'the deadline is not the full 45 seconds');
-  assert.deepEqual(readdirSync(join(dir, 'updates')), ['last-update.json']);
+  assert.deepEqual(readdirSync(join(dir, 'updates')).sort(), ['history', 'last-update.json']);
 });
 
 test('a package above the size limit is refused and removed', async t => {
@@ -317,7 +317,7 @@ test('a package above the size limit is refused and removed', async t => {
   const job = await jobOf(updater, { targetVersion: '9.9.9' });
   assert.equal(job.state, 'failed');
   assert.match(job.message, /上限/);
-  assert.deepEqual(readdirSync(join(dir, 'updates')), ['last-update.json']);
+  assert.deepEqual(readdirSync(join(dir, 'updates')).sort(), ['history', 'last-update.json']);
 });
 
 test('the deadline is one budget for the whole redirect chain, not one per request', async t => {
@@ -503,18 +503,21 @@ test('HMR leaves the old plugin in place when replacing state cannot be written'
   assert.ok(existsSync(result.localTgzPath));
   assert.deepEqual(fake.log, []);
   assert.equal(prepared, 0, 'the school browser is not released when nothing will be removed');
+  const index = JSON.parse(readFileSync(join(dir, 'updates', 'history', 'index.json'), 'utf8'));
+  assert.equal(index.pending, null);
+  assert.deepEqual(index.previous, []);
 });
 
-test('startup cleanup removes only owned stale downloads and retains the installed and manual artifacts', t => {
-  const { dir } = setup(t);
+test('startup cleanup removes stale downloads and keeps current, manual and unarchived packages', async t => {
+  const { dir, updater } = setup(t);
   const updates = join(dir, 'updates'); mkdirSync(updates);
   const current = `dsh-ustc-campus-${CURRENT}.tgz`, manual = 'dsh-ustc-campus-9.9.9.tgz';
   const old = 'dsh-ustc-campus-0.3.7.tgz', aged = `${old}.part`, live = `${manual}.part`, unrelated = 'something-else.tgz';
   for (const name of [current, manual, old, aged, live, unrelated]) writeFileSync(join(updates, name), 'fixture');
   utimesSync(join(updates, aged), 1, 1);
   writeFileSync(join(updates, 'last-update.json'), JSON.stringify({ state: 'fallback_manual', toVersion: '9.9.9', localTgzPath: join(updates, manual) }));
-  createUpdater({ dir, manifest });
-  assert.deepEqual(readdirSync(updates).sort(), [current, manual, live, unrelated, 'last-update.json'].sort());
+  await updater.desktopInfo();
+  assert.deepEqual(readdirSync(updates).sort(), [current, manual, old, live, unrelated, 'history', 'last-update.json'].sort());
 });
 
 /** A promise settled by hand, standing in for a hook that answers later than the updater waits. */
@@ -727,7 +730,7 @@ test('Beta picks a beta above the newest stable and installs it through the same
   const failed = await wrong.updater.applyUpdate();
   assert.equal(failed.state, 'failed');
   assert.match(failed.message, /与目标版本不符/);
-  assert.deepEqual(readdirSync(join(wrong.dir, 'updates')), ['last-update.json']);
+  assert.deepEqual(readdirSync(join(wrong.dir, 'updates')).sort(), ['history', 'last-update.json']);
 });
 
 test('the Beta list is read page by page, from this API only, and for a bounded number of pages', async t => {
@@ -789,12 +792,13 @@ test('an oversized, malformed or unanswered Beta list is reported as a failed ch
   assert.equal(attempts, 2);
 });
 
-test('setBeta persists the preference atomically, reports it and rejects malformed input', t => {
+test('setBeta persists the preference atomically, reports it and rejects malformed input', async t => {
   const kit = setup(t);
+  await kit.updater.desktopInfo();
   assert.equal(kit.updater.info().betaEnabled, false);
   assert.equal(kit.updater.setBeta({ enabled: true }).betaEnabled, true);
   assert.deepEqual(JSON.parse(readFileSync(join(kit.dir, 'update-channel.json'), 'utf8')), { betaEnabled: true });
-  assert.deepEqual(readdirSync(kit.dir), ['update-channel.json']);
+  assert.deepEqual(readdirSync(kit.dir).sort(), ['update-channel.json', 'updates']);
   const reopened = createUpdater({ ctx: kit.ctx, dir: kit.dir, manifest, fetch: async () => new Response(null, { status: 200 }), now: () => 1_000_000 });
   assert.equal(reopened.info().betaEnabled, true);
   assert.equal(kit.updater.setBeta({ enabled: false }).betaEnabled, false);
@@ -811,12 +815,13 @@ test('setBeta persists the preference atomically, reports it and rejects malform
   }
 });
 
-test('a failed preference write changes nothing and leaves no partial file', t => {
+test('a failed preference write changes nothing and leaves no partial file', async t => {
   const kit = setup(t);
+  await kit.updater.desktopInfo();
   mkdirSync(join(kit.dir, 'update-channel.json'));
   assert.throws(() => kit.updater.setBeta({ enabled: true }), error => error.fault?.code === 'storage_error');
   assert.equal(kit.updater.info().betaEnabled, false);
-  assert.deepEqual(readdirSync(kit.dir), ['update-channel.json']);
+  assert.deepEqual(readdirSync(kit.dir).sort(), ['update-channel.json', 'updates']);
 });
 
 test('switching channels drops the other channel\'s check and a check in flight is redone on the new one', async t => {
@@ -906,4 +911,691 @@ test('a manual fallback to a Beta package is no longer offered once Beta is off'
   await stable.updater.applyUpdate({ targetVersion: '9.9.9' });
   stable.updater.setBeta({ enabled: true });
   assert.equal(stable.updater.info().updateJob.state, 'fallback_manual');
+});
+
+/** A profile with a real manager that updates its declared file: source, plus a controllable clock and recycle. */
+function historyFlow(t, { start, source = 'initial', packages = {}, recycle, hmr = false, application = 'restart-required' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'updater-history-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'ustc-campus'); mkdirSync(dir);
+  const updates = join(dir, 'updates'); mkdirSync(updates, { recursive: true });
+  const profile = join(root, 'profile'); mkdirSync(profile);
+  let time = 5_000_000;
+  const requests = [];
+  const calls = { install: [], remove: [], recycle: [] };
+  const recycleFn = recycle ?? (async (path, rootDir) => {
+    calls.recycle.push({ path, root: rootDir });
+    rmSync(path, { recursive: true, force: true });
+    return true;
+  });
+  const bytesFor = version => packages[version] ?? tgz(version);
+  const installed = { version: start, source: null };
+  const writeSpec = spec => writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': spec } }));
+  const initialSpec = source === 'initial'
+    ? (() => { const file = join(updates, `dsh-ustc-campus-${start}.tgz`); writeFileSync(file, bytesFor(start)); return `file:${file}`; })()
+    : source;
+  if (source !== 'initial') writeSpec(source);
+  else writeSpec(initialSpec);
+  installed.source = initialSpec;
+  const fetch = async (url, options) => {
+    requests.push({ url, method: options.method });
+    if (url === LATEST) return new Response(null, { status: 302, headers: { location: `${TAG_URL}v${installed.version}` } });
+    if (options.method === 'HEAD') return new Response(null, { status: 200 });
+    const match = /dsh-ustc-campus-([^/]+)\.tgz$/.exec(url);
+    return new Response(bytesFor(match ? decodeURIComponent(match[1]) : start), { status: 200 });
+  };
+  const state = { hmr, application, manager: true, installGate: null, failInstall: null, onInstallStart: null, onInstall: null };
+  const manager = {
+    async listBundles() { return installed.version ? [{ name: 'dsh-ustc-campus', version: installed.version, source: installed.source, removable: true }] : []; },
+    async removeBundle() { calls.remove.push({}); installed.version = null; installed.source = null; return { stage: 'remove', application: 'applied' }; },
+    async installBundle(spec, options) {
+      calls.install.push({ spec, expected: options?.expected });
+      state.onInstallStart?.();
+      if (state.installGate) await state.installGate;
+      if (state.failInstall) {
+        const failed = await state.failInstall(spec, options);
+        if (failed) return failed;
+      }
+      installed.version = options?.expected?.version ?? installed.version;
+      installed.source = spec;
+      writeSpec(spec);
+      if (state.onInstall) await state.onInstall(spec, options);
+      return { stage: 'enable', application: state.application, version: installed.version };
+    }
+  };
+  const make = (version, options = {}) => createUpdater({
+    ctx: { profileContext: { dir: profile }, get: name => name === 'hmr' ? state.hmr : name === 'pluginManager' ? (state.manager ? manager : undefined) : undefined },
+    dir, fetch, manifest: { ...manifest, version }, now: () => time, pause: async () => {}, recycle: recycleFn,
+    beforeReplace: options.beforeReplace, ...(options.timeouts ? { timeouts: options.timeouts } : {})
+  });
+  return { root, dir, updates, profile, requests, calls, state, installed, writeSpec, make, bytesFor, tick: ms => { time += ms; } };
+}
+const historyIndex = flow => JSON.parse(readFileSync(join(flow.updates, 'history', 'index.json'), 'utf8'));
+
+test('successful installs keep the running package and five most recent versions; rollback restores one without upgrading', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  assert.equal(updater.info().version, '0.5.0');
+  const chain = ['0.5.1', '0.5.2', '0.6.0-beta.1', '0.6.0-beta.2', '0.6.0-beta.3', '0.6.0'];
+  for (const version of chain) {
+    flow.tick(1000);
+    if (version.includes('-beta.')) updater.setBeta({ enabled: true });
+    const job = await updater.applyUpdate({ targetVersion: version });
+    assert.equal(job.state, 'restart_required', version);
+    assert.equal(job.toVersion, version);
+    assert.equal(job.direction, undefined);
+    // The pending transaction stays on disk until a later start observes the target manifest.
+    assert.equal(historyIndex(flow).pending?.to?.version, version);
+    updater = flow.make(version);
+    const info = await updater.desktopInfo();
+    assert.equal(info.version, version);
+    const index = historyIndex(flow);
+    assert.equal(index.pending, null);
+    assert.equal(index.current.version, version);
+    if (version === '0.5.1') assert.equal(index.previous.find(entry => entry.version === '0.5.0').installedAt, null);
+  }
+  let info = await updater.desktopInfo();
+  assert.deepEqual(info.history.map(entry => entry.version), ['0.6.0-beta.3', '0.6.0-beta.2', '0.6.0-beta.1', '0.5.2', '0.5.1']);
+  assert.ok(info.history.every(entry => Number.isFinite(entry.installedAt)));
+  assert.equal(info.historyError, null);
+  assert.equal(Object.hasOwn(info.history[0], 'sha256'), false);
+  assert.equal(Object.hasOwn(info.history[0], 'path'), false);
+  // The evicted 0.5.0 root package matched the evicted digest and was recycled through the managed root.
+  const rootEviction = flow.calls.recycle.find(call => call.root === flow.updates && basename(call.path) === 'dsh-ustc-campus-0.5.0.tgz');
+  assert.ok(rootEviction, 'evicted root package is recycled');
+  assert.equal(existsSync(rootEviction.path), false);
+
+  // A stable channel may explicitly restore a historical Beta without changing the channel.
+  updater.setBeta({ enabled: false });
+  await updater.checkUpdate({ force: true });
+  assert.ok(updater.info().latestCheck, 'a stored check is present before rolling back');
+  const requestsBefore = flow.requests.length;
+  flow.state.hmr = true;
+  flow.state.application = 'applied';
+  const rolledBack = await updater.rollback({ targetVersion: '0.6.0-beta.2' });
+  assert.equal(rolledBack.state, 'updated_hot');
+  assert.equal(rolledBack.direction, 'rollback');
+  assert.equal(rolledBack.toVersion, '0.6.0-beta.2');
+  assert.match(rolledBack.message, /回退/);
+  assert.equal(updater.info().latestCheck, null);
+  assert.equal(updater.info().betaEnabled, false);
+  assert.equal(flow.requests.length, requestsBefore, 'rollback performs no network request');
+  assert.match(flow.calls.install.at(-1).spec, /history/);
+
+  const restored = flow.make('0.6.0-beta.2');
+  const restoredInfo = await restored.desktopInfo();
+  assert.equal(restoredInfo.betaEnabled, false);
+  assert.deepEqual(restoredInfo.history.map(entry => entry.version), ['0.6.0', '0.6.0-beta.3', '0.6.0-beta.1', '0.5.2', '0.5.1']);
+  const afterRollback = historyIndex(flow);
+  assert.equal(afterRollback.pending, null);
+  assert.equal(afterRollback.current.version, '0.6.0-beta.2');
+  // Reopening the same version does not replay or reorder the historical success.
+  const reopened = flow.make('0.6.0-beta.2');
+  const reopenedInfo = await reopened.desktopInfo();
+  assert.deepEqual(reopenedInfo.history, restoredInfo.history);
+  assert.deepEqual(historyIndex(flow), afterRollback);
+});
+
+test('rollback validates its single target, rejects non-historical versions, and allows an explicit historical Beta', async t => {
+  const flow = historyFlow(t, { start: '0.6.0-beta.1', source: 'initial' });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.6.0-beta.1');
+  await updater.desktopInfo();
+  const applied = await updater.applyUpdate({ targetVersion: '0.6.0' });
+  assert.equal(applied.state, 'updated_hot');
+  updater = flow.make('0.6.0');
+  await updater.desktopInfo();
+  assert.equal(updater.info().betaEnabled, false);
+  assert.deepEqual(updater.info().history.map(entry => entry.version), ['0.6.0-beta.1']);
+  const requestsBeforeValidation = flow.requests.length;
+  for (const data of [null, [], '0.6.0-beta.1', {}, { targetVersion: 1 }, { targetVersion: 'bad' }, { targetVersion: '0.6.0-beta.1', extra: 1 }]) {
+    assert.throws(() => updater.rollback(data), CampusInputError);
+  }
+  assert.throws(() => updater.rollback({ targetVersion: '0.6.0' }), CampusInputError);
+  await assert.rejects(updater.rollback({ targetVersion: '0.5.0' }), CampusInputError);
+  assert.equal(historyIndex(flow).pending, null);
+  assert.equal(flow.requests.length, requestsBeforeValidation);
+
+  // Without a manager the verified archive is offered for a manual install, even for a Beta while Beta is off.
+  flow.state.manager = false;
+  updater = flow.make('0.6.0');
+  await updater.desktopInfo();
+  const requestsBefore = flow.requests.length;
+  const fallback = await updater.rollback({ targetVersion: '0.6.0-beta.1' });
+  assert.equal(fallback.state, 'fallback_manual');
+  assert.equal(fallback.direction, 'rollback');
+  assert.equal(fallback.toVersion, '0.6.0-beta.1');
+  assert.equal(fallback.localTgzPath, fallback.copyHint);
+  assert.match(fallback.localTgzPath, /history/);
+  assert.match(fallback.localSha256, /^[0-9a-f]{64}$/);
+  assert.match(fallback.message, /已校验历史版本安装包/);
+  assert.equal(updater.info().betaEnabled, false);
+  assert.equal(updater.info().updateJob?.direction, 'rollback');
+  assert.equal(flow.requests.length, requestsBefore);
+  assert.deepEqual(flow.calls.remove, []);
+  assert.equal(historyIndex(flow).current.version, '0.6.0');
+  assert.deepEqual(historyIndex(flow).previous.map(entry => entry.version), ['0.6.0-beta.1']);
+
+  // Installing manually from that same verified package restores Beta without changing the channel.
+  flow.writeSpec(`file:${fallback.localTgzPath}`);
+  const manual = flow.make('0.6.0-beta.1');
+  const info = await manual.desktopInfo();
+  assert.equal(info.betaEnabled, false);
+  assert.deepEqual(info.history.map(entry => entry.version), ['0.6.0']);
+  const index = historyIndex(flow);
+  assert.equal(index.current.version, '0.6.0-beta.1');
+  assert.equal(index.pending, null);
+});
+
+test('rollback refuses tampered, missing, oversized or linked archives without touching the host', async t => {
+  for (const kind of ['tampered', 'missing', 'oversized', 'link']) {
+    const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+    flow.state.application = 'applied';
+    let updater = flow.make('0.5.0');
+    await updater.desktopInfo();
+    await updater.applyUpdate({ targetVersion: '0.5.1' });
+    updater = flow.make('0.5.1');
+    await updater.desktopInfo();
+    const entry = historyIndex(flow).previous.find(item => item.version === '0.5.0');
+    const archive = join(flow.updates, 'history', entry.sha256, 'dsh-ustc-campus-0.5.0.tgz');
+    assert.ok(existsSync(archive));
+    if (kind === 'tampered') writeFileSync(archive, Buffer.concat([readFileSync(archive), Buffer.from('x')]));
+    if (kind === 'missing') rmSync(archive);
+    if (kind === 'oversized') writeFileSync(archive, Buffer.alloc(21 * 1024 * 1024));
+    if (kind === 'link') {
+      const outside = join(flow.root, 'outside'); mkdirSync(outside);
+      writeFileSync(join(outside, 'dsh-ustc-campus-0.5.0.tgz'), tgz('0.5.0'));
+      const bucket = join(flow.updates, 'history', entry.sha256);
+      rmSync(bucket, { recursive: true, force: true });
+      try { symlinkSync(outside, bucket, 'junction'); }
+      catch { t.diagnostic('junction unavailable'); continue; }
+    }
+    const callsBefore = flow.calls.install.length + flow.calls.remove.length;
+    const requestsBefore = flow.requests.length;
+    const job = await updater.rollback({ targetVersion: '0.5.0' });
+    assert.equal(job.state, 'failed', kind);
+    assert.equal(job.direction, 'rollback', kind);
+    assert.equal(job.fault.code, 'rollback_failed', kind);
+    assert.equal(flow.calls.install.length + flow.calls.remove.length, callsBefore, kind);
+    assert.equal(flow.requests.length, requestsBefore, kind);
+    const index = historyIndex(flow);
+    assert.equal(index.current.version, '0.5.1', kind);
+    assert.equal(index.previous[0].version, '0.5.0', kind);
+  }
+});
+
+test('a corrupt history index disables history but keeps files and normal upgrades', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  const indexFile = join(flow.updates, 'history', 'index.json');
+  writeFileSync(indexFile, '{broken');
+  updater = flow.make('0.5.1');
+  const info = await updater.desktopInfo();
+  assert.match(info.historyError, /损坏/);
+  assert.deepEqual(info.history, []);
+  assert.equal(readFileSync(indexFile, 'utf8'), '{broken');
+  const callsBefore = flow.calls.install.length + flow.calls.remove.length;
+  const requestsBefore = flow.requests.length;
+  const failed = await updater.rollback({ targetVersion: '0.5.0' });
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.direction, 'rollback');
+  assert.equal(flow.calls.install.length + flow.calls.remove.length, callsBefore);
+  assert.equal(flow.requests.length, requestsBefore);
+  const upgraded = await updater.applyUpdate({ targetVersion: '0.5.2' });
+  assert.equal(upgraded.state, 'updated_hot');
+  assert.ok(flow.calls.install.some(row => row.expected?.version === '0.5.2'));
+  assert.equal(readFileSync(indexFile, 'utf8'), '{broken');
+  assert.match((await updater.desktopInfo()).historyError, /损坏/);
+});
+
+test('rollback failures restore the running version and discard the pending transaction', async t => {
+  for (const [mode, expected] of [['restore', '已恢复原版本'], ['unrecovered', '当前版本未能恢复']]) {
+    const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+    flow.state.application = 'applied';
+    let updater = flow.make('0.5.0');
+    await updater.desktopInfo();
+    await updater.applyUpdate({ targetVersion: '0.5.1' });
+    updater = flow.make('0.5.1');
+    await updater.desktopInfo();
+    flow.calls.install.length = 0; flow.calls.remove.length = 0;
+    flow.state.failInstall = (spec, options) => {
+      if (options?.expected?.version === '0.5.0') return { stage: 'enable', application: 'failed', changed: false, error: { code: 'operation-error', diagnostic: 'pnpm: target failed' } };
+      if (mode === 'unrecovered') return { stage: 'enable', application: 'failed', changed: false, error: { code: 'operation-error', diagnostic: 'pnpm: restore failed' } };
+      return null;
+    };
+    const before = historyIndex(flow);
+    const job = await updater.rollback({ targetVersion: '0.5.0' });
+    assert.equal(job.state, 'fallback_manual', mode);
+    assert.equal(job.direction, 'rollback', mode);
+    assert.match(job.message, new RegExp(expected), mode);
+    assert.equal(flow.installed.version, mode === 'restore' ? '0.5.1' : null, mode);
+    assert.equal(flow.calls.remove.length, 1, mode);
+    assert.deepEqual(flow.calls.install.map(row => row.expected?.version), ['0.5.0', '0.5.1'], mode);
+    const index = historyIndex(flow);
+    assert.equal(index.pending, null, mode);
+    assert.equal(index.current.version, '0.5.1', mode);
+    assert.deepEqual(index.previous, before.previous, mode);
+  }
+});
+
+test('rollback respects beforeReplace refusal and timeout without touching the host', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  const refused = flow.make('0.5.1', { beforeReplace: async () => { throw new Error('学校账号正在查询'); } });
+  await refused.desktopInfo();
+  flow.calls.install.length = 0; flow.calls.remove.length = 0;
+  let job = await refused.rollback({ targetVersion: '0.5.0' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(job.direction, 'rollback');
+  assert.equal(job.fault.code, 'update_release_failed');
+  assert.match(job.message, /无法还原，已保留当前版本：学校账号正在查询/);
+  assert.equal(flow.installed.version, '0.5.1');
+  assert.deepEqual(flow.calls.install, []);
+  assert.deepEqual(flow.calls.remove, []);
+  assert.equal(historyIndex(flow).pending, null);
+  assert.equal(historyIndex(flow).current.version, '0.5.1');
+
+  const gate = deferred();
+  let resumed = 0;
+  const slow = flow.make('0.5.1', { timeouts: { prepare: 40 }, beforeReplace: () => gate.promise });
+  await slow.desktopInfo();
+  job = await slow.rollback({ targetVersion: '0.5.0' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(job.fault.code, 'update_release_timeout');
+  assert.match(job.message, /当前版本未动/);
+  assert.deepEqual(flow.calls.install, []);
+  assert.deepEqual(flow.calls.remove, []);
+  assert.equal(historyIndex(flow).pending, null);
+  gate.resolve(() => { resumed += 1; });
+  await new Promise(ok => setTimeout(ok, 20));
+  assert.equal(resumed, 1);
+});
+
+test('rollback shares the applying lock with updates and deduplicates the same operation target', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  updater = flow.make('0.5.1');
+  await updater.desktopInfo();
+  const gate = deferred();
+  let entered;
+  const enteredGate = new Promise(ok => { entered = ok; });
+  flow.state.onInstallStart = () => entered();
+  flow.state.installGate = gate.promise;
+  const pending = updater.rollback({ targetVersion: '0.5.0' });
+  await enteredGate;
+  assert.equal(updater.rollback({ targetVersion: '0.5.0' }), pending);
+  assert.throws(() => updater.rollback({ targetVersion: '0.9.9' }), CampusInputError);
+  assert.throws(() => updater.applyUpdate({ targetVersion: '0.5.2' }), CampusInputError);
+  assert.throws(() => updater.setBeta({ enabled: true }), CampusInputError);
+  gate.resolve();
+  const job = await pending;
+  assert.equal(job.state, 'updated_hot');
+  assert.equal(job.direction, 'rollback');
+});
+
+test('HMR handoff re-reads the history index and records one promotion', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+  flow.state.application = 'applied';
+  let newInstance;
+  flow.state.onInstall = async (spec, options) => {
+    if (options?.expected?.version === '0.5.1') {
+      newInstance = flow.make('0.5.1');
+      assert.equal(newInstance.info().updateJob?.state, 'updated_hot');
+      await newInstance.desktopInfo();
+    }
+  };
+  const updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  const job = await updater.applyUpdate({ targetVersion: '0.5.1' });
+  assert.equal(job.state, 'updated_hot');
+  assert.ok(newInstance);
+  const index = historyIndex(flow);
+  assert.equal(index.pending, null);
+  assert.equal(index.current.version, '0.5.1');
+  assert.deepEqual(index.previous.map(entry => entry.version), ['0.5.0']);
+  assert.deepEqual(newInstance.info().history.map(entry => entry.version), ['0.5.0']);
+});
+
+test('a rollback through HMR is recorded once and a reopened copy does not replay it', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  updater = flow.make('0.5.1');
+  await updater.desktopInfo();
+  let newInstance;
+  flow.state.onInstall = async (spec, options) => {
+    if (options?.expected?.version === '0.5.0') {
+      newInstance = flow.make('0.5.0');
+      const sync = newInstance.info();
+      assert.equal(sync.updateJob?.direction, 'rollback');
+      assert.equal(sync.updateJob?.state, 'updated_hot');
+      assert.match(sync.updateJob?.message, /回退/);
+      await newInstance.desktopInfo();
+    }
+  };
+  const job = await updater.rollback({ targetVersion: '0.5.0' });
+  assert.equal(job.state, 'updated_hot');
+  assert.equal(job.direction, 'rollback');
+  const index = historyIndex(flow);
+  assert.equal(index.pending, null);
+  assert.equal(index.current.version, '0.5.0');
+  assert.deepEqual(index.previous.map(entry => entry.version), ['0.5.1']);
+  const reopened = flow.make('0.5.0');
+  const info = await reopened.desktopInfo();
+  assert.deepEqual(info.history.map(entry => entry.version), ['0.5.1']);
+  assert.equal(info.updateJob?.direction, 'rollback');
+  assert.deepEqual(historyIndex(flow), index);
+});
+
+test('startup archives a versionless local package from a relative or absolute file: source without touching it', async t => {
+  for (const kind of ['relative', 'absolute']) {
+    const root = mkdtempSync(join(tmpdir(), 'updater-source-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, 'ustc-campus'); mkdirSync(dir);
+    const profile = join(root, 'profile'); mkdirSync(profile);
+    const external = join(root, 'local-package.tgz');
+    const bytes = tgz(CURRENT);
+    writeFileSync(external, bytes);
+    const spec = kind === 'relative' ? 'file:../local-package.tgz' : `file:${external}`;
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': spec } }));
+    const updater = createUpdater({ ctx: { profileContext: { dir: profile } }, dir, manifest, recycle: async () => true });
+    const info = await updater.desktopInfo();
+    assert.equal(info.historyError, null);
+    assert.deepEqual(info.history, []);
+    const index = JSON.parse(readFileSync(join(dir, 'updates', 'history', 'index.json'), 'utf8'));
+    const inspected = await inspectTgz(external, CURRENT);
+    assert.equal(index.current.version, CURRENT);
+    assert.equal(index.current.sha256, inspected.sha256);
+    assert.equal(index.current.installedAt, null);
+    const copy = join(dir, 'updates', 'history', inspected.sha256, `dsh-ustc-campus-${CURRENT}.tgz`);
+    assert.ok(existsSync(copy));
+    assert.deepEqual(readFileSync(external), bytes, 'the source file is only read');
+    const again = createUpdater({ ctx: { profileContext: { dir: profile } }, dir, manifest, recycle: async () => true });
+    await again.desktopInfo();
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'updates', 'history', 'index.json'), 'utf8')), index);
+    assert.deepEqual(readdirSync(join(dir, 'updates', 'history')).filter(name => /^[0-9a-f]{64}$/.test(name)), [inspected.sha256]);
+  }
+});
+
+test('startup ignores a linked local install source and leaves history empty', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'updater-source-link-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'ustc-campus'); mkdirSync(dir);
+  const profile = join(root, 'profile'); mkdirSync(profile);
+  const external = join(root, 'package.tgz');
+  writeFileSync(external, tgz(CURRENT));
+  const link = join(root, 'linked.tgz');
+  try { symlinkSync(external, link, 'file'); }
+  catch { t.diagnostic('file symlink unavailable'); return; }
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': `file:${link}` } }));
+  const updater = createUpdater({ ctx: { profileContext: { dir: profile } }, dir, manifest, recycle: async () => true });
+  const info = await updater.desktopInfo();
+  assert.deepEqual(info.history, []);
+  const index = JSON.parse(readFileSync(join(dir, 'updates', 'history', 'index.json'), 'utf8'));
+  assert.equal(index.current, null);
+  assert.deepEqual(index.previous, []);
+  assert.ok(existsSync(external));
+  assert.ok(existsSync(link));
+});
+
+test('a disk install source for another version blocks replacement and rollback without network or host changes', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  const wrong = join(flow.updates, 'dsh-ustc-campus-0.5.2.tgz');
+  writeFileSync(wrong, tgz('0.5.2'));
+  flow.writeSpec(`file:${wrong}`);
+  updater = flow.make('0.5.1');
+  await updater.desktopInfo();
+  const callsBefore = flow.calls.install.length + flow.calls.remove.length;
+  const requestsBefore = flow.requests.length;
+  const apply = await updater.applyUpdate({ targetVersion: '0.5.2' });
+  assert.equal(apply.state, 'failed');
+  assert.match(apply.message, /磁盘安装源与当前运行版本不一致/);
+  const rollback = await updater.rollback({ targetVersion: '0.5.0' });
+  assert.equal(rollback.state, 'failed');
+  assert.equal(rollback.direction, 'rollback');
+  assert.match(rollback.message, /磁盘安装源与当前运行版本不一致/);
+  assert.equal(flow.calls.install.length + flow.calls.remove.length, callsBefore);
+  assert.equal(flow.requests.length, requestsBefore);
+  const index = historyIndex(flow);
+  assert.equal(index.current.version, '0.5.1');
+  assert.deepEqual(index.previous.map(entry => entry.version), ['0.5.0']);
+});
+
+test('a pending transaction not observed at the next start is cleared and never promoted', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  flow.state.application = 'restart-required';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  const job = await updater.applyUpdate({ targetVersion: '0.5.1' });
+  assert.equal(job.state, 'restart_required');
+  assert.equal(historyIndex(flow).pending.to.version, '0.5.1');
+  flow.writeSpec(`file:${join(flow.updates, 'dsh-ustc-campus-0.5.0.tgz')}`);
+  const old = flow.make('0.5.0');
+  const info = await old.desktopInfo();
+  assert.equal(info.version, '0.5.0');
+  assert.deepEqual(info.history, []);
+  const index = historyIndex(flow);
+  assert.equal(index.pending, null);
+  assert.equal(index.current.version, '0.5.0');
+});
+
+test('manual fallback candidates enter history only when the installed source digest matches', async t => {
+  const good = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  good.state.manager = false;
+  let updater = good.make('0.5.0');
+  await updater.desktopInfo();
+  const job = await updater.applyUpdate({ targetVersion: '0.5.1' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.match(job.localSha256, /^[0-9a-f]{64}$/);
+  assert.equal(job.localTgzPath, join(good.updates, 'dsh-ustc-campus-0.5.1.tgz'));
+  good.writeSpec(`file:${job.localTgzPath}`);
+  const installed = good.make('0.5.1');
+  const info = await installed.desktopInfo();
+  assert.deepEqual(info.history.map(entry => entry.version), ['0.5.0']);
+  assert.equal(historyIndex(good).current.version, '0.5.1');
+
+  const bad = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  bad.state.manager = false;
+  updater = bad.make('0.5.0');
+  await updater.desktopInfo();
+  const manualJob = await updater.applyUpdate({ targetVersion: '0.5.1' });
+  assert.equal(manualJob.state, 'fallback_manual');
+  const tampered = join(bad.root, 'tampered.tgz');
+  writeFileSync(tampered, tgz('0.5.1', { description: 'other bytes' }));
+  bad.writeSpec(`file:${tampered}`);
+  const rejected = bad.make('0.5.1');
+  const rejectedInfo = await rejected.desktopInfo();
+  assert.equal(rejectedInfo.historyError, null);
+  assert.deepEqual(rejectedInfo.history, []);
+  const badIndex = historyIndex(bad);
+  assert.equal(badIndex.current.version, '0.5.0');
+  assert.deepEqual(badIndex.previous, []);
+
+  const legacy = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  legacy.state.manager = false;
+  updater = legacy.make('0.5.0');
+  await updater.desktopInfo();
+  const legacyJob = await updater.applyUpdate({ targetVersion: '0.5.1' });
+  const stored = JSON.parse(readFileSync(join(legacy.updates, 'last-update.json'), 'utf8'));
+  delete stored.localSha256;
+  writeFileSync(join(legacy.updates, 'last-update.json'), JSON.stringify(stored));
+  legacy.writeSpec(`file:${legacyJob.localTgzPath}`);
+  const legacyInfo = await legacy.make('0.5.1').desktopInfo();
+  assert.deepEqual(legacyInfo.history, []);
+  assert.equal(historyIndex(legacy).current.version, '0.5.0');
+});
+
+test('first-run migration accepts only a digest-bound backup for an effective prior update', async t => {
+  const setupMigration = () => {
+    const root = mkdtempSync(join(tmpdir(), 'updater-migration-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, 'ustc-campus'); mkdirSync(dir);
+    const updates = join(dir, 'updates'); mkdirSync(updates, { recursive: true });
+    const profile = join(root, 'profile'); mkdirSync(profile);
+    const newBytes = tgz('0.6.0-beta.3', { description: 'beta3' });
+    mkdirSync(join(updates, '0.6.0-beta.3'), { recursive: true });
+    const newFile = join(updates, '0.6.0-beta.3', 'dsh-ustc-campus-0.6.0-beta.3.tgz');
+    writeFileSync(newFile, newBytes);
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'dsh-ustc-campus': `file:${newFile}` } }));
+    const oldBytes = tgz('0.6.0-beta.2', { description: 'beta2' });
+    mkdirSync(join(updates, '0.6.0-beta.2'), { recursive: true });
+    const backup = join(updates, '0.6.0-beta.2', 'dsh-ustc-campus-0.6.0-beta.2.tgz');
+    writeFileSync(backup, oldBytes);
+    return { root, dir, updates, profile, newFile, backup, oldBytes };
+  };
+  const digestKit = setupMigration();
+  const digest = (await inspectTgz(digestKit.backup, '0.6.0-beta.2')).sha256;
+  writeFileSync(join(digestKit.updates, 'last-update.json'), JSON.stringify({
+    state: 'updated_hot', fromVersion: '0.6.0-beta.2', toVersion: '0.6.0-beta.3', fromSha256: digest
+  }));
+  const accepted = createUpdater({
+    ctx: { profileContext: { dir: digestKit.profile } }, dir: digestKit.dir,
+    manifest: { ...manifest, version: '0.6.0-beta.3' }, recycle: async () => true
+  });
+  const acceptedInfo = await accepted.desktopInfo();
+  assert.equal(acceptedInfo.historyError, null);
+  assert.deepEqual(acceptedInfo.history.map(entry => ({ version: entry.version, installedAt: entry.installedAt })),
+    [{ version: '0.6.0-beta.2', installedAt: null }]);
+  const acceptedIndex = JSON.parse(readFileSync(join(digestKit.updates, 'history', 'index.json'), 'utf8'));
+  assert.equal(acceptedIndex.current.version, '0.6.0-beta.3');
+  assert.deepEqual(acceptedIndex.previous.map(entry => entry.version), ['0.6.0-beta.2']);
+  assert.equal(acceptedIndex.previous[0].installedAt, null);
+
+  for (const variant of ['no-digest', 'wrong-digest', 'no-backup']) {
+    const kit = setupMigration();
+    if (variant === 'no-backup') {
+      rmSync(join(kit.updates, '0.6.0-beta.2'), { recursive: true, force: true });
+      writeFileSync(join(kit.updates, 'dsh-ustc-campus-0.6.0-beta.2.tgz'), kit.oldBytes);
+    }
+    const lastUpdate = { state: 'updated_hot', fromVersion: '0.6.0-beta.2', toVersion: '0.6.0-beta.3' };
+    if (variant === 'wrong-digest') lastUpdate.fromSha256 = '0'.repeat(64);
+    writeFileSync(join(kit.updates, 'last-update.json'), JSON.stringify(lastUpdate));
+    const updater = createUpdater({
+      ctx: { profileContext: { dir: kit.profile } }, dir: kit.dir,
+      manifest: { ...manifest, version: '0.6.0-beta.3' }, recycle: async () => true
+    });
+    const info = await updater.desktopInfo();
+    assert.deepEqual(info.history, [], variant);
+    const index = JSON.parse(readFileSync(join(kit.updates, 'history', 'index.json'), 'utf8'));
+    assert.equal(index.current.version, '0.6.0-beta.3', variant);
+    assert.deepEqual(index.previous, [], variant);
+  }
+});
+
+test('an evicted root package is recycled only when its digest matches; recycle failures keep redundancy', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  flow.state.application = 'restart-required';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  for (const version of ['0.5.1', '0.5.2', '0.6.0-beta.1', '0.6.0-beta.2', '0.6.0-beta.3']) {
+    if (version.includes('-beta.')) updater.setBeta({ enabled: true });
+    await updater.applyUpdate({ targetVersion: version });
+    updater = flow.make(version);
+    await updater.desktopInfo();
+  }
+  const rootOld = join(flow.updates, 'dsh-ustc-campus-0.5.0.tgz');
+  assert.ok(existsSync(rootOld));
+  writeFileSync(rootOld, Buffer.concat([readFileSync(rootOld), Buffer.from('x')]));
+  const recycleBefore = flow.calls.recycle.length;
+  await updater.applyUpdate({ targetVersion: '0.6.0' });
+  updater = flow.make('0.6.0');
+  await updater.desktopInfo();
+  assert.ok(existsSync(rootOld), 'a digest-mismatched root package is not recycled');
+  const rootCalls = flow.calls.recycle.slice(recycleBefore)
+    .filter(call => call.root === flow.updates && basename(call.path) === 'dsh-ustc-campus-0.5.0.tgz');
+  assert.equal(rootCalls.length, 0);
+  assert.equal(historyIndex(flow).previous.length, 5);
+  assert.equal(historyIndex(flow).previous.some(entry => entry.version === '0.5.0'), false);
+
+  const retained = historyFlow(t, { start: '0.5.0', source: 'initial', recycle: async () => false });
+  retained.state.application = 'restart-required';
+  let slow = retained.make('0.5.0');
+  await slow.desktopInfo();
+  let evictedSha = null;
+  for (const version of ['0.5.1', '0.5.2', '0.6.0-beta.1', '0.6.0-beta.2', '0.6.0-beta.3']) {
+    if (version.includes('-beta.')) slow.setBeta({ enabled: true });
+    await slow.applyUpdate({ targetVersion: version });
+    slow = retained.make(version);
+    await slow.desktopInfo();
+  }
+  evictedSha = historyIndex(retained).previous.find(entry => entry.version === '0.5.0').sha256;
+  await slow.applyUpdate({ targetVersion: '0.6.0' });
+  slow = retained.make('0.6.0');
+  await slow.desktopInfo();
+  const rootKept = join(retained.updates, 'dsh-ustc-campus-0.5.0.tgz');
+  assert.ok(existsSync(rootKept), 'a failed recycle retains the root package');
+  const archiveKept = join(retained.updates, 'history', evictedSha, 'dsh-ustc-campus-0.5.0.tgz');
+  assert.ok(existsSync(archiveKept), 'a failed recycle retains the history archive');
+  const index = historyIndex(retained);
+  assert.equal(index.current.version, '0.6.0');
+  assert.equal(index.previous.length, 5);
+  assert.deepEqual(index.previous.map(entry => entry.version), ['0.6.0-beta.3', '0.6.0-beta.2', '0.6.0-beta.1', '0.5.2', '0.5.1']);
+  const info = await slow.desktopInfo();
+  assert.equal(info.historyError, null);
+  assert.deepEqual(info.history.map(entry => entry.version), ['0.6.0-beta.3', '0.6.0-beta.2', '0.6.0-beta.1', '0.5.2', '0.5.1']);
+});
+
+test('a failed upgrade restores the old version and leaves history unpromoted and unevicted', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial', hmr: true });
+  flow.state.application = 'applied';
+  let updater = flow.make('0.5.0');
+  await updater.desktopInfo();
+  await updater.applyUpdate({ targetVersion: '0.5.1' });
+  updater = flow.make('0.5.1');
+  await updater.desktopInfo();
+  flow.calls.install.length = 0; flow.calls.remove.length = 0;
+  flow.state.failInstall = (spec, options) => options?.expected?.version === '0.5.2'
+    ? { stage: 'enable', application: 'failed', changed: false, error: { code: 'operation-error', diagnostic: 'pnpm: target failed' } }
+    : null;
+  const before = historyIndex(flow);
+  const job = await updater.applyUpdate({ targetVersion: '0.5.2' });
+  assert.equal(job.state, 'fallback_manual');
+  assert.equal(job.direction, undefined);
+  assert.match(job.message, /已恢复旧版/);
+  const after = historyIndex(flow);
+  assert.equal(after.pending, null);
+  assert.equal(after.current.version, '0.5.1');
+  assert.deepEqual(after.previous, before.previous);
+  assert.equal(after.previous.some(entry => entry.version === '0.5.2'), false);
+  assert.equal(flow.installed.version, '0.5.1');
+  assert.match(job.localSha256, /^[0-9a-f]{64}$/);
+});
+
+test('reinstalling a rebuilt same-version package replaces the old digest', async t => {
+  const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
+  const first = flow.make('0.5.0');
+  await first.desktopInfo();
+  const before = historyIndex(flow);
+  const oldSha = before.current.sha256;
+  const source = flow.installed.source.replace(/^file:/, '');
+  const rebuilt = tgz('0.5.0', { description: 'rebuilt' });
+  writeFileSync(source, rebuilt);
+  flow.tick(1000);
+  const second = flow.make('0.5.0');
+  const info = await second.desktopInfo();
+  assert.equal(info.historyError, null);
+  assert.deepEqual(info.history, []);
+  const after = historyIndex(flow);
+  assert.notEqual(after.current.sha256, oldSha);
+  assert.equal(after.current.version, '0.5.0');
+  assert.equal(after.current.sha256, (await inspectTgz(source, '0.5.0')).sha256);
+  assert.equal(after.current.installedAt, 5_001_000);
+  assert.deepEqual(after.previous, []);
+  assert.ok(existsSync(join(flow.updates, 'history', after.current.sha256, 'dsh-ustc-campus-0.5.0.tgz')));
 });
