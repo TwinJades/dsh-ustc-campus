@@ -136,7 +136,7 @@ test('invalid credentials are rejected before any credential tool runs', async (
   const tool = fakeSecretTool();
   const vaults = [
     vaultWith(createMacBackend({ run: security.run, available: true })),
-    vaultWith(createLinuxBackend({ run: tool.run, available: true }))
+    vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: tool.run, available: true }))
   ];
   const secret = 'must-not-appear-in-errors';
 
@@ -263,7 +263,7 @@ test('macOS Keychain never reports a cleared vault while an entry survives', asy
 test('Secret Service round trip keeps the secret in stdin only', async t => {
   const dir = directory(t);
   const tool = fakeSecretTool();
-  const vault = vaultWith(createLinuxBackend({ run: tool.run, available: true }), dir);
+  const vault = vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: tool.run, available: true }), dir);
   assert.equal(vault.available, true);
 
   assert.equal(await vault.remove(), false);
@@ -278,7 +278,7 @@ test('Secret Service round trip keeps the secret in stdin only', async t => {
   await vault.save({ username: 'second user', password: 'next password' });
   assert.deepEqual(await vault.read(), { username: 'second user', password: 'next password' });
 
-  const other = vaultWith(createLinuxBackend({ run: tool.run, available: true }), directory(t));
+  const other = vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: tool.run, available: true }), directory(t));
   assert.equal(await other.exists(), false, 'another profile directory must not see this credential');
 
   assert.equal(await vault.remove(), true);
@@ -290,12 +290,13 @@ test('Secret Service round trip keeps the secret in stdin only', async t => {
 });
 
 test('Secret Service separates a missing item from a service failure', async () => {
-  const missing = vaultWith(createLinuxBackend({ run: fakeSecretTool().run, available: true }));
+  const missing = vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: fakeSecretTool().run, available: true }));
   assert.equal(await missing.read(), null);
   assert.equal(await missing.exists(), false);
   assert.equal(await missing.remove(), false);
 
   const broken = vaultWith(createLinuxBackend({
+    secretTool: 'secret-tool',
     run: fakeSecretTool({ hook: () => result(1, empty(), Buffer.from('secret-tool: Cannot autolaunch')) }).run,
     available: true
   }));
@@ -307,7 +308,7 @@ test('Secret Service separates a missing item from a service failure', async () 
 
 test('Secret Service never reports a cleared vault while an entry survives', async () => {
   const silentClear = fakeSecretTool({ hook: action => (action === 'clear' ? result(0) : undefined) });
-  const stuck = vaultWith(createLinuxBackend({ run: silentClear.run, available: true }));
+  const stuck = vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: silentClear.run, available: true }));
   await stuck.save(ACCOUNT);
   await rejectsWith(stuck.remove(), 'credential-manager');
   assert.equal(await stuck.exists(), true, 'the surviving entry is still reported');
@@ -315,7 +316,7 @@ test('Secret Service never reports a cleared vault while an entry survives', asy
   const failingClear = fakeSecretTool({
     hook: action => (action === 'clear' ? result(1, empty(), Buffer.from('secret-tool: is locked')) : undefined)
   });
-  const locked = vaultWith(createLinuxBackend({ run: failingClear.run, available: true }));
+  const locked = vaultWith(createLinuxBackend({ secretTool: 'secret-tool', run: failingClear.run, available: true }));
   await locked.save(ACCOUNT);
   await rejectsWith(locked.remove(), 'credential-manager');
   assertNoSecretInArgs(failingClear.calls);
