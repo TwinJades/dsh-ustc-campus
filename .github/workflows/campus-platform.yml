@@ -1,7 +1,7 @@
 name: Campus platform
 on:
   push:
-    branches: [main, feat/cross-platform, preview/0.6.0, release/0.6.0]
+    branches: [main, feat/cross-platform, preview/0.6.0, release/0.6.0, release/0.6.1]
   pull_request:
   workflow_dispatch:
 permissions:

@@ -95,21 +95,46 @@ export function apply(ctx) {
     }
     scope.tools.register(defineTool({
       name: 'campus_submit_youth_work',
-      description: '首次提交本人已报名二课作品。先查我的二课和活动详情；仅用本人指定的文件，核对名称、文件和活动，经本人确认后才上传。结果不明时仅传 planId 核对，不重交。',
+      description: '查看、首次提交或修改本人已报名的二课作品。先用我的二课列表和详情定位活动 ID，不要让用户手抄；多场次、多文件歧义或缺少作品名时先用 DSH Ask 问清，不代填，只用用户指定目录中本人选定的普通文件。mode=view 只读查看已有作品，不触发提交确认；mode=create（省略默认）首次提交，必填作品名和 1–10 个本机文件完整绝对路径，已有作品会被拒绝，须先查看再明确修改；mode=edit 仅在用户明确要求覆盖已有作品时使用，必填作品名，省略 filePaths 表示只改名并保留全部原附件，提供 filePaths 表示用新附件替换全部原附件；核对原附件、最终附件和保留或替换方式，经本人确认后才上传。结果不明时仅传 planId 核对，不重复提交。',
       parameters: {
-        itemId: optional('活动 ID，首次提交必填'), worksName: optional('作品名称，首次提交必填'),
-        filePaths: optional('本机文件完整绝对路径，每行一个，最多十个。不要传目录。'),
-        planId: optional('仅用于核对上次提交结果；提供时不得再传其他参数')
+        mode: optional('操作方式：create 首次提交（省略默认）；view 只查看已有作品；edit 修改已有作品并重新提交。', ['create', 'view', 'edit']),
+        itemId: optional('活动 ID；create/view/edit 必填，从我的二课列表和详情定位'),
+        worksName: optional('作品名称；create/edit 必填'),
+        filePaths: optional('本机文件完整绝对路径，每行一个，最多十个；create 必填；edit 省略表示只改名并保留全部原附件，提供则表示替换全部原附件。不要传目录。'),
+        planId: optional('仅用于核对上次提交结果；提供时不得再传 mode、itemId、worksName 或 filePaths')
       }, output: toolOutput,
       async execute(args, exec) {
         if (!exec.agent || exec.agent.session.header.origin === 'subagent') return JSON.stringify({ state:'unavailable', message:'请在主对话中办理。' });
-        if (args.planId !== undefined && (args.itemId !== undefined || args.worksName !== undefined || args.filePaths !== undefined)) {
-          return JSON.stringify({ state: 'invalid', requestSent: false, message: '仅核对状态时只传 planId，不要同时传活动或文件参数。' });
+        if (args.planId !== undefined) {
+          if (args.mode !== undefined || args.itemId !== undefined || args.worksName !== undefined || args.filePaths !== undefined) {
+            return JSON.stringify({ state: 'invalid', requestSent: false, message: '仅核对状态时只传 planId，不要同时传操作方式、活动或文件参数。' });
+          }
+        }
+        const mode = args.mode === undefined ? 'create' : args.mode;
+        if (args.planId === undefined) {
+          if (!['create', 'view', 'edit'].includes(mode)) {
+            return JSON.stringify({ state: 'invalid', requestSent: false, message: '作品操作无效。' });
+          }
+          if (mode === 'view' && (args.worksName !== undefined || args.filePaths !== undefined)) {
+            return JSON.stringify({ state: 'invalid', requestSent: false, message: '查看作品时只传活动 ID，不要同时传作品名称或文件。' });
+          }
+          if (mode !== 'view' && (typeof args.worksName !== 'string' || !args.worksName.trim())) {
+            return JSON.stringify({ state: 'invalid', requestSent: false, message: '请提供 1–100 字的作品名。' });
+          }
+          if (mode === 'create' && args.filePaths === undefined) {
+            return JSON.stringify({ state: 'invalid', requestSent: false, message: '请提供 1–10 个完整本机文件路径，每行一个。' });
+          }
         }
         try {
-          const result = args.planId !== undefined
-            ? await ctx.ustcYouthActions.workStatus({planId:args.planId})
-            : await ctx.ustcYouthActions.submitWork(args, conversationApproval(scope,exec), exec.signal);
+          let result;
+          if (args.planId !== undefined) {
+            result = await ctx.ustcYouthActions.workStatus({ planId: args.planId });
+          } else {
+            const data = mode === 'view'
+              ? { itemId: args.itemId, mode }
+              : { itemId: args.itemId, mode, worksName: args.worksName, ...(args.filePaths !== undefined ? { filePaths: args.filePaths } : {}) };
+            result = await ctx.ustcYouthActions.submitWork(data, conversationApproval(scope,exec), exec.signal);
+          }
           return JSON.stringify(stripFaultAndAttachReport('campus_submit_youth_work', result, observe));
         } catch (error) {
           if (error?.name === 'CampusInputError' || bbAuth(error?.code) || error?.name === 'BbError' && error.code !== 'upstream_error') {

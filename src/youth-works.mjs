@@ -1,29 +1,9 @@
 /**
  * Owner-confirmed second-classroom (二课) works submission.
  *
- * This is a desktop-only workflow.  The renderer captures files after the
- * person confirms the exact operation and passes them as frozen in-memory
- * objects; nothing is read from arbitrary paths, uploaded to another host or
- * kept after the submission settles.
- *
- * Lifecycle:
- *   1. `prepare({ itemId })` scans the signed-in owner's HaveSign list
- *      (`item/scParticipateItem/list`, queryCatelog=0) and freezes the
- *      project title and `attaType` extension allowlist in a plan.
- *   2. `submit({ planId, worksName, files }, signal)` re-reads the owner
- *      list, verifies that the project is still an initial work-submission
- *      item (`form=1`, `canSubmitWork=1`, `workStatus=0`,
- *      `examineStatus!=-3`) in the same browser context, then uploads the
- *      attachments sequentially and posts exactly one `item/scItemWorks/add`.
- *   3. The result is verified read-only with
- *      `item/scItemWorks/queryByItemId/<itemId>`.  An unknown write outcome
- *      becomes `uncertain` and is never retried; `status` can only read.
- *   4. `clear()` advances the epoch and drops all plans, cancelling work that
- *      has not written yet.  A plan is also bound to its preparing context.
- *
- * Outputs never contain access tokens, cookies, file contents or raw
- * upstream records.  Uploaded URLs and file names stay internal to the plan
- * so that `status` can verify them against the official record.
+ * Desktop and chat share one owner-bound write plan. Only explicit edits
+ * can replace a verified work. Readback paths never leave this service.
+ * A dispatched add is never replayed; status only reads the school record.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -61,9 +41,6 @@ function boundedInteger(value, fallback, min, max) {
   return Math.min(max, Math.max(min, number));
 }
 
-function isSetFlag(value) {
-  return value === true || value === 1 || value === '1';
-}
 
 function sleep(ms, signal) {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -80,9 +57,6 @@ function sleep(ms, signal) {
   });
 }
 
-function currentWorkStatus(record) {
-  return String(record?.workStatus);
-}
 
 function normalizeExtensions(raw) {
   const tokens = Array.isArray(raw)
@@ -184,75 +158,26 @@ function isRelativeUploadUrl(value) {
   return true;
 }
 
-function validateWorkRecord(record, itemId) {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) {
-    return { ok: false, state: 'failure', reason: 'record_invalid', message: '作品项目记录无效。' };
+// null means malformed, never an empty submission. Accept exactly one
+// nested work or one flat set with the same title on every attachment.
+function parseWork(rows, itemId) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > MAX_FILES) return null;
+  const first = rows[0];
+  const worksName = normalizeWorksName(first?.worksName);
+  if (!worksName || rows.some(row => row?.worksName !== first.worksName
+    || (row.itemId != null && cleanId(row.itemId) !== itemId))) return null;
+  const nested = rows.some(row => Object.hasOwn(row, 'scItemWorks'));
+  if (nested && rows.length !== 1) return null;
+  const list = nested ? first.scItemWorks : rows;
+  if (!Array.isArray(list) || !list.length || list.length > MAX_FILES) return null;
+  const attachments = [];
+  for (const file of list) {
+    if (filenameProblem(file?.attaName) || !isRelativeUploadUrl(file.urls)
+      || (file.itemId != null && cleanId(file.itemId) !== itemId)
+      || (file.worksName != null && file.worksName !== first.worksName)) return null;
+    attachments.push({ attaName: file.attaName, urls: file.urls, itemId, sort: attachments.length });
   }
-  if (cleanId(record.id ?? record.itemId ?? itemId) !== itemId) {
-    return { ok: false, state: 'failure', reason: 'record_mismatch', message: '作品项目记录与请求不一致。' };
-  }
-  const title = cleanText(record.itemName ?? record.title, 200);
-  const withTitle = title ? { title } : {};
-  if (currentWorkStatus(record) === '1') {
-    return {
-      ok: false,
-      state: 'already_submitted',
-      reason: 'work_submitted',
-      message: '该作品项目已提交作品，不会覆盖已提交作品。',
-      ...withTitle
-    };
-  }
-  if (String(record.form) !== '1') {
-    return {
-      ok: false,
-      state: 'not_eligible',
-      reason: 'not_work_form',
-      message: '该项目不是作品提交类项目。',
-      ...withTitle
-    };
-  }
-  if (!isSetFlag(record.canSubmitWork)) {
-    return {
-      ok: false,
-      state: 'not_eligible',
-      reason: 'cannot_submit_work',
-      message: '当前不可提交该项目的作品。',
-      ...withTitle
-    };
-  }
-  const status = currentWorkStatus(record);
-  if (status !== '0') {
-    return {
-      ok: false,
-      state: 'not_eligible',
-      reason: 'work_not_initial',
-      message: '该作品项目当前不是初始可提交状态。',
-      ...withTitle
-    };
-  }
-  if (String(record.examineStatus) === '-3' || /已取消|取消报名|已终止/.test(`${record.itemStatus_dictText ?? ''} ${record.applyStatus_dictText ?? ''}`)) {
-    return {
-      ok: false,
-      state: 'not_eligible',
-      reason: 'terminated',
-      message: '该作品项目已终止，当前不可提交作品。',
-      ...withTitle
-    };
-  }
-  const extensions = normalizeExtensions(record.attaType);
-  if (extensions.length === 0) {
-    return {
-      ok: false,
-      state: 'not_eligible',
-      reason: 'no_attachment_types',
-      message: '该作品项目未提供可用的附件格式限制，无法安全提交。',
-      ...withTitle
-    };
-  }
-  if (!title) {
-    return { ok: false, state: 'failure', reason: 'title_missing', message: '作品项目标题缺失，无法准备提交计划。' };
-  }
-  return { ok: true, title, extensions };
+  return { worksName, attachments };
 }
 
 function attachmentListMatches(list, expected, itemId) {
@@ -271,35 +196,21 @@ function attachmentListMatches(list, expected, itemId) {
   return true;
 }
 
-function sameWorksName(raw, expected) {
-  return typeof raw === 'string' && raw.trim() === expected;
+function matchesSubmission(result, itemId, worksName, attachments) {
+  const work = parseWork(result, itemId);
+  return work?.worksName === worksName && attachmentListMatches(work.attachments, attachments, itemId);
 }
 
-function matchesSubmission(result, itemId, worksName, attachments) {
-  if (!Array.isArray(result)) return false;
-  for (const row of result) {
-    if (!row || typeof row !== 'object') continue;
-    if (row.itemId != null && cleanId(row.itemId) !== itemId) continue;
-    if (Array.isArray(row.scItemWorks)) {
-      if (!sameWorksName(row.worksName, worksName)) continue;
-      if (attachmentListMatches(row.scItemWorks, attachments, itemId)) return true;
-      continue;
-    }
-    if (row.worksName != null || row.attaName != null || row.urls != null) {
-      if (!sameWorksName(row.worksName, worksName)) continue;
-      if (attachments.length === 1 && attachmentListMatches([row], attachments, itemId)) return true;
-    }
-  }
-  // Some upstream builds flatten one attachment per array element, repeating
-  // the works title on each row.  Require the title on every row so a bare
-  // attachment list from another endpoint can never satisfy verification.
-  if (result.length === attachments.length && result.length > 0
-    && result.every(row => row && typeof row === 'object'
-      && sameWorksName(row.worksName, worksName)
-      && (row.itemId == null || cleanId(row.itemId) === itemId))) {
-    return attachmentListMatches(result, attachments, itemId);
-  }
-  return false;
+function publicWork(work) {
+  return { worksName: work.worksName, filenames: work.attachments.map(file => file.attaName) };
+}
+
+function blocked(reason, message, state = 'not_eligible') {
+  return { kind: 'blocked', state, reason, message };
+}
+
+function unknownWork() {
+  return blocked('work_status_unknown', '暂时无法核实作品状态，请重新核对。');
 }
 
 export function createYouthWorks({
@@ -371,8 +282,7 @@ export function createYouthWorks({
 
   function findActiveForItem(itemId) {
     for (const plan of plans.values()) {
-      if (plan.itemId === itemId && (plan.state === 'ready' || plan.state === 'executing'
-        || plan.state === 'uncertain' || plan.state === 'verified')) return plan;
+      if (plan.itemId === itemId && (plan.busy || plan.state === 'executing' || plan.state === 'uncertain')) return plan;
     }
     return null;
   }
@@ -384,6 +294,9 @@ export function createYouthWorks({
       planId: plan.planId,
       itemId: plan.itemId,
       title: plan.title,
+      mode: plan.mode,
+      workCutoff: plan.workCutoff,
+      ...(plan.original && { existing: publicWork(plan.original) }),
       extensions: [...plan.extensions],
       requestSent: plan.requestSent === true,
       accepted: plan.accepted ?? null,
@@ -456,13 +369,69 @@ export function createYouthWorks({
     return { kind: 'failure' };
   }
 
-  async function prepare({ itemId, channel } = {}) {
-    pruneExpired();
-    if (channel !== undefined && channel !== 'desktop') {
-      return failureResult('channel_mismatch', {
-        message: '作品提交仅支持在桌面端确认后执行。'
-      });
+  async function inspectWork(context, token, id, options, mode) {
+    const found = await readOwnRecord(context, token, id, options);
+    if (found.kind !== 'ok') return found;
+    const r = found.record;
+    if (!r) return blocked('not_in_own_list', '未在本人已参与项目中找到该作品项目。', 'not_found');
+    if (String(r.itemCategory).trim() === '1') return blocked('series', '请先选择具体场次。');
+    if (String(r.examineStatus).trim() === '-3' || /已取消|取消报名|已终止/.test([r.itemStatus_dictText, r.applyStatus_dictText].join(' '))) {
+      return blocked('terminated', '该作品项目已终止或报名已取消。');
     }
+    const title = cleanText(r.itemName ?? r.title, 200);
+    if (!title) return { kind: 'failure' };
+    let workCutoff = youthModule.youthWorkTiming(r).cutoff?.epoch ?? null;
+    let extensions = normalizeExtensions(r.attaType);
+    let form = r;
+    const missingForm = !String(r.form ?? '').trim() && !String(r.form_dictText ?? '').trim();
+    if (missingForm || !workCutoff || !extensions.length) {
+      const d = await wire.query(context, token, 'item/scItem/queryById', { id }, options);
+      if (d?.kind === 'ok' && cleanId(d.value?.id ?? d.value?.itemId) === id) {
+        if (missingForm) form = d.value;
+        workCutoff ??= youthModule.youthWorkTiming(d.value).cutoff?.epoch ?? null;
+        if (!extensions.length) extensions = normalizeExtensions(d.value.attaType);
+      } else if (mode !== 'view') return unknownWork();
+    }
+    if (!youthModule.isWorkForm(form)) return blocked('not_work_form', '该项目不是作品提交类项目。');
+    const status = typeof r.workStatus === 'number' || typeof r.workStatus === 'string' ? String(r.workStatus).trim() : '';
+    const response = await wire.query(context, token, 'item/scItemWorks/queryByItemId/' + id, {}, { ...options, allowArray: true });
+    if (response?.kind !== 'ok' || !Array.isArray(response.value)) return unknownWork();
+    const original = parseWork(response.value, id);
+    if (response.value.length && !original) return unknownWork();
+    if (mode === 'create' && (status === '1' || original)) return blocked('work_submitted', '该项目已有作品，请先查看作品，再明确选择修改。', 'already_submitted');
+    const closed = workCutoff !== null && clockMs() >= workCutoff;
+    const open = youthModule.youthSubmissionOpen(r) === true;
+    if (mode !== 'view') {
+      if (closed) return blocked('deadline', '作品提交已截止。');
+      if (!open) return blocked('cannot_submit_work', '学校当前未开放作品提交。');
+      if (!extensions.length) return blocked('no_attachment_types', '未能核实学校允许的附件格式。');
+      if (mode === 'edit' ? status !== '1' || !original : status !== '0') return unknownWork();
+    } else if (!original) return status === '0' ? blocked('no_work', '尚未提交作品。') : unknownWork();
+    return { kind: 'ok', context, title, extensions, workCutoff, original,
+      canEdit: status === '1' && open && !closed && extensions.length > 0 };
+  }
+
+  async function recheckPlan(context, token, plan, options) {
+    const fresh = await inspectWork(context, token, plan.itemId, options, plan.mode);
+    if (fresh.kind === 'blocked') return { ...fresh, kind: 'state_changed' };
+    if (fresh.kind !== 'ok') return { kind: fresh.kind, message: '无法核实作品状态，未提交。' };
+    const changed = reason => ({ kind: 'state_changed', reason, message: '项目、原作品或附件限制已变化，请重新核对。' });
+    if (fresh.title !== plan.title) return changed('title_changed');
+    if (!sameExtensions(fresh.extensions, plan.extensions)) return changed('format_changed');
+    if (fresh.workCutoff !== plan.workCutoff) return changed('deadline_changed');
+    if (plan.original && (fresh.original.worksName !== plan.original.worksName
+      || !attachmentListMatches(fresh.original.attachments, plan.original.attachments, plan.itemId))) return changed('original_changed');
+    return null;
+  }
+
+  function activeResult(plan) {
+    return plan.busy ? view(plan, { state: 'executing', message: '该作品正在提交，请稍后核对状态。' }) : view(plan);
+  }
+
+  async function prepare({ itemId, channel = 'desktop', mode = 'create' } = {}) {
+    pruneExpired();
+    if (!['desktop', 'chat'].includes(channel)) return failureResult('channel_mismatch', { message: '提交入口无效。' });
+    if (!['create', 'view', 'edit'].includes(mode)) return failureResult('invalid', { message: '作品操作无效。' });
     const id = cleanId(itemId);
     if (!id) {
       return failureResult('invalid', {
@@ -470,7 +439,7 @@ export function createYouthWorks({
       });
     }
     const existing = findActiveForItem(id);
-    if (existing) return view(existing);
+    if (existing) return activeResult(existing);
 
     const epoch = generation;
     const res = await runWithContext(async (context) => {
@@ -480,24 +449,7 @@ export function createYouthWorks({
       if (session?.kind !== 'token' || typeof session.token !== 'string' || !session.token) {
         return { kind: session?.kind === 'not_connected' ? 'not_connected' : 'failure' };
       }
-      const found = await readOwnRecord(context, session.token, id, options);
-      if (found.kind !== 'ok') return found;
-      if (!found.record) {
-        return {
-          kind: 'blocked',
-          state: 'not_found',
-          reason: 'not_in_own_list',
-          message: '未在本人已参与项目中找到该作品项目。'
-        };
-      }
-      const check = validateWorkRecord(found.record, id);
-      if (!check.ok) return { kind: 'blocked', ...check };
-      return {
-        kind: 'ok',
-        context,
-        title: check.title,
-        extensions: check.extensions
-      };
+      return inspectWork(context, session.token, id, options, mode);
     });
     if (epoch !== generation) {
       return failureResult('not_connected', {
@@ -527,12 +479,18 @@ export function createYouthWorks({
     }
 
     const latest = findActiveForItem(id);
-    if (latest) return view(latest);
+    if (latest) return activeResult(latest);
+    if (mode === 'view') return { state: 'view', mode, itemId: id, title: res.title, existing: publicWork(res.original),
+      canEdit: res.canEdit, workCutoff: res.workCutoff, requestSent: false, untrustedContent: true };
+    for (const [key, draft] of plans) {
+      if (draft.itemId === id && draft.state === 'ready') plans.delete(key);
+    }
     const t = clockMs();
     const plan = {
       planId: randomUUID(),
       state: 'ready',
       owner: res.context,
+      mode, channel, original: res.original, workCutoff: res.workCutoff,
       itemId: id,
       title: res.title,
       extensions: Object.freeze([...res.extensions]),
@@ -575,14 +533,8 @@ export function createYouthWorks({
     return 'uncertain';
   }
 
-  async function submit({ planId, worksName, files, channel } = {}, signal) {
+  async function submit({ planId, worksName, files, channel = 'desktop', retainExisting = false } = {}, signal) {
     pruneExpired();
-    if (channel !== undefined && channel !== 'desktop') {
-      return failureResult('channel_mismatch', {
-        planId: typeof planId === 'string' ? planId : undefined,
-        message: '作品提交仅支持在桌面端确认后执行。'
-      });
-    }
     if (typeof planId !== 'string' || !UUID_PATTERN.test(planId)) {
       return failureResult('invalid', {
         message: '请提供有效的二课作品提交计划编号。'
@@ -595,6 +547,7 @@ export function createYouthWorks({
         message: '找不到此二课作品提交计划，或计划已过期，请重新准备。'
       });
     }
+    if (channel !== plan.channel) return failureResult('channel_mismatch', { message: '请在准备作品的原入口确认。' });
     if (plan.busy) {
       return failureResult('busy', {
         planId,
@@ -625,7 +578,14 @@ export function createYouthWorks({
         message: `作品标题需为 1 至 ${MAX_TITLE_CHARS} 个字符。`
       });
     }
-    const validated = validateFiles(files, plan.extensions);
+    if (typeof retainExisting !== 'boolean' || (retainExisting && (plan.mode !== 'edit' || !Array.isArray(files) || files.length))) {
+      return failureResult('invalid', { message: '仅修改作品时可保留全部原附件，不能同时上传新文件。' });
+    }
+    if (retainExisting && name === plan.original.worksName) return failureResult('invalid', { message: '作品没有改动。' });
+    if (retainExisting && plan.original.attachments.some(file => !matchingExtension(file.attaName, plan.extensions))) {
+      return failureResult('invalid', { message: '原附件格式不符合当前要求，请替换全部附件。' });
+    }
+    const validated = retainExisting ? { ok: true, files: [] } : validateFiles(files, plan.extensions);
     if (!validated.ok) {
       return failureResult('invalid', {
         planId,
@@ -661,66 +621,24 @@ export function createYouthWorks({
         if (signal?.aborted) return { kind: 'cancelled', started: false };
         if (generation !== epoch || plans.get(planId) !== plan) return { kind: 'expired', started: false };
 
-        const preflight = await readOwnRecord(context, session.token, plan.itemId, options);
-        if (preflight.kind === 'not_connected') {
-          return { kind: 'not_connected', message: '学校会话不可用，没有提交。' };
-        }
-        if (preflight.kind !== 'ok') {
-          return { kind: 'failure', reason: 'status_unavailable', message: '暂时无法核实作品项目状态，没有提交。' };
-        }
-        if (!preflight.record) {
-          return {
-            kind: 'state_changed',
-            reason: 'not_in_own_list',
-            message: '该作品项目已不在本人已参与项目列表中，未提交作品。'
-          };
-        }
-        const initial = validateWorkRecord(preflight.record, plan.itemId);
-        if (!initial.ok) {
-          if (initial.state === 'failure') {
-            return { kind: 'failure', reason: initial.reason, message: initial.message };
-          }
-          return {
-            kind: 'state_changed',
-            reason: initial.reason ?? initial.state,
-            message: initial.state === 'already_submitted'
-              ? '该作品项目已提交作品，不会覆盖已提交作品。'
-              : initial.message
-          };
-        }
-        if (initial.title !== plan.title) {
-          return {
-            kind: 'state_changed',
-            reason: 'title_changed',
-            message: '作品项目信息已变化，请重新准备。'
-          };
-        }
-        if (!sameExtensions(initial.extensions, plan.extensions)) {
-          return {
-            kind: 'state_changed',
-            reason: 'format_changed',
-            message: '作品附件格式限制已变化，请重新准备。'
-          };
-        }
-        const revalidated = validateFiles(files, initial.extensions);
-        if (!revalidated.ok) {
-          return { kind: 'invalid', reason: revalidated.reason, message: revalidated.message };
-        }
-        if (signal?.aborted) return { kind: 'cancelled', started: false };
-        if (generation !== epoch || plans.get(planId) !== plan) return { kind: 'expired', started: false };
-
-        if (typeof wire.upload !== 'function') {
-          return { kind: 'failure', reason: 'upload_unavailable', message: '当前版本缺少作品上传能力，未提交。' };
-        }
-        const uploaded = [];
-        let started = false;
-        for (let index = 0; index < revalidated.files.length; index += 1) {
+        const preflight = await recheckPlan(context, session.token, plan, options);
+        if (preflight) return preflight;
+        const interrupted = started => {
           if (signal?.aborted) return { kind: 'cancelled', started };
           if (generation !== epoch || plans.get(planId) !== plan) return { kind: 'expired', started };
+          if (plan.workCutoff !== null && clockMs() >= plan.workCutoff) return { kind: 'state_changed', reason: 'deadline', message: '作品提交已截止，未提交作品。' };
+          if (clockMs() >= plan.expiresAt) return { kind: 'expired', started };
+          return null;
+        };
+        const uploaded = retainExisting ? plan.original.attachments : [];
+        let started = false;
+        for (let index = 0; index < validated.files.length; index += 1) {
+          const stop = interrupted(started);
+          if (stop) return stop;
           if (plan.state !== 'executing') plan.state = 'executing';
           started = true;
           plan.requestSent = true;
-          const file = revalidated.files[index];
+          const file = validated.files[index];
           let upload;
           try {
             upload = await wire.upload(context, session.token, plan.itemId, file, wireOptions(signal));
@@ -770,53 +688,13 @@ export function createYouthWorks({
             sort: index
           });
         }
-        if (signal?.aborted) return { kind: 'cancelled', started: true };
-        if (generation !== epoch || plans.get(planId) !== plan) return { kind: 'expired', started: true };
-
-        // Re-read status, permissions and format once more immediately before
-        // the final write so a concurrent submission or format change cannot
-        // be overwritten by this plan.
-        const recheck = await readOwnRecord(context, session.token, plan.itemId, options);
-        if (recheck.kind === 'not_connected' || recheck.kind === 'failure') {
-          return {
-            kind: 'uncertain',
-            reason: 'status_unconfirmed',
-            message: '提交前无法再次核实作品项目状态，未提交作品；请先核对平台状态。'
-          };
-        }
-        if (!recheck.record) {
-          return {
-            kind: 'state_changed',
-            reason: 'not_in_own_list',
-            message: '该作品项目已不在本人已参与项目列表中，未提交作品。'
-          };
-        }
-        const latest = validateWorkRecord(recheck.record, plan.itemId);
-        if (!latest.ok) {
-          if (latest.state === 'failure') {
-            return {
-              kind: 'uncertain',
-              reason: latest.reason,
-              message: '提交前无法核实作品项目状态，未提交作品；请先核对平台状态。'
-            };
-          }
-          return {
-            kind: 'state_changed',
-            reason: latest.reason ?? latest.state,
-            message: latest.state === 'already_submitted'
-              ? '该作品项目已提交作品，不会覆盖已提交作品。'
-              : latest.message
-          };
-        }
-        if (latest.title !== plan.title) {
-          return { kind: 'state_changed', reason: 'title_changed', message: '作品项目信息已变化，请重新准备。' };
-        }
-        if (!sameExtensions(latest.extensions, plan.extensions)) {
-          return { kind: 'state_changed', reason: 'format_changed', message: '作品附件格式限制已变化，请重新准备。' };
-        }
-        if (signal?.aborted) return { kind: 'cancelled', started: true };
-        if (generation !== epoch || plans.get(planId) !== plan) return { kind: 'expired', started: true };
-
+        const stop = interrupted(started);
+        if (stop) return stop;
+        const change = await recheckPlan(context, session.token, plan, options);
+        if (change) return change;
+        const cancelled = interrupted(started);
+        if (cancelled) return cancelled;
+        plan.state = 'executing';
         plan.worksName = name;
         plan.submission = {
           worksName: name,

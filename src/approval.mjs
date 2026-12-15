@@ -4,6 +4,7 @@ const questions = {
   hs_library_cancel: '取消这笔高新园区图书馆预约？',
   youth_enroll: '确认报名这项二课活动？',
   youth_work: '确认上传这些文件并向青春科大提交作品？',
+  youth_work_edit: '确认覆盖青春科大已有作品并重新提交？',
   youth_cancel: '确认取消这项二课活动报名？',
   issue_report: '这次操作遇到了问题。你愿意用你的 github向作者提交 issues来报错？我真的很需要你的报错。你的反馈会帮助我迅速改进这个插件。',
   issue_feedback: '你愿意用你的 GitHub 向作者提交这条建议或反馈吗？你的反馈会帮助我改进这个插件。'
@@ -11,7 +12,8 @@ const questions = {
 const yes = '确认提交', no = '不提交';
 // A report leaves the machine for a public site, so neither option says "submit".
 const reportLabels = ['不发送', '公开发送到 GitHub'];
-const labels = { issue_report: reportLabels, issue_feedback: reportLabels };
+const editLabels = ['不覆盖', '确认覆盖并重新提交'];
+const labels = { issue_report: reportLabels, issue_feedback: reportLabels, youth_work_edit: editLabels };
 
 export function conversationApproval(ctx, exec) {
   const approveAction = async (operation, details, signal) => {

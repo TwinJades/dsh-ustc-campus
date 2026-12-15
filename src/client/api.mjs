@@ -246,6 +246,7 @@ export async function campusUploadYouthWork(formData, signal) {
   return requestCampusJson(
     {
       method: 'POST',
+      headers: { 'x-campus-upload': 'youth-work' },
       body: formData,
       signal
     },

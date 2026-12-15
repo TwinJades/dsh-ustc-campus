@@ -1,4 +1,22 @@
 import assert from 'node:assert/strict';
+import { isExpiredYouthWork } from '../src/campus-contract.mjs';
+
+test('only pending youth works expire at a known deadline or a confirmed closed end', () => {
+  const now = Date.parse('2026-12-15T12:00:00+08:00');
+  const work = { youthWork: true, start: now - 60_000, deadlineLabel: '活动结束' };
+  for (const minutes of [-1, 0, 1]) {
+    const workCutoff = now + minutes * 60_000;
+    assert.equal(isExpiredYouthWork({ ...work, workCutoff, submissionOpen: true }, now), minutes <= 0);
+    assert.equal(isExpiredYouthWork({ ...work, workCutoff, done: true }, now), false);
+    assert.equal(isExpiredYouthWork({ ...work, start: workCutoff, deadlineLabel: '作品截止' }, now), minutes <= 0);
+  }
+  for (const submissionOpen of [false, true, null, undefined]) {
+    assert.equal(isExpiredYouthWork({ ...work, workCutoff: null, submissionOpen }, now), submissionOpen === false);
+  }
+  for (const kind of ['assignment', 'task', 'event']) {
+    assert.equal(isExpiredYouthWork({ kind, start: now - 1, workCutoff: now }, now), false);
+  }
+});
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

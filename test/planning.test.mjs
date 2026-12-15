@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createPlanner } from '../src/planning.mjs';
+import { createLocalAgenda } from '../src/local-agenda.mjs';
 
 /*
  * 真实 createPlanner + 受控业务数据：只替换日程读取函数，
@@ -285,4 +286,65 @@ test('youth work is a single dated task in chat, not a continuous activity', asy
   const {query}=makePlanner({agenda:agendaOf({from,through,patch:{youth:{complete:true,tasks:[work,{...work,done:true},{...work,date:'2026-12-30'}]}}})});
   const out=await query('campus_agenda',{from,through});
   assert.deepEqual(out.items.map(x=>[x.kind,x.startTime,x.status]),[['task','17:00','作品截止']]);
+});
+
+test('campus_agenda hides expired unsubmitted youth works at the injected clock boundary', async () => {
+  const instant = { value: at('2026-12-15', '12:00') };
+  const local = createLocalAgenda({
+    read: () => undefined, write: () => {}, storageIssues: new Map(),
+    now: () => instant.value, savedEvents: () => ({}), onChange: () => {}
+  });
+  const base = { kind: 'task', youthWork: true, done: false, deadlineLabel: '作品截止', source: '青春科大 · 二课作品' };
+  const works = [
+    { ...base, id: 'youth_before', title: '11:59 已截止', date: '2026-12-15',
+      start: at('2026-12-15', '11:59'), workCutoff: at('2026-12-15', '11:59'), submissionOpen: true },
+    { ...base, id: 'youth_exact', title: '12:00 刚截止', date: '2026-12-15',
+      start: at('2026-12-15', '12:00'), workCutoff: at('2026-12-15', '12:00'), submissionOpen: true },
+    { ...base, id: 'youth_after', title: '12:01 待办', date: '2026-12-15',
+      start: at('2026-12-15', '12:01'), workCutoff: at('2026-12-15', '12:01'), submissionOpen: true },
+    { ...base, id: 'youth_next_week', title: '跨周 12:01 截止', date: '2026-12-21',
+      start: at('2026-12-21', '12:01'), workCutoff: at('2026-12-21', '12:01'), submissionOpen: true },
+    { ...base, id: 'youth_next_week_later', title: '跨周 12:02 截止', date: '2026-12-21',
+      start: at('2026-12-21', '12:02'), workCutoff: at('2026-12-21', '12:02'), submissionOpen: true },
+    { ...base, id: 'youth_done', title: '已交过期作品', date: '2026-12-15',
+      start: at('2026-12-15', '11:00'), workCutoff: at('2026-12-15', '11:00'), submissionOpen: true,
+      done: true, doneReason: 'submitted' },
+    { ...base, id: 'youth_end_open', title: '活动结束仍开放', date: '2026-12-15',
+      deadlineLabel: '活动结束', start: at('2026-12-15', '11:00'), workCutoff: null, submissionOpen: true },
+    { ...base, id: 'youth_end_unknown', title: '活动结束待核对', date: '2026-12-15',
+      deadlineLabel: '活动结束', start: at('2026-12-15', '11:00'), workCutoff: null, submissionOpen: null },
+    { ...base, id: 'youth_end_closed', title: '活动结束已关闭', date: '2026-12-15',
+      deadlineLabel: '活动结束', start: at('2026-12-15', '11:00'), workCutoff: null, submissionOpen: false },
+    { ...base, id: 'youth_legacy_future', title: '旧缓存作品', date: '2026-12-16',
+      start: at('2026-12-16', '09:00') },
+    { ...base, id: 'youth_legacy_past', title: '旧缓存过期', date: '2026-12-15',
+      start: at('2026-12-15', '11:59') },
+    { ...base, id: 'youth_legacy_end', title: '旧缓存活动结束', date: '2026-12-15',
+      deadlineLabel: '活动结束', start: at('2026-12-15', '11:00') }
+  ];
+  const query = createPlanner({
+    async readAgenda({ from, through }) {
+      return agendaOf({ from, through, patch: { youth: { complete: true, tasks: local.visibleYouthTasks(works) } } });
+    }
+  });
+  const range = { from: '2026-12-14', through: '2026-12-27' };
+  const first = plain(await query('campus_agenda', range));
+  assert.deepEqual(first.items.map((row) => [row.title, row.status]), [
+    ['活动结束仍开放', '活动结束'],
+    ['活动结束待核对', '活动结束'],
+    ['旧缓存活动结束', '活动结束'],
+    ['12:01 待办', '作品截止'],
+    ['旧缓存作品', '作品截止'],
+    ['跨周 12:01 截止', '作品截止'],
+    ['跨周 12:02 截止', '作品截止']
+  ]);
+
+  instant.value = at('2026-12-21', '12:01');
+  const later = plain(await query('campus_agenda', range));
+  assert.deepEqual(later.items.map((row) => [row.title, row.status]), [
+    ['活动结束仍开放', '活动结束'],
+    ['活动结束待核对', '活动结束'],
+    ['旧缓存活动结束', '活动结束'],
+    ['跨周 12:02 截止', '作品截止']
+  ]);
 });

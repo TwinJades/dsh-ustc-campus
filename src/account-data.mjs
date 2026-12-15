@@ -37,10 +37,18 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
   }
 
   const refreshExams = force => exams.snapshot({ force }).catch(examFailure);
-  // Old snapshots have no project form; re-read just those enrollments once.
+  // Old snapshots have no project form; snapshots before 0.6.1 also lack the
+  // work's own deadline (workCutoff) and submissionOpen. Re-read only enrolled
+  // once for either shape; snapshot-cache keeps the failure cooldown and the
+  // previous rows remain readable while the refresh fails.
+  const missingWorkTiming = entry => entry?.youthWork === true
+    && (entry.workCutoff === undefined || entry.submissionOpen === undefined);
   const enrolledAge = () => {
     const value = cache.get('enrolled')?.value;
-    return !value?.formsRead && value?.entries?.some(item => item.id?.startsWith('youth_')) ? 0 : AGES.enrolled;
+    const legacy = !value?.formsRead
+      ? value?.entries?.some(item => item.id?.startsWith('youth_'))
+      : value?.entries?.some(missingWorkTiming);
+    return legacy ? 0 : AGES.enrolled;
   };
   const refreshYouth = force => cache.refresh('enrolled', async () => {
     const owner = epoch;
@@ -360,12 +368,15 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
     const [schoolData, exam = EMPTY, enrolled = EMPTY] = rows;
     const course = schoolData && school.sliceAgenda(schoolData, { from, through });
     const examRows = exam.entries.filter(entry => inRange(entry, from, through));
+    // Keep the full youth work list for campus.agenda favorite dedupe; the
+    // desktop task list and planner filter it through visibleYouthTasks.
     const youthRows = [], youthTasks = [];
     for (const entry of enrolled.entries) {
       if (entry.youthWork) {
         if (visible) youthTasks.push(entry);
       } else if (inRange(entry, from, through)) youthRows.push(entry);
     }
+
     const cachedAssignments = supplemental(assignmentsSource);
     const currentTerm = assignmentScope(schoolData);
     const assignments = currentTerm && cachedAssignments.term !== currentTerm

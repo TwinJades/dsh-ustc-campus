@@ -10,9 +10,12 @@ import {
   deriveCancelPolicy,
   enrollmentFromSummary,
   formatEnrollmentRatio,
+  isWorkForm,
   readEnrolled,
   readEnrollment,
-  YOUTH_SERVICE
+  YOUTH_SERVICE,
+  youthSubmissionOpen,
+  youthWorkTiming
 } from '../src/youth.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 import { createAccountData } from '../src/account-data.mjs';
@@ -544,6 +547,172 @@ test('an empty form value uses form_dictText without bypassing the work classifi
   const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
   assert.equal(task.kind, 'task');
   assert.equal(task.start, Date.parse('2026-12-22T17:00:00+08:00'));
+});
+
+test('exposes work timing, form classification and tri-state submission flags', () => {
+  const record = {
+    id: A_ID, form: 1,
+    attaEndTime: '2026-12-22 17:00:00',
+    et: '2026-12-28 23:59:00',
+    endTime: '2026-12-29 10:00:00'
+  };
+  assert.equal(isWorkForm(record), true);
+  assert.equal(isWorkForm({ form: '1' }), true);
+  assert.equal(isWorkForm({ form: true }), true);
+  assert.equal(isWorkForm({ form: 0 }), false);
+  assert.equal(isWorkForm({ form: '  ', form_dictText: '提交作品' }), true);
+  assert.equal(isWorkForm({ form_dictText: '现场参与' }), false);
+  const timing = youthWorkTiming(record);
+  assert.deepEqual(timing.cutoff, { date: '2026-12-22', epoch: Date.parse('2026-12-22T17:00:00+08:00') });
+  assert.deepEqual(timing.end, { date: '2026-12-28', epoch: Date.parse('2026-12-28T23:59:00+08:00') });
+  assert.deepEqual(youthWorkTiming({ attaEndTime: 'not-a-time', endTime: '2026-12-28T23:59' }).cutoff, null);
+  assert.deepEqual(youthWorkTiming({ attaEndTime: 'not-a-time', endTime: '2026-12-28T23:59' }).end,
+    { date: '2026-12-28', epoch: Date.parse('2026-12-28T23:59:00+08:00') });
+  assert.equal(youthWorkTiming({ et: '2026-12-27 10:00', endTime: '2026-12-28 10:00' }).end.epoch,
+    Date.parse('2026-12-27T10:00:00+08:00'));
+  assert.deepEqual(youthWorkTiming({ applyEt: '2026-12-10 23:59:00' }), { cutoff: null, end: null });
+  assert.deepEqual(youthWorkTiming(null), { cutoff: null, end: null });
+  assert.deepEqual(youthWorkTiming([]), { cutoff: null, end: null });
+  for (const [value, expected] of [
+    [true, true], [1, true], ['1', true], [' true ', true],
+    [false, false], [0, false], ['0', false], ['false', false],
+    [null, null], [undefined, null], ['', null], ['  ', null], [2, null], ['2', null], ['yes', null], [{}, null]
+  ]) {
+    assert.equal(youthSubmissionOpen({ canSubmitWork: value }), expected, `canSubmitWork=${String(value)}`);
+  }
+  assert.equal(youthSubmissionOpen(null), null);
+});
+
+test('work rows expose cutoff and list submission flag without using the signup deadline', async () => {
+  const base = { itemName: '冬日作品', form: 1, workStatus: 0, canSubmitWork: true,
+    st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00', applyEt: '2026-12-10 23:59:00' };
+  const records = [
+    { ...base, id: A_ID, attaEndTime: '2026-12-22 17:00:00' },
+    { ...base, id: B_ID, attaEndTime: 'not-a-date', canSubmitWork: 0 },
+    { ...base, id: 'early_end', et: '2026-12-24 10:00:00', attaEndTime: '2026-12-25 10:00:00' },
+    { ...base, id: 'unknown_flag', attaEndTime: '2026-12-26 10:00:00', canSubmitWork: '2' },
+    { ...base, id: 'submitted', workStatus: 1, canSubmitWork: 1, attaEndTime: '2026-12-23 10:00:00' }
+  ];
+  const { context, calls } = contextWith(connectedHandler({ records }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(out.complete, true);
+  assert.deepEqual(calls.filter(call => call.url.includes('/queryById')).map(call => envelopeOf(call).payload.id), [B_ID]);
+  const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  const cutoff = Date.parse('2026-12-22T17:00:00+08:00');
+  assert.equal(task.deadlineLabel, '作品截止');
+  assert.equal(task.workCutoff, cutoff);
+  assert.equal(task.date, '2026-12-22');
+  assert.equal(task.start, cutoff);
+  assert.equal(task.submissionOpen, true);
+  assert.equal(task.done, false);
+  const fallback = out.entries.find(entry => entry.id === `youth_${B_ID}`);
+  assert.equal(fallback.deadlineLabel, '活动结束');
+  assert.equal(fallback.workCutoff, null);
+  assert.equal(fallback.date, '2026-12-28');
+  assert.equal(fallback.start, Date.parse('2026-12-28T23:59:00+08:00'));
+  assert.equal(fallback.submissionOpen, false);
+  const early = out.entries.find(entry => entry.id === 'youth_early_end');
+  assert.equal(early.deadlineLabel, '作品截止');
+  assert.equal(early.start, Date.parse('2026-12-25T10:00:00+08:00'));
+  assert.equal(early.date, '2026-12-25');
+  assert.equal(early.workCutoff, Date.parse('2026-12-25T10:00:00+08:00'));
+  assert.equal(out.entries.find(entry => entry.id === 'youth_unknown_flag').submissionOpen, null);
+  const submitted = out.entries.find(entry => entry.id === 'youth_submitted');
+  assert.equal(submitted.done, true);
+  assert.equal(submitted.doneReason, 'submitted');
+  assert.equal(submitted.workCutoff, Date.parse('2026-12-23T10:00:00+08:00'));
+  assert.equal(submitted.submissionOpen, true);
+});
+
+test('full sync supplements work cutoffs while protecting personal list flags from detail', async () => {
+  const base = { itemName: '作品征集', form: 1, st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00' };
+  const listed = { ...base, id: A_ID, workStatus: 0, canSubmitWork: 0 };
+  const unlisted = { ...base, id: B_ID };
+  const details = {
+    [A_ID]: { ...base, id: A_ID, workStatus: 1, canSubmitWork: 1, attaEndTime: '2026-12-22 17:00:00' },
+    [B_ID]: { ...base, id: B_ID, workStatus: 1, canSubmitWork: 1, attaEndTime: '2026-12-23 10:00:00' }
+  };
+  const { context, calls } = contextWith(connectedHandler({ records: [listed, unlisted], details }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  assert.equal(out.complete, true);
+  assert.deepEqual(calls.filter(call => call.url.includes('/queryById')).map(call => envelopeOf(call).payload.id).sort(), [A_ID, B_ID].sort());
+  const first = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  assert.equal(first.workCutoff, Date.parse('2026-12-22T17:00:00+08:00'));
+  assert.equal(first.start, Date.parse('2026-12-22T17:00:00+08:00'));
+  assert.equal(first.deadlineLabel, '作品截止');
+  assert.equal(first.done, false, 'detail must not overwrite listed workStatus=0');
+  assert.equal(first.submissionOpen, false, 'detail must not overwrite listed canSubmitWork=0');
+  const second = out.entries.find(entry => entry.id === `youth_${B_ID}`);
+  assert.equal(second.workCutoff, Date.parse('2026-12-23T10:00:00+08:00'));
+  assert.equal(second.submissionOpen, null, 'submissionOpen comes only from the personal list');
+});
+
+test('missing or mismatched work detail keeps the list timing and skips unsubmitted-only checks for submitted works', async () => {
+  const row = { id: A_ID, itemName: '缺截止', form: 1, workStatus: 0, canSubmitWork: 1,
+    st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00' };
+  const submitted = { ...row, id: B_ID, itemName: '已交作品', workStatus: 1 };
+  const { context } = contextWith(connectedHandler({
+    records: [row, submitted],
+    onDetail: (_payload, call) => reply(call.url, { status: 500, body: 'offline' })
+  }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  const task = out.entries.find(entry => entry.id === `youth_${A_ID}`);
+  assert.equal(task.deadlineLabel, '活动结束');
+  assert.equal(task.workCutoff, null);
+  assert.equal(task.date, '2026-12-28');
+  assert.equal(task.start, Date.parse('2026-12-28T23:59:00+08:00'));
+  assert.equal(task.submissionOpen, true);
+  const done = out.entries.find(entry => entry.id === `youth_${B_ID}`);
+  assert.equal(done.done, true);
+  assert.equal(done.doneReason, 'submitted');
+  assert.equal(done.deadlineLabel, '活动结束');
+  assert.equal(done.workCutoff, null);
+
+  const mismatch = contextWith(connectedHandler({
+    records: [row],
+    onDetail: (payload, call) => reply(call.url, { body: { success: true, result: { ...row, id: B_ID, attaEndTime: '2026-12-22 17:00:00' } } })
+  }));
+  const mismatched = await readEnrolled({ context: mismatch.context, now: () => NOW });
+  assert.equal(mismatched.entries.find(entry => entry.id === `youth_${A_ID}`).workCutoff, null);
+  assert.equal(mismatched.entries.find(entry => entry.id === `youth_${A_ID}`).deadlineLabel, '活动结束');
+});
+
+test('ended unsubmitted work cutoff checks are prioritized and capped, keeping list values for the rest', async () => {
+  const records = [];
+  for (let index = 0; index < 24; index += 1) {
+    records.push({
+      id: `future_${index}`, itemName: `未到期 ${index}`, form: 1, workStatus: 0, canSubmitWork: 0,
+      st: '2026-12-15 12:00:00', et: '2026-12-28 23:59:00'
+    });
+  }
+  records.push({
+    id: 'ended_at_now', itemName: '刚到结束时间', form: 1, workStatus: 0, canSubmitWork: 0,
+    st: '2023-11-14 12:00:00', et: '2023-11-15 06:13:20'
+  });
+  records.push({
+    id: 'ended_before', itemName: '此前已结束', form: 1, workStatus: 0, canSubmitWork: 0,
+    st: '2023-11-13 12:00:00', et: '2023-11-15 06:13:19'
+  });
+  const details = Object.fromEntries(records.map(record => [record.id, {
+    id: record.id, attaEndTime: '2026-12-22 17:00:00'
+  }]));
+  const { context, calls } = contextWith(connectedHandler({ records, details }));
+  const out = await readEnrolled({ context, now: () => NOW });
+  const queried = calls.filter(call => call.url.includes('/queryById')).map(call => envelopeOf(call).payload.id);
+  assert.equal(queried.length, 24);
+  assert.ok(queried.includes('ended_at_now'));
+  assert.ok(queried.includes('ended_before'));
+  assert.deepEqual(queried.filter(id => id.startsWith('future_')).sort(),
+    records.slice(0, 22).map(record => record.id).sort());
+  assert.equal(out.entries.length, 26);
+  const capped = out.entries.find(entry => entry.id === 'youth_future_23');
+  assert.equal(capped.deadlineLabel, '活动结束');
+  assert.equal(capped.workCutoff, null);
+  assert.equal(capped.date, '2026-12-28');
+  assert.equal(capped.start, Date.parse('2026-12-28T23:59:00+08:00'));
+  assert.equal(capped.submissionOpen, false);
+  assert.equal(out.entries.find(entry => entry.id === 'youth_ended_at_now').deadlineLabel, '作品截止');
+  assert.equal(out.entries.find(entry => entry.id === 'youth_ended_before').deadlineLabel, '作品截止');
 });
 
 test('a work row whose listed end is in another week uses the detail cutoff for the displayed week', async () => {

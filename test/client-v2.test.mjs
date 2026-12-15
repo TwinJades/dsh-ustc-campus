@@ -1944,6 +1944,12 @@ test('library and youth receipts keep their official details, and only a verifie
   assert.equal(ticks(booked), 1);
 
   // An unverified write must not be presented as an official record.
+  const viewed = render('campus_submit_youth_work', {state:'view', canEdit:true, existing:{worksName:'冬日', filenames:['冬.pdf']}});
+  assert.match(runner.textOf(viewed), /只读查看.*冬日.*冬.pdf.*可申请修改/s);
+  assert.equal(ticks(viewed), 0);
+  const editing = render('campus_submit_youth_work', {state:'uncertain', mode:'edit', message:'请核对状态'});
+  assert.match(runner.textOf(editing), /待核实.*请核对状态.*覆盖并重新提交/s);
+  assert.equal(ticks(editing), 0);
   const official = 'https://young.ustc.edu.cn/login/group1/M00/aa/11/notice.jpg';
   const signup = render('youth_request_enroll', {state:'ready', plan:{title:'征集'}, instructionImages:[official,'https://example.org/a.jpg',official+'?private=1']});
   assert.deepEqual(runner.find(signup, n => n.type === 'img').map(n => n.props.src), [official]);
@@ -2099,4 +2105,507 @@ test('desktop diagnosis sends only allowed fault metadata to a fresh conversatio
   accept = false;
   await assert.rejects(openFaultDiagnosis(ctx, 'desktop_updater', { ...fault, category: 'update' }));
   assert.deepEqual(opened, ['diagnosis-1', 'diagnosis-2'], 'do not switch to an empty chat when the prompt is rejected');
+});
+
+function createAgendaRunner() {
+  let hooks = [];
+  let effectSlots = new Map();
+  let pendingEffects = [];
+  let cursor = 0;
+  const sameDeps = (a, b) => Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((value, index) => Object.is(value, b[index]));
+  const makeElement = () => ({
+    clientHeight: 0,
+    scrollTop: 0,
+    addEventListener() {},
+    removeEventListener() {},
+    getBoundingClientRect: () => ({ top: 0, height: 0, left: 0, right: 0, bottom: 0, width: 0 }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() {}
+  });
+  const attachRef = (props) => {
+    const ref = props?.ref;
+    if (!ref) return;
+    const element = makeElement();
+    if (typeof ref === 'function') ref(element);
+    else ref.current = element;
+  };
+  const react = {
+    Fragment: 'Fragment',
+    Component: class Component { constructor(props) { this.props = props; } },
+    createElement: (type, props, ...children) => {
+      attachRef(props);
+      return { type, props: props ?? {}, children: children.flat() };
+    },
+    jsx: (type, props) => {
+      attachRef(props);
+      return { type, props: props ?? {}, children: [].concat(props?.children ?? []) };
+    },
+    jsxs: (type, props) => {
+      attachRef(props);
+      return { type, props: props ?? {}, children: [].concat(props?.children ?? []) };
+    },
+    useState: (init) => {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = { value: typeof init === 'function' ? init() : init };
+      const cell = hooks[index];
+      return [cell.value, (next) => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
+    },
+    useRef: (init) => {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = { current: init };
+      return hooks[index];
+    },
+    useMemo: (fn, deps) => {
+      const index = cursor++;
+      const previous = hooks[index];
+      if (previous && sameDeps(previous.deps, deps)) return previous.value;
+      const value = fn();
+      hooks[index] = { deps, value };
+      return value;
+    },
+    useCallback: (fn, deps) => {
+      const index = cursor++;
+      const previous = hooks[index];
+      if (previous && sameDeps(previous.deps, deps)) return previous.value;
+      hooks[index] = { deps, value: fn };
+      return fn;
+    },
+    useEffect: (fn, deps) => { pendingEffects.push({ index: cursor++, fn, deps }); },
+    useLayoutEffect: (fn, deps) => { pendingEffects.push({ index: cursor++, fn, deps }); },
+    useId: () => {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = { value: `agenda-${index}` };
+      return hooks[index].value;
+    }
+  };
+  const find = (node, predicate, found = []) => {
+    if (Array.isArray(node)) { node.forEach((child) => find(child, predicate, found)); return found; }
+    if (!node || typeof node !== 'object') return found;
+    if (predicate(node)) found.push(node);
+    find(node.children, predicate, found);
+    find(node.props?.footer, predicate, found);
+    find(node.props?.action, predicate, found);
+    find(node.props?.badge, predicate, found);
+    return found;
+  };
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (!node || typeof node !== 'object') return '';
+    return [
+      textOf(node.children),
+      textOf(node.props?.footer),
+      textOf(node.props?.action),
+      textOf(node.props?.badge),
+      typeof node.props?.content === 'string' ? node.props.content : ''
+    ].join('');
+  };
+  const render = (Component, props) => {
+    cursor = 0;
+    pendingEffects = [];
+    return Component(props);
+  };
+  return {
+    react,
+    mount: (Component, props) => {
+      hooks = [];
+      effectSlots = new Map();
+      pendingEffects = [];
+      return render(Component, props);
+    },
+    render,
+    flushEffects: async () => {
+      const queue = pendingEffects;
+      pendingEffects = [];
+      for (const { index, fn, deps } of queue) {
+        const previous = effectSlots.get(index);
+        if (previous && sameDeps(previous.deps, deps)) continue;
+        if (typeof previous?.cleanup === 'function') previous.cleanup();
+        const cleanup = await fn();
+        effectSlots.set(index, { deps, cleanup: typeof cleanup === 'function' ? cleanup : null });
+      }
+    },
+    unmount: () => {
+      for (const slot of effectSlots.values()) {
+        if (typeof slot.cleanup === 'function') slot.cleanup();
+      }
+      effectSlots.clear();
+      pendingEffects = [];
+      hooks = [];
+    },
+    find,
+    textOf,
+    settle: () => new Promise((resolve) => setTimeout(resolve, 0))
+  };
+}
+
+function createAgendaEventTarget(extra = {}) {
+  const listeners = new Map();
+  return {
+    ...extra,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn();
+    }
+  };
+}
+
+async function setupAgendaHarness(tasks, startNow = Date.parse('2026-12-15T12:00:00+08:00')) {
+  let now = startNow;
+  class FixedDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  const runner = createAgendaRunner();
+  const calls = [];
+  const timeouts = new Map();
+  const clearedTimeouts = [];
+  const intervals = new Map();
+  const snackbars = [];
+  const windowEvents = createAgendaEventTarget();
+  const documentEvents = createAgendaEventTarget({ hidden: false });
+  let timerId = 0;
+  const agendaCode = await bundleClientModule('src/client/AgendaView.jsx');
+  const { AgendaView } = runBundled(agendaCode, runner.react, {
+    Date: FixedDate,
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.op !== 'agenda') throw new Error(`unexpected op: ${body.op}`);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            from: body.data.from,
+            through: body.data.through,
+            timezone: 'Asia/Shanghai',
+            imported: [],
+            entries: [],
+            unscheduled: [],
+            truncated: false,
+            warnings: [],
+            demoAvailable: false,
+            demoActive: false,
+            accountState: 'signed_out',
+            localTasks: [],
+            youth: { state: 'ok', complete: true, verifiedCount: 0, tasks },
+            assignments: { state: 'ok', complete: true, open: [], completed: [] },
+            reservations: { count: 0, complete: true },
+            freshness: {
+              school: { at: 0, stale: false },
+              exams: { at: 0, stale: false },
+              youth: { at: 0, stale: false },
+              reservations: { at: 0, stale: false },
+              assignments: { at: 0, stale: false }
+            },
+            syncing: false,
+            stale: false,
+            cachedAt: null
+          }
+        })
+      };
+    },
+    window: windowEvents,
+    document: documentEvents,
+    ResizeObserver: class ResizeObserver { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+    setTimeout: (fn, delay = 0) => {
+      const id = ++timerId;
+      timeouts.set(id, { id, fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => {
+      clearedTimeouts.push(id);
+      timeouts.delete(id);
+    },
+    setInterval: (fn, delay = 0) => {
+      const id = ++timerId;
+      intervals.set(id, { id, fn, delay });
+      return id;
+    },
+    clearInterval: (id) => { intervals.delete(id); }
+  });
+  const props = {
+    active: true,
+    accountVersion: 1,
+    schoolStatus: { state: 'signed_out' },
+    recoveryVersion: 0,
+    focusTarget: null,
+    onOpenSchoolDialog() {},
+    onSchoolStateHint() {},
+    onShowSnackbar: (entry) => snackbars.push(entry),
+    onReportFault() {},
+    onFocusHandled() {}
+  };
+  let tree = runner.mount(AgendaView, props);
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(AgendaView, props);
+  await runner.flushEffects();
+  await runner.settle();
+  tree = runner.render(AgendaView, props);
+  const fireNearestTimeout = (at) => {
+    const pending = [...timeouts.values()];
+    assert.equal(pending.length, 1, 'expected exactly one expiry timer');
+    const timer = pending[0];
+    timeouts.delete(timer.id);
+    if (at !== undefined) now = at;
+    timer.fn();
+    return timer;
+  };
+  return {
+    AgendaView,
+    runner,
+    props,
+    calls,
+    timeouts,
+    clearedTimeouts,
+    intervals,
+    snackbars,
+    windowEvents,
+    documentEvents,
+    fireNearestTimeout,
+    setNow(value) { now = value; },
+    render: () => {
+      tree = runner.render(AgendaView, props);
+      return tree;
+    }
+  };
+}
+
+test('AgendaView projects youth work at its real cutoff, keeps cross-week tasks and history, and hides it on the timer without refetching', async () => {
+  const now = Date.parse('2026-12-15T12:00:00+08:00');
+  const common = {
+    kind: 'task',
+    source: '青春科大 · 二课作品',
+    youthWork: true,
+    deadlineLabel: '作品截止',
+    submissionOpen: true,
+    done: false
+  };
+  const tasks = [
+    { ...common, id: 'youth_before', title: '截止前作品', date: '2026-12-15',
+      start: Date.parse('2026-12-15T11:59:00+08:00'), workCutoff: Date.parse('2026-12-15T11:59:00+08:00') },
+    { ...common, id: 'youth_exact', title: '整点截止作品', date: '2026-12-15',
+      start: Date.parse('2026-12-15T12:00:00+08:00'), workCutoff: Date.parse('2026-12-15T12:00:00+08:00') },
+    { ...common, id: 'youth_soon', title: '一分钟待交作品', date: '2026-12-15',
+      start: Date.parse('2026-12-15T12:01:00+08:00'), workCutoff: Date.parse('2026-12-15T12:01:00+08:00') },
+    { ...common, id: 'youth_nextweek', title: '跨周待交作品', date: '2026-12-21',
+      start: Date.parse('2026-12-21T12:01:00+08:00'), workCutoff: Date.parse('2026-12-21T12:01:00+08:00') },
+    { id: 'youth_legacy', title: '旧缓存截止作品', kind: 'task', source: '青春科大 · 二课作品',
+      youthWork: true, deadlineLabel: '作品截止', date: '2026-12-15',
+      start: Date.parse('2026-12-15T11:59:00+08:00'), done: false },
+    { ...common, id: 'youth_done', title: '已交过期作品', date: '2026-12-14',
+      start: Date.parse('2026-12-14T11:59:00+08:00'), workCutoff: Date.parse('2026-12-14T11:59:00+08:00'),
+      done: true, doneReason: 'submitted', completedAt: now - 3_600_000 },
+    { id: 'youth_closed', title: '活动结束已关闭', kind: 'task', source: '青春科大 · 二课作品',
+      youthWork: true, deadlineLabel: '活动结束', date: '2026-12-14',
+      start: Date.parse('2026-12-14T12:00:00+08:00'), submissionOpen: false, done: false },
+    { id: 'youth_open', title: '活动结束仍开放', kind: 'task', source: '青春科大 · 二课作品',
+      youthWork: true, deadlineLabel: '活动结束', date: '2026-12-14',
+      start: Date.parse('2026-12-14T12:00:00+08:00'), submissionOpen: true, done: false },
+    { id: 'youth_unknown', title: '活动结束未明确', kind: 'task', source: '青春科大 · 二课作品',
+      youthWork: true, deadlineLabel: '活动结束', date: '2026-12-14',
+      start: Date.parse('2026-12-14T12:00:00+08:00'), done: false }
+  ];
+  const h = await setupAgendaHarness(tasks, now);
+  let tree = h.render();
+  const initial = h.runner.textOf(tree);
+  assert.doesNotMatch(initial, /截止前作品|整点截止作品|旧缓存截止作品|活动结束已关闭/);
+  assert.doesNotMatch(initial, /已交过期作品/);
+  assert.match(initial, /一分钟待交作品/);
+  assert.match(initial, /跨周待交作品/);
+  assert.match(initial, /活动结束仍开放/);
+  assert.match(initial, /活动结束未明确/);
+  assert.equal(h.calls.filter((call) => call.op === 'agenda').length, 1);
+
+  const calendarBlocks = h.runner.find(tree, (node) =>
+    node.type === 'button' && String(node.props?.className ?? '').includes('uc-event-block'));
+  assert.ok(calendarBlocks.some((block) => h.runner.textOf(block).includes('一分钟待交作品')));
+  assert.equal(calendarBlocks.some((block) => /截止前作品|整点截止作品/.test(h.runner.textOf(block))), false);
+
+  const timer = h.fireNearestTimeout(Date.parse('2026-12-15T12:01:00+08:00'));
+  assert.equal(timer.delay, 60_000, 'timer targets the nearest cutoff');
+  tree = h.runner.render(h.AgendaView, h.props);
+  await h.runner.flushEffects();
+  await h.runner.settle();
+  tree = h.runner.render(h.AgendaView, h.props);
+  const afterExpiry = h.runner.textOf(tree);
+  assert.doesNotMatch(afterExpiry, /一分钟待交作品/);
+  assert.match(afterExpiry, /跨周待交作品/);
+  assert.equal(h.calls.filter((call) => call.op === 'agenda').length, 1, 'expiry must not refetch school data');
+  const remaining = [...h.timeouts.values()];
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].delay, Date.parse('2026-12-21T12:01:00+08:00') - Date.parse('2026-12-15T12:01:00+08:00'));
+
+  const completedTab = h.runner.find(tree, (node) =>
+    node.type === 'button' && node.props?.role === 'tab' && h.runner.textOf(node).includes('已完成'))[0];
+  assert.ok(completedTab);
+  completedTab.props.onClick();
+  tree = h.runner.render(h.AgendaView, h.props);
+  const completed = h.runner.textOf(tree);
+  assert.match(completed, /已交过期作品/);
+  assert.doesNotMatch(completed, /一分钟待交作品/);
+  h.runner.unmount();
+});
+
+test('AgendaView refreshes expiry from the minute clock, focus and visibility without extra requests for the clock tick', async () => {
+  const start = Date.parse('2026-12-15T12:00:00+08:00');
+  const common = {
+    kind: 'task',
+    source: '青春科大 · 二课作品',
+    youthWork: true,
+    deadlineLabel: '作品截止',
+    submissionOpen: true,
+    done: false,
+    date: '2026-12-15'
+  };
+  const tasks = [
+    { ...common, id: 'youth_a', title: '半小时作品', start: Date.parse('2026-12-15T12:30:00+08:00'), workCutoff: Date.parse('2026-12-15T12:30:00+08:00') },
+    { ...common, id: 'youth_b', title: '一小时后作品', start: Date.parse('2026-12-15T13:00:00+08:00'), workCutoff: Date.parse('2026-12-15T13:00:00+08:00') },
+    { ...common, id: 'youth_c', title: '两小时后作品', start: Date.parse('2026-12-15T14:00:00+08:00'), workCutoff: Date.parse('2026-12-15T14:00:00+08:00') }
+  ];
+  const h = await setupAgendaHarness(tasks, start);
+  let tree = h.render();
+  assert.match(h.runner.textOf(tree), /半小时作品/);
+  assert.match(h.runner.textOf(tree), /一小时后作品/);
+  assert.match(h.runner.textOf(tree), /两小时后作品/);
+  const fetchCount = () => h.calls.filter((call) => call.op === 'agenda').length;
+  assert.equal(fetchCount(), 1);
+
+  h.setNow(Date.parse('2026-12-15T12:31:00+08:00'));
+  const minuteTimer = [...h.intervals.values()].find((item) => item.delay === 60_000);
+  assert.ok(minuteTimer, 'the 60s clock interval is registered');
+  minuteTimer.fn();
+  tree = h.render();
+  assert.doesNotMatch(h.runner.textOf(tree), /半小时作品/);
+  assert.match(h.runner.textOf(tree), /一小时后作品/);
+  assert.equal(fetchCount(), 1, 'minute clock refresh is projection-only');
+  await h.runner.flushEffects();
+  assert.equal([...h.timeouts.values()].length, 1);
+
+  h.setNow(Date.parse('2026-12-15T13:01:00+08:00'));
+  h.windowEvents.dispatch('focus');
+  await h.runner.settle();
+  tree = h.render();
+  assert.doesNotMatch(h.runner.textOf(tree), /一小时后作品/);
+  assert.match(h.runner.textOf(tree), /两小时后作品/);
+  assert.equal(fetchCount(), 2, 'focus refreshes expiry and reads agenda');
+
+  h.setNow(Date.parse('2026-12-15T14:01:00+08:00'));
+  h.documentEvents.hidden = true;
+  h.documentEvents.dispatch('visibilitychange');
+  await h.runner.settle();
+  tree = h.render();
+  assert.match(h.runner.textOf(tree), /两小时后作品/);
+  assert.equal(fetchCount(), 2, 'hidden visibility change does not refresh');
+
+  h.documentEvents.hidden = false;
+  h.documentEvents.dispatch('visibilitychange');
+  await h.runner.settle();
+  tree = h.render();
+  assert.doesNotMatch(h.runner.textOf(tree), /两小时后作品/);
+  assert.equal(fetchCount(), 3, 'visible visibility change refreshes expiry and reads agenda');
+  h.runner.unmount();
+});
+
+test('AgendaView caps long expiry timers and clears/reschedules them on account switch and unmount', async () => {
+  const far = Date.parse('2098-01-01T12:00:00+08:00');
+  const tasks = [{
+    id: 'youth_far', title: '远期作品', kind: 'task', source: '青春科大 · 二课作品',
+    youthWork: true, deadlineLabel: '作品截止', date: '2098-01-01',
+    start: far, workCutoff: far, submissionOpen: true, done: false
+  }];
+  const h = await setupAgendaHarness(tasks);
+  const initialTimers = [...h.timeouts.values()];
+  assert.equal(initialTimers.length, 1);
+  assert.equal(initialTimers[0].delay, 2_147_483_647, 'long delays stay within the setTimeout cap');
+  const firstId = initialTimers[0].id;
+
+  const nextProps = { ...h.props, accountVersion: 2 };
+  h.runner.render(h.AgendaView, nextProps);
+  await h.runner.flushEffects();
+  await h.runner.settle();
+  h.runner.render(h.AgendaView, nextProps);
+  await h.runner.flushEffects();
+  await h.runner.settle();
+  h.runner.render(h.AgendaView, nextProps);
+  assert.ok(h.clearedTimeouts.includes(firstId), 'account switch clears the old expiry timer');
+  const switchedTimers = [...h.timeouts.values()];
+  assert.equal(switchedTimers.length, 1);
+  assert.equal(switchedTimers[0].delay, 2_147_483_647);
+  assert.notEqual(switchedTimers[0].id, firstId);
+
+  const switchedId = switchedTimers[0].id;
+  h.runner.unmount();
+  assert.equal([...h.timeouts.values()].length, 0);
+  assert.ok(h.clearedTimeouts.includes(switchedId), 'unmount clears the expiry timer');
+  const callsBefore = h.calls.length;
+  h.windowEvents.dispatch('focus');
+  await h.runner.settle();
+  assert.equal(h.calls.length, callsBefore, 'unmounted agenda no longer listens to focus');
+});
+
+test('AgendaView closes open youth-work detail and submission confirmation at the cutoff', async () => {
+  const start = Date.parse('2026-12-15T12:00:00+08:00');
+  const firstCutoff = Date.parse('2026-12-15T12:01:00+08:00');
+  const secondCutoff = Date.parse('2026-12-15T12:02:00+08:00');
+  const common = {
+    kind: 'task',
+    source: '青春科大 · 二课作品',
+    youthWork: true,
+    deadlineLabel: '作品截止',
+    submissionOpen: true,
+    done: false,
+    date: '2026-12-15'
+  };
+  const tasks = [
+    { ...common, id: 'youth_first', title: '先截止作品', start: firstCutoff, workCutoff: firstCutoff },
+    { ...common, id: 'youth_second', title: '后截止作品', start: secondCutoff, workCutoff: secondCutoff }
+  ];
+  const h = await setupAgendaHarness(tasks, start);
+  let tree = h.render();
+  const titleButton = (title) => h.runner.find(tree, (node) =>
+    node.type === 'button' && node.props?.className === 'uc-task-title-btn' && h.runner.textOf(node) === title)[0];
+  const detailDialog = () => h.runner.find(tree, (node) =>
+    typeof node.type === 'function' && node.props?.target !== undefined && typeof node.props?.onSubmitWork === 'function')[0];
+  const workDialog = () => h.runner.find(tree, (node) =>
+    typeof node.type === 'function' && 'item' in (node.props ?? {}) && typeof node.props?.onVerified === 'function')[0];
+
+  titleButton('先截止作品').props.onClick();
+  tree = h.runner.render(h.AgendaView, h.props);
+  assert.equal(detailDialog().props.target?.item?.title, '先截止作品');
+  detailDialog().props.onSubmitWork(detailDialog().props.target.item);
+  tree = h.runner.render(h.AgendaView, h.props);
+  assert.equal(workDialog().props.item?.title, '先截止作品');
+
+  h.fireNearestTimeout(firstCutoff);
+  tree = h.runner.render(h.AgendaView, h.props);
+  await h.runner.flushEffects();
+  tree = h.runner.render(h.AgendaView, h.props);
+  assert.equal(workDialog().props.item, null, 'expired submission confirmation closes');
+  assert.match(h.snackbars.at(-1)?.message ?? '', /作品提交已截止.*我的二课/);
+
+  tree = h.render();
+  titleButton('后截止作品').props.onClick();
+  tree = h.runner.render(h.AgendaView, h.props);
+  assert.equal(detailDialog().props.target?.item?.title, '后截止作品');
+  h.fireNearestTimeout(secondCutoff);
+  tree = h.runner.render(h.AgendaView, h.props);
+  await h.runner.flushEffects();
+  tree = h.runner.render(h.AgendaView, h.props);
+  assert.equal(detailDialog().props.target, null, 'expired detail closes');
+  assert.match(h.snackbars.at(-1)?.message ?? '', /作品提交已截止.*我的二课/);
+  assert.equal(h.snackbars.length, 2);
+  h.runner.unmount();
 });

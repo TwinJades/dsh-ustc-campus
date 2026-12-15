@@ -19,6 +19,7 @@ import {
 } from './api.mjs';
 import { YouthWorkDialog } from './YouthWorkDialog.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
+import { isExpiredYouthWork, youthWorkExpiry } from '../campus-contract.mjs';
 import { agendaDiagnostic } from '../faults.mjs';
 import {
   ChevronLeftIcon,
@@ -44,10 +45,19 @@ import {
 } from './ui.jsx';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+function youthDeadlineLabel(item) {
+  if (!item) return '截止';
+  if (!item.done && item.deadlineLabel === '活动结束' && item.submissionOpen !== false) {
+    return '活动结束 · 作品截止待核对';
+  }
+  return item.deadlineLabel ?? '截止';
+}
 
 function formatWhen(item) {
   if (!item) return '';
-  if (item.youthWork) return `${shClock(item.start)} ${item.deadlineLabel}`;
+  if (item.youthWork) return `${shClock(item.start)} ${youthDeadlineLabel(item)}`;
   if (item.kind === 'assignment') return item.time ? `${item.time} 截止` : '截止时间未知';
   if (item.kind === 'task' && item.date) {
     if (item.allDay) return '当天截止（未指定时间）';
@@ -175,13 +185,14 @@ export function AgendaView({
   const [errorFault, setErrorFault] = useState(null);
   const [narrowPane, setNarrowPane] = useState('calendar');
   const [sideCard, setSideCard] = useState(0);
-  const [nowMinutes, setNowMinutes] = useState(() => shCurrentMinutes());
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [calendarSize, setCalendarSize] = useState({ height: 0, head: 0 });
   const [pinView, setPinView] = useState({ top: null, bottom: null });
   const [demoBusy, setDemoBusy] = useState(false);
 
   // Dialog states
   const [workTarget, setWorkTarget] = useState(null);
+  const [workMode, setWorkMode] = useState('create');
   const [detailTarget, setDetailTarget] = useState(null); // { item, date, removedView? }
   const [confirmRemove, setConfirmRemove] = useState(null); // { item, date }
   const [editorState, setEditorState] = useState(null); // { item?, kind, date, startTime, endTime, title, location, notes, done }
@@ -245,6 +256,7 @@ export function AgendaView({
     flightRef.current = { key, refresh, promise };
     return promise;
   }, [week, accountVersion, recoveryVersion]);
+  const refreshClock = useCallback(() => setNowMs(Date.now()), []);
   useEffect(() => () => {
     seqRef.current++;
     flightRef.current = null;
@@ -291,30 +303,52 @@ export function AgendaView({
   useEffect(() => {
     if (!active) return;
     const onFocusOrVisible = () => {
-      if (!document.hidden) void loadAgenda(false);
+      if (!document.hidden) {
+        refreshClock();
+        void loadAgenda(false);
+      }
     };
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     const timer = setInterval(() => {
-      if (!document.hidden) void loadAgenda(false);
+      if (!document.hidden) {
+        refreshClock();
+        void loadAgenda(false);
+      }
     }, 5 * 60_000);
     return () => {
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       clearInterval(timer);
     };
-  }, [active, loadAgenda]);
+  }, [active, loadAgenda, refreshClock]);
 
   // Subscribe to external agenda refresh signals (e.g., feed save, in-chat card toggle)
   useEffect(() => subscribeAgendaRefresh(() => {
     void currentAgendaLoader.current(false, null, { replace: true });
   }), []);
 
-  // Update Beijing current-time indicator every 60s
+  // Minute refresh keeps both the Beijing current-time indicator and youth-work
+  // expiry projection current without issuing another school request.
   useEffect(() => {
-    const timer = setInterval(() => setNowMinutes(shCurrentMinutes()), 60_000);
+    const timer = setInterval(refreshClock, 60_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [refreshClock]);
+
+  useEffect(() => {
+    refreshClock();
+  }, [accountVersion, refreshClock]);
+
+  // Open detail or submission confirmation for an unsubmitted work becomes stale
+  // at its cutoff; close it instead of leaving an actionable dialog behind.
+  useEffect(() => {
+    const detailExpired = Boolean(detailTarget && isExpiredYouthWork(detailTarget.item, nowMs));
+    const workExpired = Boolean(workTarget && isExpiredYouthWork(workTarget, nowMs));
+    if (!detailExpired && !workExpired) return;
+    if (detailExpired) setDetailTarget(null);
+    if (workExpired) setWorkTarget(null);
+    onShowSnackbarRef.current?.({ message: '作品提交已截止，可在「我的二课」查看记录。' });
+  }, [detailTarget, workTarget, nowMs]);
 
   // Handle deep-link / in-chat card focusTarget ({ id, date, removed })
   useEffect(() => {
@@ -477,12 +511,37 @@ export function AgendaView({
   const entries = useMemo(() => !agenda?.demoActive || demoVisible
     ? agenda?.entries : agenda.entries.filter(item => !item.demo), [agenda?.entries, agenda?.demoActive, demoVisible]);
 
-  const todayIso = shIsoDate(Date.now());
+  const nowMinutes = useMemo(() => shCurrentMinutes(nowMs), [nowMs]);
+  const todayIso = shIsoDate(nowMs);
   const currentMonday = mondayOf();
   const youthTasks = agenda?.youth?.tasks;
+  // Project expired unsubmitted youth works once, before every calendar/task view.
+  const activeYouthTasks = useMemo(
+    () => (youthTasks ?? []).filter((item) => !isExpiredYouthWork(item, nowMs)),
+    [youthTasks, nowMs]
+  );
+  const nextYouthExpiry = useMemo(() => {
+    let next = Infinity;
+    const consider = (item) => {
+      const expiry = youthWorkExpiry(item);
+      if (expiry !== null && expiry > nowMs && expiry < next) next = expiry;
+    };
+    for (const item of youthTasks ?? []) consider(item);
+    consider(workTarget);
+    consider(detailTarget?.item);
+    return Number.isFinite(next) ? next : null;
+  }, [youthTasks, workTarget, detailTarget?.item, nowMs]);
+  // Reschedule one timer for the nearest cutoff; clamp long delays and clear it
+  // on account switches or unmount. This never fetches school data itself.
+  useEffect(() => {
+    if (nextYouthExpiry == null) return undefined;
+    const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, nextYouthExpiry - Date.now()));
+    const timer = setTimeout(refreshClock, delay);
+    return () => clearTimeout(timer);
+  }, [nextYouthExpiry, nowMs, accountVersion, refreshClock]);
   const weekLayout = useMemo(
-    () => layoutWeek(week, youthTasks?.length ? [...entries, ...youthTasks] : entries ?? [], agenda?.assignments?.open ?? []),
-    [week, entries, youthTasks, agenda?.assignments?.open]
+    () => layoutWeek(week, activeYouthTasks.length ? [...entries, ...activeYouthTasks] : entries ?? [], agenda?.assignments?.open ?? []),
+    [week, entries, activeYouthTasks, agenda?.assignments?.open]
   );
 
   // Course identity -> palette slot survives week switches and is cleared when
@@ -519,9 +578,9 @@ export function AgendaView({
   const localTasks = agenda?.localTasks;
   const openTasks = useMemo(() => [
     ...(localTasks ?? []).filter(item => !item.done),
-    ...(youthTasks ?? []).filter(item => !item.done),
+    ...activeYouthTasks.filter(item => !item.done),
     ...(entries ?? []).filter(item => item.kind === 'task' && !item.done && !item.personal)
-  ], [entries, localTasks, youthTasks]);
+  ], [entries, localTasks, activeYouthTasks]);
   const openNotes = useMemo(
     () => (agenda?.unscheduled ?? []).filter((x) => x.kind === 'note'),
     [agenda?.unscheduled]
@@ -534,7 +593,7 @@ export function AgendaView({
     () => agenda?.assignments?.completed ?? [],
     [agenda?.assignments]
   );
-  const completedTasks = useMemo(() => [...(localTasks ?? []), ...(youthTasks ?? [])].filter(item => item.done), [localTasks, youthTasks]);
+  const completedTasks = useMemo(() => [...(localTasks ?? []), ...activeYouthTasks].filter(item => item.done), [localTasks, activeYouthTasks]);
   const openTodoRows = useMemo(() => {
     const rows = [
       ...openAssignments.map((item) => ({ type: 'assignment', item, due: assignmentDueMs(item) })),
@@ -569,7 +628,7 @@ export function AgendaView({
       ? (item.kind === 'assignment' ? item.time : item.start != null ? shClock(item.start) : item.time)
       : (item.start != null ? shClock(item.start) : item.time);
     const label = deadline
-      ? [clock && `${clock} ${item.deadlineLabel ?? '截止'}`, item.title].filter(Boolean).join(' · ')
+      ? [clock && `${clock} ${youthDeadlineLabel(item)}`, item.title].filter(Boolean).join(' · ')
       : item.title;
     const itemDate = item.date ?? (item.start != null ? shIsoDate(item.start) : undefined);
     return (
@@ -606,7 +665,7 @@ export function AgendaView({
       const inWeek = (agenda.entries ?? []).filter((e) => e.id?.startsWith('youth_')).length;
       chips.push({
         tone: 'tertiary',
-        text: `本周二课：核对 ${agenda.youth.verifiedCount} 项，显示 ${inWeek} 项${agenda.youth.tasks?.length ? '（作品见待办与已完成）' : ''}${agenda.youth.complete ? '' : '（部分）'}`
+        text: `本周二课：核对 ${agenda.youth.verifiedCount} 项，显示 ${inWeek} 项${activeYouthTasks.length ? '（作品见待办与已完成）' : ''}${agenda.youth.complete ? '' : '（部分）'}`
       });
     } else if (agenda.youth?.state === 'failure') {
       chips.push({ tone: 'warning', text: '二课同步失败，请稍后刷新' });
@@ -633,7 +692,7 @@ export function AgendaView({
       chips.push({ tone: 'warning', text: '部分日程未完整展开' });
     }
     return chips;
-  }, [agenda, demoVisible]);
+  }, [agenda, demoVisible, activeYouthTasks]);
 
   const schoolAlert = useMemo(() => {
     const st = schoolStatus?.state ?? agenda?.accountState;
@@ -1070,7 +1129,7 @@ export function AgendaView({
                       const itemDate = item.date ?? shIsoDate(item.start);
                       const clock = item.kind === 'assignment' ? item.time : shClock(item.start);
                       const deadline = block.point !== undefined;
-                      const itemLabel = deadline ? `${clock} ${item.deadlineLabel ?? '截止'} · ${item.title}` : item.title;
+                      const itemLabel = deadline ? `${clock} ${youthDeadlineLabel(item)} · ${item.title}` : item.title;
                       return (
                         <button
                           key={`${item.id}-${block.from}`}
@@ -1275,14 +1334,15 @@ export function AgendaView({
         </aside>
       </div>
 
-      <YouthWorkDialog item={workTarget} onClose={() => setWorkTarget(null)}
+      <YouthWorkDialog key={workTarget ? `${workTarget.id}:${workMode}` : 'closed'}
+        item={workTarget} mode={workMode} onClose={() => setWorkTarget(null)}
         onVerified={() => void loadAgenda(false, null, { replace: true })} />
 
       {/* Detail Dialog */}
       <ItemDetailDialog
         target={detailTarget?.item?.demo && !demoVisible ? null : detailTarget}
         onClose={() => setDetailTarget(null)}
-        onSubmitWork={item => { setDetailTarget(null); setWorkTarget(item); }}
+        onSubmitWork={(item, mode = 'create') => { setDetailTarget(null); setWorkMode(mode); setWorkTarget(item); }}
         onEdit={(item) => {
           setDetailTarget(null);
           openEditor(item);
@@ -1387,8 +1447,10 @@ function ItemDetailDialog({ target, onClose, onEdit, onRequestRemove, onSubmitWo
           <MdButton variant="tonal" onClick={onClose}>关闭</MdButton>
         ) : (
           <>
-            {item.youthWork && !item.done ? (
-              <MdButton variant="filled" onClick={() => onSubmitWork(item)}>提交作品</MdButton>
+            {item.youthWork ? (
+              item.done
+                ? <MdButton variant="tonal" onClick={() => onSubmitWork(item, 'view')}>查看作品</MdButton>
+                : <MdButton variant="filled" onClick={() => onSubmitWork(item, 'create')}>提交作品</MdButton>
             ) : null}
             {item.kind === 'assignment' || item.youthWork || item.demo ? null : (
               <MdButton

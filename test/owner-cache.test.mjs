@@ -67,7 +67,7 @@ function host(root, config) {
   apply({ profileContext: { dir: root }, provide(name, value) { services[name] = value; },
     effect(callback) { close = callback(); },
     inject(_name, callback) { callback({ connection: { fetch: { register(value) { route = value; } } } }); } }, { feedbackRun: async () => ({ code: 'ENOENT' }), ...config });
-  return { close, services, async post(op, data, status = 200) {
+  return { close, services, route, async post(op, data, status = 200) {
     const response = await route.fetch(new Request('http://localhost/api/ustc-campus', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, data })
     }));
@@ -78,6 +78,24 @@ function host(root, config) {
   } };
 }
 
+test('only confirmed youth edits may send a retain-only multipart request', async t => {
+  const {route,close} = host(setup(t).root);
+  t.after(close);
+  async function request({ header=true, retain=true, confirmed=true, file=false, op='youth-work-submit' } = {}) {
+    const form = new FormData();
+    form.set('op',op);
+    form.set('confirmed',String(confirmed));
+    if (retain) form.set('retainExisting','true');
+    if (file) form.set('files',new Blob(['x']),'test.pdf');
+    form.set('planId','11111111-1111-4111-8111-111111111111');
+    return route.fetch(new Request('http://localhost/api/ustc-campus',{method:'POST',body:form,
+      headers:header ? {'x-campus-upload':'youth-work'} : {}}));
+  }
+  for (const input of [{header:false},{retain:false},{confirmed:false},{file:true},{op:'bb-upload'}]) {
+    assert.equal((await request(input)).status,400);
+  }
+  assert.equal((await (await request()).json()).value.state,'not_found');
+});
 test('managed installations retain package info but do not expose updater operations', async t => {
   const { root } = setup(t);
   const { post, close } = host(root, { selfUpdate: false });
@@ -293,19 +311,48 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
 test('youth works remain on the task board outside the displayed week without taking a calendar lane', async t => {
   const {root,file}=setup(t);
   const cache=createSnapshotCache(file);
-  const work={id:'youth_submission',title:'征文',kind:'task',youthWork:true,deadlineLabel:'作品截止',date:'2099-01-02',start:Date.parse('2099-01-02T12:00:00+08:00')};
-  const expired={...work,id:'youth_expired',title:'过期作品',date:'2020-01-02',start:Date.parse('2020-01-02T12:00:00+08:00')};
-  await cache.refresh('enrolled',()=>({...empty,formsRead:true,state:'ok',entries:[work,expired]}));
+  const due=Date.parse('2099-01-02T12:00:00+08:00');
+  const work={id:'youth_submission',title:'征文',kind:'task',youthWork:true,deadlineLabel:'作品截止',date:'2099-01-02',start:due,workCutoff:due,submissionOpen:true};
+  const live={...work,id:'youth_live',title:'开放作品',date:'2099-01-03',start:Date.parse('2099-01-03T12:00:00+08:00'),workCutoff:Date.parse('2099-01-03T12:00:00+08:00')};
+  const expired={...work,id:'youth_expired',title:'过期作品',date:'2099-01-02',start:due,workCutoff:Date.parse('2020-01-02T12:00:00+08:00'),submissionOpen:true};
+  await cache.refresh('enrolled',()=>({...empty,formsRead:true,state:'ok',entries:[work,live,expired]}));
   await cache.refresh('timetable',()=>schedule);
   await cache.refresh('exams',()=>empty);
   const {post,close}=host(root);
   t.after(close);
   const board=await post('agenda',week(first));
-  assert.deepEqual(board.youth.tasks,[work,expired]);
+  assert.deepEqual(board.youth.tasks,[work,live]);
   assert.deepEqual(board.entries.map(x=>x.title),['First course']);
   const hidden=await post('item-mutate',{action:'remove',id:work.id,date:work.date});
   assert.equal(hidden.status,'hidden_imported');
-  assert.deepEqual((await post('agenda',week(first))).youth.tasks,[expired]);
+  assert.deepEqual((await post('agenda',week(first))).youth.tasks,[live]);
+});
+
+test('expired youth works stay in cached metadata for saved favorite dedupe while hidden from the task list', async t => {
+  const { root, dir, file } = setup(t);
+  const cache = createSnapshotCache(file);
+  const at = Date.parse('2099-01-02T12:00:00+08:00');
+  const work = { id: 'youth_open', title: '未来作品', kind: 'task', youthWork: true, deadlineLabel: '作品截止',
+    date: '2099-01-02', start: at, workCutoff: at, submissionOpen: true };
+  const expired = { ...work, id: 'youth_expired', title: '过期作品',
+    start: Date.parse('2020-01-02T12:00:00+08:00'), workCutoff: Date.parse('2020-01-02T12:00:00+08:00') };
+  const saved = {};
+  for (const entry of [work, expired]) {
+    const key = `youth-enrolling:${entry.id.slice('youth_'.length)}`;
+    saved[key] = { id: key, kind: 'event', source: '青春科大 · 第二课堂', activitySource: 'youth-enrolling',
+      title: `收藏 ${entry.title}`, date: entry.date, start: at, end: at + 3_600_000 };
+  }
+  writeFileSync(join(dir, 'saved.json'), JSON.stringify(saved));
+  await cache.refresh('enrolled', () => ({ ...empty, formsRead: true, state: 'ok', entries: [work, expired] }));
+  await cache.refresh('timetable', () => schedule);
+  await cache.refresh('exams', () => empty);
+  const { post, close } = host(root);
+  t.after(close);
+  const board = await post('agenda', { from: '2099-01-02', through: '2099-01-02' });
+  assert.deepEqual(board.youth.tasks, [work]);
+  assert.deepEqual(board.entries, [], 'saved duplicates are deduped from the full work list, not the filtered task list');
+  const persisted = createSnapshotCache(file);
+  assert.deepEqual(persisted.get('enrolled').value.entries, [work, expired]);
 });
 
 test('an old enrollment snapshot is re-read and excluded from recommendations until fresh', async t => {
@@ -330,6 +377,71 @@ test('an old enrollment snapshot is re-read and excluded from recommendations un
   const snapshot=personal.cache.get('enrolled')?.value;
   assert.equal(snapshot.formsRead,true);
   assert.deepEqual(personal.recommendationSnapshot().schoolEntries,[]);
+});
+
+test('legacy youth work snapshots refresh only enrollments, cool down failures and keep cached rows', async t => {
+  const { dir, file } = setup(t);
+  let now = Date.parse('2026-12-15T12:00:00+08:00');
+  const legacyWork = { id: 'youth_legacy', title: '旧作品', kind: 'task', youthWork: true,
+    deadlineLabel: '作品截止', date: '2099-01-02', start: Date.parse('2099-01-02T12:00:00+08:00'), done: false };
+  const freshWork = { ...legacyWork, id: 'youth_fresh', title: '新作品',
+    workCutoff: Date.parse('2099-01-02T12:00:00+08:00'), submissionOpen: true };
+  const seed = createSnapshotCache(file, { now: () => now });
+  await seed.refresh('timetable', () => schedule);
+  await seed.refresh('exams', () => ({ ...empty, state: 'ok', entries: [{ id: 'exam_1', date: first, title: 'Exam', kind: 'exam' }] }));
+  await seed.refresh('enrolled', () => ({ ...empty, state: 'ok', complete: true, formsRead: true, entries: [legacyWork] }));
+  let youthReads = 0, timetableReads = 0, examReads = 0, fail = true;
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => { timetableReads++; return schedule; },
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: snapshot.entries.filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: async () => {
+      youthReads++;
+      if (fail) throw Object.assign(new Error('temporary'), { code: 'UPSTREAM_UNAVAILABLE' });
+      return { ...empty, state: 'ok', complete: true, formsRead: true, entries: [freshWork] };
+    } },
+    bb: null, libraryBooking: null, hsLibrary: null,
+    createExams: cache => ({ snapshot: options => {
+      examReads++;
+      return cache.refresh('exams', () => empty, options);
+    } }) });
+  t.after(() => personal.close());
+  const timetableAt = personal.cache.get('timetable').at;
+  const examsAt = personal.cache.get('exams').at;
+
+  const cached = await personal.agenda(week(first));
+  assert.deepEqual(cached.youth.tasks, [legacyWork]);
+  assert.deepEqual(cached.schoolEntries.map(row => row.title), ['First course', 'Exam']);
+  await settle();
+  assert.equal(youthReads, 1);
+  assert.equal(timetableReads, 0, 'only the enrollment snapshot is invalidated');
+  assert.equal(examReads, 0);
+  assert.equal(personal.cache.get('timetable').at, timetableAt);
+  assert.equal(personal.cache.get('exams').at, examsAt);
+
+  await personal.agenda(week(first));
+  await settle();
+  assert.equal(youthReads, 1, 'a failed legacy re-read cools down before retrying');
+
+  now += 60_000;
+  fail = false;
+  await personal.agenda(week(first));
+  await settle();
+  assert.equal(youthReads, 2);
+  const refreshed = personal.cache.get('enrolled').value;
+  assert.deepEqual(refreshed.entries, [freshWork]);
+  assert.equal(refreshed.entries[0].workCutoff, freshWork.workCutoff);
+  assert.equal(refreshed.entries[0].submissionOpen, true);
+  assert.equal(personal.cache.get('timetable').at, timetableAt);
+  assert.equal(personal.cache.get('exams').at, examsAt);
+  assert.deepEqual((await personal.agenda(week(first))).youth.tasks, [freshWork]);
+  await settle();
+  assert.equal(youthReads, 2, 'a refreshed work snapshot is not re-read again');
 });
 
 test('owner restart slices school snapshots and logout removes the signed-in feed and disk data', async t => {

@@ -663,9 +663,43 @@ function hasFormField(record) {
   return typeof record?.form_dictText === 'string' && record.form_dictText.trim() !== '';
 }
 
-function isWorkForm(record) {
+export function isWorkForm(record) {
   return formCode(record) === '1'
     || (formCode(record) === '' && typeof record?.form_dictText === 'string' && record.form_dictText.trim() === '提交作品');
+}
+
+/** Parse the work-project cutoff and activity end from one upstream row. */
+export function youthWorkTiming(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return { cutoff: null, end: null };
+  return {
+    cutoff: localTime(record.attaEndTime),
+    end: localTime(record.et ?? record.endTime)
+  };
+}
+
+/**
+ * The official list's `canSubmitWork` flag, normalised to true/false/null.
+ * Missing or unfamiliar values stay unknown instead of becoming false.
+ */
+export function youthSubmissionOpen(record) {
+  const value = record?.canSubmitWork;
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === '1' || trimmed === 'true') return true;
+    if (trimmed === '0' || trimmed === 'false') return false;
+  }
+  return null;
+}
+
+function mergeWorkDetail(listRecord, detail) {
+  const merged = { ...listRecord, ...detail };
+  // The personal list owns these flags; a detail row must not overwrite them.
+  if (Object.hasOwn(listRecord, 'workStatus')) merged.workStatus = listRecord.workStatus;
+  if (Object.hasOwn(listRecord, 'canSubmitWork')) merged.canSubmitWork = listRecord.canSubmitWork;
+  else delete merged.canSubmitWork;
+  return merged;
 }
 
 function enrolledRow(record) {
@@ -678,29 +712,30 @@ function enrolledRow(record) {
   if (String(record.itemCategory) === '1' || !activeParticipation(record)) return null;
 
   const start = localTime(record.st ?? record.startTime);
-  const end = localTime(record.et ?? record.endTime);
+  const timing = youthWorkTiming(record);
   // HaveSign distinguishes project form from itemCategory (series vs individual).
   if (isWorkForm(record)) {
-    const cutoff = localTime(record.attaEndTime);
-    const due = cutoff ?? end;
+    const due = timing.cutoff ?? timing.end;
     if (!due) return null;
     const submitted = String(record.workStatus) === '1';
     return {
       id: `youth_${id}`, title, kind: 'task', source: '青春科大 · 二课作品',
       date: due.date, start: due.epoch, youthWork: true,
-      deadlineLabel: cutoff ? '作品截止' : '活动结束',
+      deadlineLabel: timing.cutoff ? '作品截止' : '活动结束',
+      workCutoff: timing.cutoff ? timing.cutoff.epoch : null,
+      submissionOpen: youthSubmissionOpen(record),
       done: submitted, ...(submitted && { doneReason: 'submitted' }),
       url: YOUTH_ENROLLED_URL
     };
   }
-  if (!start || !end || end.epoch < start.epoch) return null;
+  if (!start || !timing.end || timing.end.epoch < start.epoch) return null;
 
   return {
     id: `youth_${id}`,
     title,
     date: start.date,
     start: start.epoch,
-    end: end.epoch,
+    end: timing.end.epoch,
     location: locationOf(record),
     source: '青春科大 · 第二课堂',
     kind: 'event'
@@ -824,18 +859,21 @@ export async function readEnrolled({
         else registrationComplete = false;
       }
       const start = localTime(record.st ?? record.startTime);
+      const timing = youthWorkTiming(record);
       const fallback = enrolledRow(record);
       const needsForm = !hasFormField(record) && missingForms.length < MAX_DETAIL_CHECKS;
+      const submitted = String(record.workStatus) === '1';
       if (needsForm) {
         missingForms.push({ id, record, fallback });
+      } else if (isWorkForm(record) && !submitted && !timing.cutoff) {
+        // Unsubmitted work projects with no usable cutoff always need detail,
+        // regardless of whether the request carries a date range.
+        missingCutoffs.push({
+          id, record, fallback,
+          prioritized: timing.end != null && timing.end.epoch <= nowMs
+        });
       } else if (fallback) {
-        const outside = from && through && (fallback.date < from || fallback.date > through);
-        if (isWorkForm(record) && !localTime(record.attaEndTime) && outside
-          && missingCutoffs.length < MAX_DETAIL_CHECKS) {
-          missingCutoffs.push({ id, record, fallback });
-        } else {
-          collect(fallback);
-        }
+        collect(fallback);
       } else if ((!start || ((!from || start.date >= from) && (!through || start.date <= through)))
         && missingTimes.length < MAX_DETAIL_CHECKS && !explicitlyEnded(record, nowMs)
         && (!start || !localTime(record.et ?? record.endTime))) missingTimes.push({ id, record, fallback });
@@ -849,10 +887,17 @@ export async function readEnrolled({
     page += 1;
   }
 
-  const details = await mapLimited([...missingTimes, ...missingForms, ...missingCutoffs], 4, async ({ id, record, fallback }) => {
+  const rankedCutoffs = missingCutoffs
+    .map((candidate, order) => ({ ...candidate, order }))
+    .sort((left, right) => Number(right.prioritized) - Number(left.prioritized) || left.order - right.order);
+  const selectedCutoffs = rankedCutoffs.slice(0, MAX_DETAIL_CHECKS);
+  for (const candidate of rankedCutoffs.slice(MAX_DETAIL_CHECKS)) {
+    if (candidate.fallback) collect(candidate.fallback);
+  }
+  const details = await mapLimited([...selectedCutoffs, ...missingForms, ...missingTimes], 4, async ({ id, record, fallback }) => {
     const detail = await youthQuery(context, token, 'item/scItem/queryById', { id }, detailOptions);
     if (detail.kind === 'ok' && cleanId(detail.value.id ?? detail.value.itemId) === id) {
-      const row = enrolledRow({ ...record, ...detail.value });
+      const row = enrolledRow(mergeWorkDetail(record, detail.value));
       if (row) return row;
     }
     return fallback ?? null;

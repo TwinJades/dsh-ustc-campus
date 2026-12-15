@@ -57,11 +57,15 @@ async function readMaterials(request, type) {
   try { form=await new Response(new Blob(parts),{headers:{'content-type':type}}).formData(); }
   catch { throw new CampusInputError('无法解析附件表单'); }
   const files=form.getAll('files');
-  if (!files.length || files.length>10 || files.some(file=>typeof file==='string'||file.size===0)
+  const retainExisting = work && form.get('retainExisting') === 'true';
+  if (form.has('retainExisting') && (!retainExisting || files.length || form.getAll('retainExisting').length !== 1)) {
+    throw new CampusInputError('保留原附件时不能上传新文件');
+  }
+  if ((!files.length && !retainExisting) || files.length>10 || files.some(file=>typeof file==='string'||file.size===0)
     || files.reduce((sum,file)=>sum+file.size,0)>limit) throw new CampusInputError(`请选择 1–10 个非空附件，总计最多 ${work ? 300 : 50} MiB`);
   if (work) {
     if (form.get('op') !== 'youth-work-submit' || form.get('confirmed') !== 'true') throw new CampusInputError('请核对并确认提交作品');
-    return { work: true, planId: form.get('planId'), worksName: form.get('worksName'),
+    return { work: true, channel: 'desktop', retainExisting, planId: form.get('planId'), worksName: form.get('worksName'),
       files: await Promise.all(files.map(async file => ({ filename: file.name, mimeType: file.type, data: Buffer.from(await file.arrayBuffer()) }))) };
   }
   if (form.has('op')) throw new CampusInputError('附件用途不匹配');
@@ -85,6 +89,7 @@ export function apply(ctx, config) {
       hsLibrary.clear();
       youthActions.clear();
       youthWorks.clear();
+      refreshedWorks.clear();
     },
     clearPersonalData() {
       try { setAccountOwner(null); }
@@ -183,8 +188,13 @@ export function apply(ctx, config) {
     ), '学校账号已切换，无法继续核对此计划。');
   }
 
+  const refreshedWorks = new Set();
   function workResult(result) {
-    if (result.state === 'verified' || result.state === 'already_submitted') personal.refreshEnrollment();
+    if (result.state === 'verified' && !refreshedWorks.has(result.planId)) {
+      refreshedWorks.add(result.planId);
+      if (refreshedWorks.size > 32) refreshedWorks.delete(refreshedWorks.values().next().value);
+      personal.refreshEnrollment();
+    }
     return result;
   }
 
@@ -280,7 +290,7 @@ export function apply(ctx, config) {
       return readForAccount(() => youth.listActivities({ mode, keyword, page, pageSize }));
     }
     if(op==='youth-credits') return readForAccount(() => youth.readCredits({ page: data.page, pageSize: data.pageSize }));
-    if(op==='youth-work-prepare') return workResult(await readForAccount(() => youthWorks.prepare({ itemId: data.itemId })));
+    if(op==='youth-work-prepare') return readForAccount(() => youthWorks.prepare({ itemId: data.itemId, mode: data.mode, channel: 'desktop' }));
     if(op==='youth-work-status') return workResult(await readForAccount(() => youthWorks.status({ planId: data.planId })));
     if(op==='youth-prepare') return prepareYouthAction(data);
     if(op==='youth-status') return readForAccount(() => refreshOnVerified(youthActions.status({ planId: data.planId }), verifiedYouth));
@@ -348,8 +358,8 @@ export function apply(ctx, config) {
   ctx.provide('ustcYouth', youth);
   ctx.provide('ustcYouthActions', {
     submitWork: (data, approve, signal) => readForAccount(() => submitYouthWorkInChat(
-      youthWorks, data, approve, AbortSignal.any([signal, account.signal])).then(workResult)),
-    workStatus: data => readForAccount(() => youthWorks.status(data).then(workResult)),
+      youthWorks, data, approve, AbortSignal.any([signal, account.signal]))).then(workResult),
+    workStatus: data => readForAccount(() => youthWorks.status(data)).then(workResult),
     prepareEnroll: youthActions.prepareEnroll,
     prepareCancel: youthActions.prepareCancel,
     status: data => refreshOnVerified(youthActions.status(data), verifiedYouth),

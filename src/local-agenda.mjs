@@ -4,6 +4,7 @@ import { DEMO_SOURCE, demoEntries } from './demo-agenda.mjs';
 import { createLocalItems, LocalItemError } from './local-items.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import { CampusInputError } from './faults.mjs';
+import { isExpiredYouthWork } from './campus-contract.mjs';
 
 export const MAX_ICS = 1024 * 1024;
 const MAX_SCHOOL_ENTRIES = 2000;
@@ -140,9 +141,12 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
   function visibleYouthTasks(raw) {
     if (!Array.isArray(raw)) return [];
     const hidden = localItems.hiddenIds();
+    const at = now();
     return raw.filter(work => work && typeof work === 'object'
-      && typeof work.id === 'string' && !hidden.has(work.id));
+      && typeof work.id === 'string' && !hidden.has(work.id)
+      && !isExpiredYouthWork(work, at));
   }
+
   function agenda({ from, through, includeDemo = false } = {}, trusted = {}) {
     const { start, end } = range(from, through);
     const entries = [], imported = [], warnings = [...storageIssues.values(), ...localItems.warnings()];

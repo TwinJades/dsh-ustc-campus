@@ -50,8 +50,8 @@
 | `campus-shuttle` | 桌面按日期自动选表，可手动覆盖；`autoScheduleType` 是自动判断，`dayType` 是本次实际用表，手动切换在 `dayBasis` 标记为 `manual_override`，标签读 `dayBadge`。MCP 不指定表型时可返回两套，不应擅自认定某套为当天运行。桌面 `force: true` 立即回源重查，失败时沿用缓存并带 `stale`；`source.fetchedAt` 是时刻表读取时间，MCP 结果一并返回 `dayBasis`、`dayBadge` 与 `fetchedAt`。桌面切换选择后先清空旧结果，新结果须与当前选择一致才显示。 |
 | `school-exams` | 桌面 `force: true` 跳过 2 小时缓存立即回源；`checkedAt` 是本次查询时间，刷新失败仍显示旧安排时桌面标「沿用缓存」。 |
 | `bb-requests` | 桌面只读出手动选附件所需的准备列表 `[{ id, assignment, busy }]`，不带准备单、回执或附件副本。multipart 表单字段（`id`、`files`、`comment`、`resubmit`、`allowLate`）不变，上传即直接提交，返回与 `submitDirect` 相同的 `{ state, message, assignment }`；`uncertain` 不能据此判定失败，`stopped_before_write` 表示未发出。 |
-| `youth-work-prepare` / `youth-work-status` | 只按 `itemId` 准备作品提交计划或按 `planId` 只读核对；只允许桌面通道准备/提交，结果先隐藏路径和校方原始字段。`verified`/`already_submitted` 会触发重新读取本人二课快照。 |
-| 作品上传 multipart | 请求头 `x-campus-upload: youth-work` 才走作品提交通道，表单含 `op=youth-work-submit`、`confirmed=true`、`planId`、`worksName` 与 `files`（1–10 个，合计最多 300 MiB）；与 BB 附件通道的限制分开，BB 仍为 50 MiB。只允许首次提交、不覆盖、结果不明时只核对状态；校方写入后回读 `scItemWorks` 核实。 |
+| `youth-work-prepare` / `youth-work-status` | 按 `itemId` 和 `mode` 首交、查看或修改，按 `planId` 只读核对。桌面与主对话共用服务但不能互用写计划。仅本次 `verified` 后刷新本人二课快照。 |
+| 作品上传 multipart | 请求头 `x-campus-upload: youth-work` 才走作品提交通道，表单含 `op=youth-work-submit`、`confirmed=true`、`planId`、`worksName` 与 `files`（1–10 个，合计最多 300 MiB）；与 BB 附件通道的限制分开，BB 仍为 50 MiB。首次提交不覆盖。编辑仅改名传 `retainExisting=true` 且不带文件，否则替换全部附件。结果不明时只核对状态；校方写入后回读 `scItemWorks` 核实。 |
 
 ## 对话工具与确认
 

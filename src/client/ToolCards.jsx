@@ -648,7 +648,8 @@ const RECEIPT_STATE_META = {
   invalid: { label: '参数有误', tone: 'warning' },
   read_only: { label: '只读，未提交', tone: 'warning' },
   busy: { label: '处理中', tone: 'primary' },
-  already_submitted: { label: '已提交', tone: 'success' },
+  already_submitted: { label: '已有提交', tone: 'neutral' },
+  view: { label: '只读查看', tone: 'neutral' },
   not_eligible: { label: '当前不可提交', tone: 'warning' },
   failed: { label: '未提交', tone: 'error' },
   authorization_required: { label: '需确认', tone: 'warning' },
@@ -724,6 +725,10 @@ export function ReceiptToolCard(props) {
     if (data.reservation?.appointmentId) details.push(`官方记录编号：${data.reservation.appointmentId}`);
   } else if (tool === 'campus_submit_youth_work') {
     if (data.title) details.push(`活动：${data.title}`);
+    if (data.mode === 'edit') details.push('操作：覆盖并重新提交');
+    if (data.existing?.worksName) details.push('原作品：' + data.existing.worksName);
+    if (Array.isArray(data.existing?.filenames)) details.push('原附件：' + data.existing.filenames.join('、'));
+    if (data.state === 'view') details.push(data.canEdit ? '可申请修改' : '当前不可修改');
     if (data.worksName) details.push(`作品：${data.worksName}`);
   } else if (tool === 'campus_submit_youth_action' || tool === 'youth_request_enroll') {
     if (data.plan?.title) details.push(`活动：${data.plan.title}`);

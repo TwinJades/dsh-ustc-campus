@@ -6,6 +6,20 @@
 
 export const SERVER_NAME = 'dsh-ustc-campus-mcp';
 
+// Reminder lifetime only. The school authorizes writes independently.
+export function youthWorkExpiry(item) {
+  if (!item?.youthWork || item.done) return null;
+  if (Number.isFinite(item.workCutoff)) return item.workCutoff;
+  if (!Number.isFinite(item.start)) return null;
+  if (item.deadlineLabel === '作品截止' && !Object.hasOwn(item, 'workCutoff')) return item.start;
+  return item.deadlineLabel === '活动结束' && item.submissionOpen === false ? item.start : null;
+}
+
+export function isExpiredYouthWork(item, nowMs) {
+  const expiry = youthWorkExpiry(item);
+  return expiry !== null && nowMs >= expiry;
+}
+
 // West may need the full CAS redirect chain before the first API read.
 export function campusOperationTimeout(op, args) {
   if (op === 'bb-submit') return 60_000;

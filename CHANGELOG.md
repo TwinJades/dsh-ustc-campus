@@ -6,6 +6,15 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.1 — 2026-12-16
+
+- 二课作品到截止时从周历和待办移除，已提交仍在「已完成」。只有活动结束时间时，学校未明确关闭提交就保留提醒。
+- 修复桌面作品附件被当作 Blackboard 表单处理的问题。提交前核对本人作品记录，状态不明时只提示重新核对。
+- 桌面和主对话均可查看已有作品。明确选择修改、核对原作和最终附件并确认覆盖后，才能改名或替换全部附件。结果不明时只查状态，不重复发送。
+
+已用真实账号只读核对本人列表、活动详情和空作品记录。提交、修改及报名 Ask 的写入流程仅做合成回归，未向学校提交材料或报名。
+
+[反馈问题](https://github.com/TwinJades/dsh-ustc-campus/issues) · [正式版](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.6.1)
 ## v0.6.0 — 2026-12-15
 
 本版包含 `0.6.0-beta.1` 至 `0.6.0-beta.3` 的登录、更新通道、历史回退、引导、自动反馈和跨平台适配，并新增以下二课能力：

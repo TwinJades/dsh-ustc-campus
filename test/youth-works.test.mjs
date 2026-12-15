@@ -18,6 +18,7 @@ function workRecord(overrides = {}) {
     id: ITEM_ID,
     itemName: '校园摄影作品',
     form: 1,
+    attaEndTime: '2026-12-16 12:00:00',
     canSubmitWork: 1,
     workStatus: 0,
     examineStatus: 10,
@@ -65,6 +66,7 @@ function harness({
 } = {}) {
   const state = {
     records: [...records],
+    now: NOW, original: [], detail: { id: ITEM_ID },
     pages,
     sessionResult,
     uploadResults,
@@ -110,7 +112,9 @@ function harness({
         const slice = list.slice(start, start + payload.pageSize);
         return { kind: 'ok', value: { records: slice, total: list.length } };
       }
+      if (operation === 'item/scItem/queryById') return { kind: 'ok', value: state.detail };
       if (operation === `item/scItemWorks/queryByItemId/${ITEM_ID}`) {
+        if (!state.posts.length) return { kind: 'ok', value: state.original };
         state.workQueries.push({ ctx, token, operation, payload, opts });
         if (state.queryHook) {
           const hook = await state.queryHook({ ctx, token, operation, payload, opts }, state, state.workQueries.length);
@@ -160,7 +164,7 @@ function harness({
       const current = state.nextContext && contextCalls > 1 ? state.nextContext : state.context;
       return callback(current);
     },
-    now: () => NOW,
+    now: () => state.now,
     pageSize,
     maxPages,
     maxTotal,
@@ -314,7 +318,7 @@ test('default youth wire functions receive the documented list, add and array re
     ],
     _t: NOW
   }]);
-  assert.equal(calls.query.length, 1);
+  assert.equal(calls.query.length, 4);
   assertNoPrivate(result);
 });
 
@@ -344,14 +348,14 @@ test('prepare scans a bounded own list and returns the frozen work plan', async 
   assertNoPrivate(plan);
 
   const again = await works.prepare({ itemId: ITEM_ID });
-  assert.equal(again.planId, plan.planId);
+  assert.notEqual(again.planId, plan.planId);
   assert.equal(again.state, 'ready');
-  assert.equal(state.listCalls.length, 2, 'preparing the same active item reuses its plan');
+  assert.equal((await works.submit({planId:plan.planId, worksName:'旧草稿', files:files()})).state, 'not_found');
 });
 
-test('prepare rejects non-desktop channels and ineligible or submitted records without a plan', async () => {
+test('prepare rejects unknown channels and ineligible or submitted records without a plan', async () => {
   const chat = harness();
-  const refused = await chat.works.prepare({ itemId: ITEM_ID, channel: 'chat' });
+  const refused = await chat.works.prepare({ itemId: ITEM_ID, channel: 'other' });
   assert.equal(refused.state, 'channel_mismatch');
   assert.equal(refused.requestSent, false);
   assert.equal(chat.state.sessions.length, 0);
@@ -394,6 +398,69 @@ test('prepare rejects non-desktop channels and ineligible or submitted records w
   assert.equal(invalid.requestSent, false);
 });
 
+const oldFile = { itemId: ITEM_ID, worksName: '原作', attaName: '旧.pdf', urls: '/upload/old' };
+
+test('observed boolean permission, normalized flags and precise empty readback gate creation', async () => {
+  for (const workStatus of [0, ' 0 ', null, '', 2, false]) {
+    const {works,state} = harness({records:[workRecord({ form:'1', canSubmitWork:true, workStatus, attaEndTime:null })]});
+    const plan = await works.prepare({itemId:ITEM_ID});
+    assert.equal(plan.state, [0,' 0 '].includes(workStatus) ? 'ready' : 'not_eligible');
+    assert.equal(state.posts.length,0);
+  }
+  for (const rows of [null, {}, [oldFile], [null], [{...oldFile,itemId:'wrong'}], [oldFile,{...oldFile,worksName:'其他'}]]) {
+    const {works,state} = harness();
+    state.original = rows;
+    assert.equal((await works.prepare({itemId:ITEM_ID})).state, rows?.[0] === oldFile && rows.length === 1 ? 'already_submitted' : 'not_eligible');
+    assert.equal(state.uploads.length,0);
+  }
+});
+
+test('view has no plan, edit retains or replaces the complete set and requires the same channel', async () => {
+  for (const retainExisting of [true,false]) {
+    const {works,state} = harness({records:[workRecord({workStatus:' 1 '})]});
+    state.original = [oldFile,{...oldFile,attaName:'附件.pdf',urls:'/upload/second'}];
+    const args = {itemId:ITEM_ID,channel:'chat'};
+    const view = await works.prepare({...args, mode:'view'});
+    assert.deepEqual(view.existing,{worksName:'原作',filenames:['旧.pdf','附件.pdf']});
+    assert.equal(view.canEdit,true);
+    assert.equal(view.planId,undefined);
+    assertNoPrivate(view);
+    const plan = await works.prepare({...args,mode:'edit'});
+    const input = {planId:plan.planId,worksName:'新作',retainExisting,files:retainExisting?[]:files('新.pdf')};
+    assert.equal((await works.submit(input)).state,'channel_mismatch');
+    input.channel='chat';
+    assert.equal((await works.submit({...input,worksName:'原作',retainExisting:true,files:[]})).state,'invalid');
+    assert.equal(state.uploads.length,0);
+    assert.equal(state.posts.length,0);
+    assert.equal((await works.submit(input)).state,'verified');
+    assert.equal(state.posts.length,1);
+    assert.deepEqual(state.saved.scItemWorks.map(f=>f.urls),retainExisting?['/upload/old','/upload/second']:['/upload/1.pdf']);
+    const next = await works.prepare({...args,mode:'edit'});
+    assert.equal(next.state,'ready');
+    assert.notEqual(next.planId,plan.planId);
+  }
+});
+
+test('changed originals, deadlines during upload, and extra readback files stop unsafe success', async () => {
+  const a=harness({records:[workRecord({workStatus:1})]});
+  a.state.original=[oldFile];
+  const plan=await a.works.prepare({itemId:ITEM_ID,mode:'edit'});
+  a.state.original=[{...oldFile,urls:'/upload/changed'}];
+  assert.equal((await a.works.submit({planId:plan.planId,worksName:'新',files:[]} ,undefined)).state,'invalid');
+  assert.equal((await a.works.submit({planId:plan.planId,worksName:'新',files:[],retainExisting:true})).reason,'original_changed');
+  assert.equal(a.state.posts.length,0);
+  const b=harness({uploadHook:(_,s)=>{s.now=NOW+60000;}});
+  b.state.records[0].attaEndTime='2026-12-15 10:01:00';
+  const draft=await b.works.prepare({itemId:ITEM_ID});
+  assert.equal((await b.works.submit({planId:draft.planId,worksName:'新',files:files()})).reason,'deadline');
+  assert.equal(b.state.uploads.length,1);
+  assert.equal(b.state.posts.length,0);
+  const c=harness({worksResults:[{...oldFile,urls:'/upload/1.pdf'},oldFile]});
+  const single=await c.works.prepare({itemId:ITEM_ID});
+  assert.equal((await c.works.submit({planId:single.planId,worksName:'原作',files:files('旧.pdf')})).state,'uncertain');
+  assert.equal((await c.works.prepare({itemId:ITEM_ID,mode:'edit',channel:'chat'})).planId,single.planId);
+  assert.equal(c.state.posts.length,1);
+});
 test('prepare fails closed on incomplete, excessive or failed scans and disconnected sessions', async () => {
   const tooManyPages = harness({
     records: [workRecord({ id: 'a' }), workRecord({ id: 'b' }), workRecord({ id: ITEM_ID })],
@@ -548,8 +615,8 @@ test('submit re-reads the owner list, uploads sequentially and verifies the save
   assert.equal(state.posts.length, 1);
 
   const again = await works.prepare({ itemId: ITEM_ID });
-  assert.equal(again.state, 'verified');
-  assert.equal(again.planId, plan.planId);
+  assert.equal(again.state, 'already_submitted');
+  assert.equal(again.planId, undefined);
 });
 
 test('submit refuses changes to status, permissions, format, title or owner context before any write', async () => {
