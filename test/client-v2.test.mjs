@@ -50,8 +50,8 @@ test('src/client files contain zero hardcoded hex/rgb/hsl colors and material.mj
   assert.ok(material.includes('transition-behavior: allow-discrete'), 'allow-discrete must exist');
 });
 
-test('dist/client.js bundles cleanly with react external only and registers all expected slots', () => {
-  const bundle = readFileSync(join(ROOT, 'dist', 'client.js'), 'utf8');
+test('lib/client.js bundles cleanly with react external only and registers all expected slots', () => {
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8');
   assert.equal(bundle.includes('react/jsx-runtime'), false, 'must not depend on react/jsx-runtime');
   assert.equal(bundle.includes('react/jsx-dev-runtime'), false, 'must not depend on react/jsx-dev-runtime');
 

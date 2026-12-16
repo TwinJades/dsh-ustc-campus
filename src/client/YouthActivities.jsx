@@ -358,4 +358,3 @@ export function YouthActivities({ onOpenDetail, revision }) {
 function listOr(snapshot, key) {
   return snapshot?.key === key ? snapshot : null;
 }
-

@@ -6,6 +6,13 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.2 — 2026-12-16
+
+- 修复原版 DSH 中仅能收藏活动、无法调用二课作品、报名、图书馆预约和故障反馈工具的问题。提交仍需本人确认。
+- 客户端统一从 `lib/client.js` 加载。原版继续独立更新，集成安装可关闭独立更新并保留版本信息。
+
+[反馈问题](https://github.com/TwinJades/dsh-ustc-campus/issues) · [正式版](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.6.2)
+
 ## v0.6.1 — 2026-12-16
 
 - 二课作品到截止时从周历和待办移除，已提交仍在「已完成」。只有活动结束时间时，学校未明确关闭提交就保留提醒。

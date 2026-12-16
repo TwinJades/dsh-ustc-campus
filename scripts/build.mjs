@@ -13,5 +13,5 @@ const { outputFiles: [artifact] } = await build({
   jsxFactory: 'React.createElement',
   jsxFragment: 'React.Fragment'
 });
-await mkdir('dist', { recursive: true });
-await writeFile('dist/client.js', `window.__ModuleLoader__.load({id:'dsh-ustc-campus',factory:require=>{const module={exports:{}};${artifact.text}\nreturn module.exports;}});\n`);
+await mkdir('lib', { recursive: true });
+await writeFile('lib/client.js', `window.__ModuleLoader__.load({id:'dsh-ustc-campus',factory:require=>{const module={exports:{}};${artifact.text}\nreturn module.exports;}});\n`);

@@ -1,7 +1,7 @@
 name: Campus platform
 on:
   push:
-    branches: [main, feat/cross-platform, preview/0.6.0, release/0.6.0, release/0.6.1]
+    branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -29,9 +29,11 @@ jobs:
         run: |
           echo "GH_CONFIG_DIR=$RUNNER_TEMP/campus-no-gh" >> "$GITHUB_ENV"
           npm ci --ignore-scripts
+          npm ci --prefix test/fixtures/dsh-runtime --ignore-scripts
           npm run build
       - name: Run targeted regressions
         run: |
+          node test/fixtures/dsh-runtime/check.mjs src/tools.mjs
           node --test test/school-browser*.test.mjs test/school.test.mjs test/owner-cache.test.mjs test/check-observations.test.mjs test/grades.test.mjs test/exams.test.mjs test/training-plan.test.mjs test/youth.test.mjs test/youth-forms.test.mjs test/youth-forms-extra.test.mjs test/youth-works.test.mjs test/youth-work-chat.test.mjs test/week-layout.test.mjs test/campus-identity.test.mjs test/bb.test.mjs test/library-spaces.test.mjs test/library-booking.test.mjs test/hs-library.test.mjs test/planning.test.mjs test/demo-agenda.test.mjs
           node --test test/update-history.test.mjs test/updater.test.mjs test/issue-report.test.mjs test/automatic-feedback.test.mjs test/agenda-faults.test.mjs test/mcp.test.mjs test/client-v2.test.mjs test/youth-work-ui.test.mjs test/state.test.mjs test/theme.test.mjs
       - name: Verify and load the packaged Host

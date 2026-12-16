@@ -972,6 +972,24 @@ function historyFlow(t, { start, source = 'initial', packages = {}, recycle, hmr
 }
 const historyIndex = flow => JSON.parse(readFileSync(join(flow.updates, 'history', 'index.json'), 'utf8'));
 
+test('file install upgrades dist to lib and restores the original dist archive offline', async t => {
+  const archive = (version, dir) => tgz(version, { exports: { './client': './' + dir + '/client.js' } },
+    [entry('package/' + dir + '/client.js', 'export default ' + JSON.stringify(version))]);
+  const packages = { '0.6.1': archive('0.6.1', 'dist'), '0.6.2': archive('0.6.2', 'lib') };
+  const flow = historyFlow(t, { start: '0.6.1', packages });
+  const old = flow.make('0.6.1');
+  await old.desktopInfo();
+  assert.equal((await old.applyUpdate({ targetVersion: '0.6.2' })).state, 'restart_required');
+  const current = flow.make('0.6.2');
+  assert.deepEqual((await current.desktopInfo()).history.map(item => item.version), ['0.6.1']);
+  const requests = flow.requests.length;
+  assert.equal((await current.rollback({ targetVersion: '0.6.1' })).state, 'restart_required');
+  assert.match(flow.installed.source, /history/);
+  assert.deepEqual(readFileSync(flow.installed.source), packages['0.6.1']);
+  assert.equal((await flow.make('0.6.1').desktopInfo()).version, '0.6.1');
+  assert.equal(flow.requests.length, requests);
+});
+
 test('successful installs keep the running package and five most recent versions; rollback restores one without upgrading', async t => {
   const flow = historyFlow(t, { start: '0.5.0', source: 'initial' });
   let updater = flow.make('0.5.0');

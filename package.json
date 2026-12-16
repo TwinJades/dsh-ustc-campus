@@ -1,6 +1,6 @@
 {
   "name": "dsh-ustc-campus",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "license": "AGPL-3.0-only",
   "description": "非官方科大校园工作台：在 DeepSeek Harness 中查询课表、作业、二课、图书馆与校园班车",
   "homepage": "https://github.com/TwinJades/dsh-ustc-campus#readme",
@@ -20,13 +20,13 @@
     ".": "./src/host.mjs",
     "./tools": "./src/tools.mjs",
     "./mcp-host": "./src/mcp-host.mjs",
-    "./client": "./dist/client.js",
+    "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "cordis.patch.yml",
     "src/*.mjs",
-    "dist/client.js",
+    "lib/client.js",
     "docs/third_party/"
   ],
   "dsh": {

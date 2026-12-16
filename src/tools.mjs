@@ -9,7 +9,7 @@ import { classifyError, classifyResultFault, FAULT_CATEGORIES, reportOffer } fro
 export const inject = ['tools', 'ustcCampus', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouthActions'];
 const idParam = description => ({ type: 'string', required: true, description });
 const toolOutput = { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] };
-const optional = (description, values) => ({ type: 'string', enum: values, description });
+const optional = (description, values) => values === undefined ? { type: 'string', description } : { type: 'string', enum: values, description };
 function observeFault(observe, name, fault) {
   if (!observe || !fault) return;
   if (!isReportableTool(name) || !isReportableKind(fault.category)) return;

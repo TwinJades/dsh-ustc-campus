@@ -12,7 +12,7 @@ const REQUIRED_FILES = [
   'package/cordis.patch.yml',
   'package/README.md',
   'package/LICENSE',
-  'package/dist/client.js',
+  'package/lib/client.js',
   'package/src/host.mjs',
   'package/src/school-browser.mjs',
   'package/src/school-browser-candidates.mjs',
@@ -26,8 +26,8 @@ const ALLOWED_ENTRIES = [
   /^package\/LICENSE$/,
   /^package\/src$/,
   /^package\/src\/[A-Za-z0-9_][A-Za-z0-9._-]*\.mjs$/,
-  /^package\/dist$/,
-  /^package\/dist\/client\.js$/,
+  /^package\/lib$/,
+  /^package\/lib\/client\.js$/,
   /^package\/docs$/,
   /^package\/docs\/third_party$/,
   /^package\/docs\/third_party\/[A-Za-z0-9_][A-Za-z0-9._-]*$/
@@ -191,52 +191,69 @@ async function smoke(archive) {
       if (!exportKeys.has(target)) fail(`cordis.patch.yml 入口没有对应导出：${name}`);
     }
 
-    const client = readFileSync(join(packageDir, 'dist', 'client.js'), 'utf8');
+    assert.equal(packagedManifest.exports['./client'], './lib/client.js');
+    sameBytes('lib/client.js', join(packageDir, 'lib/client.js'), join(ROOT, 'lib/client.js'));
+    const client = readFileSync(join(packageDir, 'lib', 'client.js'), 'utf8');
     if (!client.startsWith("window.__ModuleLoader__.load({id:'dsh-ustc-campus',factory:require=>{")) {
-      fail('dist/client.js 不是预期的校园插件客户端构建');
+      fail('lib/client.js 不是预期的校园插件客户端构建');
     }
-    new Script(client, { filename: 'package/dist/client.js' });
+    new Script(client, { filename: 'package/lib/client.js' });
 
     const { apply } = await import(pathToFileURL(join(packageDir, 'src', 'host.mjs')).href);
     if (typeof apply !== 'function') fail('打包后的 host.mjs 未导出 apply');
 
-    const profileDir = join(work, 'profile');
-    mkdirSync(profileDir);
-    const services = {};
-    const closers = [];
-    let route;
-    const ctx = {
-      profileContext: { dir: profileDir },
-      provide(name, value) { services[name] = value; },
-      effect(callback) {
-        const cleanup = callback();
-        if (typeof cleanup === 'function') closers.push(cleanup);
-      },
-      inject(_name, callback) {
-        callback({ connection: { fetch: { register(handler) { route = handler; } } } });
+    execFileSync(process.execPath, [join(ROOT, 'test/fixtures/dsh-runtime/check.mjs'),
+      join(packageDir, 'src/tools.mjs')], { stdio: 'inherit' });
+    for (const managed of [false, true]) {
+      const profileDir = join(work, managed ? 'managed' : 'profile');
+      mkdirSync(profileDir);
+      const services = {};
+      const closers = [];
+      let route;
+      const ctx = {
+        profileContext: { dir: profileDir },
+        provide(name, value) { services[name] = value; },
+        effect(callback) {
+          const cleanup = callback();
+          if (typeof cleanup === 'function') closers.push(cleanup);
+        },
+        inject(_name, callback) {
+          callback({ connection: { fetch: { register(handler) { route = handler; } } } });
+        }
+      };
+      let info;
+      try {
+        apply(ctx, { ...(managed ? { selfUpdate: false } : {}), feedbackRun: async () => ({code:'ENOENT'}) });
+        if (!route || typeof route.fetch !== 'function') fail('打包后的 Host 未注册校园 API');
+        if (!services.ustcCampus) fail('打包后的 Host 未提供校园服务');
+        const post = (op, data = {}) => route.fetch(new Request('http://localhost/api/ustc-campus', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ op, data })
+        }));
+        const response = await post('plugin-info');
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        const body = await response.json();
+        info = body.value;
+        assert.equal(info?.name, PLUGIN_NAME);
+        assert.equal(info?.version, manifest.version);
+        if (managed) {
+          assert.equal(info.selfUpdate, false);
+          for (const op of ['plugin-set-beta', 'plugin-check-update', 'plugin-apply-update', 'plugin-rollback']) {
+            const denied = await post(op, { selfUpdate: true });
+            assert.equal(denied.status, 400);
+            assert.match(await denied.text(), /未知的校园操作/);
+          }
+        } else {
+          assert.deepEqual(info.history, []);
+          assert.equal((await post('plugin-set-beta', { enabled: false })).status, 200);
+        }
+      } finally {
+        for (const cleanup of closers.reverse()) await cleanup();
       }
-    };
-    let info;
-    try {
-      apply(ctx, { feedbackRun: async () => ({code:'ENOENT'}) });
-      if (!route || typeof route.fetch !== 'function') fail('打包后的 Host 未注册校园 API');
-      if (!services.ustcCampus) fail('打包后的 Host 未提供校园服务');
-      const response = await route.fetch(new Request('http://localhost/api/ustc-campus', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ op: 'plugin-info', data: {} })
-      }));
-      assert.equal(response.status, 200);
-      assert.equal(response.headers.get('cache-control'), 'no-store');
-      const body = await response.json();
-      info = body.value;
-      assert.equal(info?.name, PLUGIN_NAME);
-      assert.equal(info?.version, manifest.version);
-      assert.deepEqual(info?.history, []);
-    } finally {
-      for (const cleanup of closers.reverse()) await cleanup();
     }
-    console.log(`package smoke passed: ${info.name}@${info.version} (${inspected.sha256.slice(0, 12)})`);
+    console.log(`package smoke passed: ${manifest.name}@${manifest.version} (${inspected.sha256.slice(0, 12)})`);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

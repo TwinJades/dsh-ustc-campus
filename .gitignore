@@ -1,5 +1,6 @@
 /temp/
 node_modules/
 dist/
+/lib/client.js
 delivery/
 *.tgz

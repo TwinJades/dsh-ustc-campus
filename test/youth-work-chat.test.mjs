@@ -718,6 +718,10 @@ test('campus_submit_youth_work schema, status-only branch, no retry and approval
     record({ step: 'before', names: [...registered.keys()] });
     for (const scope of scopes) scope(ctx);
     const tool = registered.get('campus_submit_youth_work');
+    const { default: assert } = await import('node:assert/strict');
+    for (const key of ['itemId', 'worksName', 'filePaths', 'planId']) {
+      assert.equal(Object.hasOwn(tool.parameters[key], 'enum'), false, key);
+    }
     record({
       step: 'schema',
       parameters: Object.fromEntries(Object.entries(tool.parameters).map(([key, value]) => [key, { type: value.type, required: value.required }])),
