@@ -785,7 +785,70 @@ test('post rejection fails definitively while uncertain post outcomes stay read-
   }
 });
 
-test('readback verification requires exact title, names and URLs and retries only the read', async () => {
+test('portal numbering follows upload sort, not readback order, including multi-dot names', async () => {
+  const { works, state } = harness({
+    records: [workRecord({ attaType: 'zip,pdf' })],
+    worksResults: [
+      { itemId: ITEM_ID, worksName: '作品', attaName: '说明1.pdf', sort: 1, urls: '/upload/2.pdf' },
+      { itemId: ITEM_ID, worksName: '作品', attaName: '照片.v20.zip', sort: 0, urls: '/upload/1.pdf' }
+    ]
+  });
+  const plan = await works.prepare({ itemId: ITEM_ID });
+  const result = await works.submit({ planId: plan.planId, worksName: '作品', files: files('照片.v2.zip', '说明.pdf') });
+  assert.equal(result.state, 'verified');
+  assert.deepEqual(state.posts[0].payload.scItemWorks.map(x => x.attaName), ['照片.v2.zip', '说明.pdf']);
+  assertNoPrivate(result);
+});
+
+test('pending view reads fresh records, only unlocks on a match and never writes again', async () => {
+  const { works, state } = harness({ worksResults: [] });
+  const args = { itemId: ITEM_ID, channel: 'chat' };
+  const plan = await works.prepare(args);
+  const result = await works.submit({ planId: plan.planId, channel: 'chat', worksName: '作品', files: files('稿件.pdf') });
+  assert.equal(result.state, 'uncertain');
+  const read = () => works.prepare({ ...args, mode: 'view' });
+  assert.equal((await read()).state, 'uncertain');
+  state.records = [workRecord({ workStatus: 1 })];
+  const row = { itemId: ITEM_ID, worksName: '作品', attaName: '稿件0.pdf', sort: 0, urls: '/upload/1.pdf' };
+  for (const change of [{ sort: 1 }, { sort: undefined }, { sort: -1 }, { attaName: '稿件1.pdf' }, { urls: '/upload/other.pdf' }, { worksName: '其他' }]) {
+    state.worksResults = [{ ...row, ...change }];
+    const pending = await read();
+    assert.equal(pending.state, 'uncertain');
+    assert.equal(pending.existing.filenames[0], state.worksResults[0].attaName);
+    assert.equal((await works.prepare({ ...args, mode: 'edit' })).state, 'uncertain');
+    assertNoPrivate(pending);
+  }
+  state.worksResults = [row];
+  state.nextContext = {};
+  assert.equal((await read()).state, 'not_connected');
+  state.nextContext = null;
+  const verified = await read();
+  assert.equal(verified.state, 'verified');
+  assert.equal(verified.planId, plan.planId);
+  assert.deepEqual(verified.existing.filenames, ['稿件0.pdf']);
+  assertNoPrivate(verified);
+  assert.equal((await works.status(plan)).state, 'verified');
+  assert.equal((await read()).state, 'view');
+  assert.equal((await works.prepare(args)).state, 'already_submitted');
+  assert.equal(state.uploads.length, 1);
+  assert.equal(state.posts.length, 1);
+});
+
+test('status accepts numbered attachments but does not relax edit snapshot checks', async () => {
+  const { works, state } = harness({ worksResults: [] });
+  const plan = await works.prepare({ itemId: ITEM_ID });
+  await works.submit({ planId: plan.planId, worksName: '作品', files: files('附件.pdf') });
+  state.worksResults = [{ itemId: ITEM_ID, worksName: '作品', attaName: '附件0.pdf', sort: 0, urls: '/upload/1.pdf' }];
+  assert.equal((await works.status(plan)).state, 'verified');
+  state.records = [workRecord({ workStatus: 1 })];
+  const edit = await works.prepare({ itemId: ITEM_ID, mode: 'edit' });
+  state.worksResults[0].attaName = '附件00.pdf';
+  const changed = await works.submit({ planId: edit.planId, worksName: '新作品', files: [], retainExisting: true });
+  assert.equal(changed.reason, 'original_changed');
+  assert.equal(state.posts.length, 1);
+});
+
+test('readback verification requires matching title, names and URLs and retries only the read', async () => {
   const expected = {
     itemId: ITEM_ID,
     worksName: '我的作品',

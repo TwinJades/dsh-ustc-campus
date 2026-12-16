@@ -6,6 +6,13 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v0.6.3 — 2026-12-16
+
+- 修复青春科大为附件名追加序号后，已提交作品仍提示无法核实的问题。核对时仍要求活动、作品名、附件数量和上传地址一致。
+- 提交结果待核实时，查看作品会重新读取校方记录。核对成功后刷新日程，不会重新上传或提交。
+
+[反馈问题](https://github.com/TwinJades/dsh-ustc-campus/issues) · [正式版](https://github.com/TwinJades/dsh-ustc-campus/releases/tag/v0.6.3)
+
 ## v0.6.2 — 2026-12-16
 
 - 修复原版 DSH 中仅能收藏活动、无法调用二课作品、报名、图书馆预约和故障反馈工具的问题。提交仍需本人确认。

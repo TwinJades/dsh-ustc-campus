@@ -160,7 +160,7 @@ function isRelativeUploadUrl(value) {
 
 // null means malformed, never an empty submission. Accept exactly one
 // nested work or one flat set with the same title on every attachment.
-function parseWork(rows, itemId) {
+function parseWork(rows, itemId, readback = false) {
   if (!Array.isArray(rows) || !rows.length || rows.length > MAX_FILES) return null;
   const first = rows[0];
   const worksName = normalizeWorksName(first?.worksName);
@@ -175,18 +175,28 @@ function parseWork(rows, itemId) {
     if (filenameProblem(file?.attaName) || !isRelativeUploadUrl(file.urls)
       || (file.itemId != null && cleanId(file.itemId) !== itemId)
       || (file.worksName != null && file.worksName !== first.worksName)) return null;
-    attachments.push({ attaName: file.attaName, urls: file.urls, itemId, sort: attachments.length });
+    const sort = readback ? file.sort : attachments.length;
+    attachments.push({ attaName: file.attaName, urls: file.urls, itemId, sort });
   }
   return { worksName, attachments };
 }
 
-function attachmentListMatches(list, expected, itemId) {
+// The portal can append the zero-based upload index before the final extension.
+// Only a new upload may use this alias; snapshots for editing must stay exact.
+function numberedNameMatches(file, expected) {
+  const dot = expected.attaName.lastIndexOf('.');
+  return dot > 0 && file.sort === expected.sort
+    && file.attaName === expected.attaName.slice(0, dot) + expected.sort + expected.attaName.slice(dot);
+}
+
+function attachmentListMatches(list, expected, itemId, allowNumbered = false) {
   if (!Array.isArray(list) || list.length !== expected.length) return false;
   const used = new Set();
   for (const item of expected) {
     const index = list.findIndex((raw, position) => {
       if (used.has(position) || !raw || typeof raw !== 'object') return false;
-      if (raw.attaName !== item.attaName || raw.urls !== item.urls) return false;
+      if (raw.urls !== item.urls) return false;
+      if (raw.attaName !== item.attaName && !(allowNumbered && numberedNameMatches(raw, item))) return false;
       if (raw.itemId != null && cleanId(raw.itemId) !== itemId) return false;
       return true;
     });
@@ -196,9 +206,10 @@ function attachmentListMatches(list, expected, itemId) {
   return true;
 }
 
-function matchesSubmission(result, itemId, worksName, attachments) {
-  const work = parseWork(result, itemId);
-  return work?.worksName === worksName && attachmentListMatches(work.attachments, attachments, itemId);
+function matchesSubmission(work, plan) {
+  const submission = plan.submission;
+  return work?.worksName === submission.worksName && attachmentListMatches(
+    work.attachments, submission.attachments, plan.itemId, !submission.retainExisting);
 }
 
 function publicWork(work) {
@@ -396,7 +407,7 @@ export function createYouthWorks({
     const status = typeof r.workStatus === 'number' || typeof r.workStatus === 'string' ? String(r.workStatus).trim() : '';
     const response = await wire.query(context, token, 'item/scItemWorks/queryByItemId/' + id, {}, { ...options, allowArray: true });
     if (response?.kind !== 'ok' || !Array.isArray(response.value)) return unknownWork();
-    const original = parseWork(response.value, id);
+    const original = parseWork(response.value, id, mode === 'view');
     if (response.value.length && !original) return unknownWork();
     if (mode === 'create' && (status === '1' || original)) return blocked('work_submitted', '该项目已有作品，请先查看作品，再明确选择修改。', 'already_submitted');
     const closed = workCutoff !== null && clockMs() >= workCutoff;
@@ -439,7 +450,7 @@ export function createYouthWorks({
       });
     }
     const existing = findActiveForItem(id);
-    if (existing) return activeResult(existing);
+    if (existing && (mode !== 'view' || existing.busy || existing.state === 'executing')) return activeResult(existing);
 
     const epoch = generation;
     const res = await runWithContext(async (context) => {
@@ -449,6 +460,7 @@ export function createYouthWorks({
       if (session?.kind !== 'token' || typeof session.token !== 'string' || !session.token) {
         return { kind: session?.kind === 'not_connected' ? 'not_connected' : 'failure' };
       }
+      if (existing && context !== existing.owner) return { kind: 'not_connected' };
       return inspectWork(context, session.token, id, options, mode);
     });
     if (epoch !== generation) {
@@ -469,6 +481,19 @@ export function createYouthWorks({
         message: '未能核实该二课作品项目信息，请稍后重试。'
       });
     }
+    const latest = findActiveForItem(id);
+    if (latest) {
+      if (latest !== existing || latest.busy || latest.state !== 'uncertain') return activeResult(latest);
+      if (res.kind === 'ok' && latest.submission && matchesSubmission(res.original, latest)) {
+        markVerified(latest);
+        return view(latest, { existing: publicWork(res.original), mode: 'view' });
+      }
+      return view(latest, {
+        existing: res.kind === 'ok' ? publicWork(res.original) : undefined,
+        message: res.kind === 'ok' ? '已读取校方作品，但与本次提交未完全匹配。请核对，勿重复提交。'
+          : '尚未读到可核实的校方作品，请稍后核对，勿重复提交。'
+      });
+    }
     if (res.kind === 'blocked') {
       return failureResult(res.state, {
         itemId: id,
@@ -478,8 +503,6 @@ export function createYouthWorks({
       });
     }
 
-    const latest = findActiveForItem(id);
-    if (latest) return activeResult(latest);
     if (mode === 'view') return { state: 'view', mode, itemId: id, title: res.title, existing: publicWork(res.original),
       canEdit: res.canEdit, workCutoff: res.workCutoff, requestSent: false, untrustedContent: true };
     for (const [key, draft] of plans) {
@@ -512,7 +535,6 @@ export function createYouthWorks({
 
   async function verifyReadOnly(context, token, plan, options, signal, epoch) {
     if (typeof wire.query !== 'function') return 'uncertain';
-    const submission = plan.submission;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (attempt > 0) await sleep(delayMs, signal);
       if (signal?.aborted) return 'interrupted';
@@ -527,8 +549,7 @@ export function createYouthWorks({
       }
       if (signal?.aborted) return 'interrupted';
       if (generation !== epoch || plans.get(plan.planId) !== plan) return 'interrupted';
-      if (res?.kind === 'ok' && matchesSubmission(res.value, plan.itemId,
-        submission.worksName, submission.attachments)) return 'verified';
+      if (res?.kind === 'ok' && matchesSubmission(parseWork(res.value, plan.itemId, true), plan)) return 'verified';
     }
     return 'uncertain';
   }
@@ -698,6 +719,7 @@ export function createYouthWorks({
         plan.worksName = name;
         plan.submission = {
           worksName: name,
+          retainExisting,
           attachments: uploaded.map(item => ({ ...item }))
         };
         addDispatched = true;
@@ -786,11 +808,7 @@ export function createYouthWorks({
       }
 
       if (exec.kind === 'verified') {
-        plan.state = 'verified';
-        plan.accepted = true;
-        plan.verifiedAt = clockMs();
-        plan.reason = null;
-        plan.message = '已向青春科大提交作品，并在官方作品记录中核实。';
+        markVerified(plan);
         return view(plan);
       }
       if (exec.kind === 'uncertain') {
@@ -891,6 +909,14 @@ export function createYouthWorks({
     }
   }
 
+  function markVerified(plan) {
+    plan.state = 'verified';
+    plan.accepted = true;
+    plan.verifiedAt = clockMs();
+    plan.reason = null;
+    plan.message = '已在青春科大作品记录中核实提交成功。';
+  }
+
   async function status({ planId } = {}) {
     pruneExpired();
     if (typeof planId !== 'string' || !UUID_PATTERN.test(planId)) {
@@ -926,8 +952,7 @@ export function createYouthWorks({
       } catch {
         query = { kind: 'failure' };
       }
-      if (query?.kind === 'ok' && matchesSubmission(query.value, plan.itemId,
-        plan.submission.worksName, plan.submission.attachments)) {
+      if (query?.kind === 'ok' && matchesSubmission(parseWork(query.value, plan.itemId, true), plan)) {
         return { kind: 'verified' };
       }
       return { kind: 'unverified' };
@@ -939,13 +964,7 @@ export function createYouthWorks({
         message: '找不到此二课作品提交计划，或计划已过期。'
       });
     }
-    if (res.kind === 'verified') {
-      plan.state = 'verified';
-      plan.accepted = true;
-      plan.verifiedAt = clockMs();
-      plan.reason = null;
-      plan.message = '已在青春科大作品记录中核实提交成功。';
-    }
+    if (res.kind === 'verified' && plan.state === 'uncertain') markVerified(plan);
     return view(plan);
   }
 
