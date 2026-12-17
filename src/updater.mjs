@@ -360,7 +360,14 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   const historyRoot = join(updatesDir, HISTORY_DIR);
   const recycleFn = recycle ?? recycleOwned;
   const history = createUpdateHistory({ updatesDir, inspectTgz, now, recycle: recycleFn });
+  function remove(file) { try { rmSync(file, { force: true }); } catch { /* best effort */ } }
   const state = { check: null, job: readJob(), beta: readPreference() };
+  // A fresh updater process starting cleanly proves the plugin is no longer unavailable after an earlier
+  // unrecovered hot-swap failure; clear that stale disk alert so restarting does not keep warning.
+  if (state.job?.state === 'fallback_manual' && state.job?.fault?.code === 'update_unrecovered') {
+    state.job = null;
+    remove(join(updatesDir, JOB_FILE));
+  }
   let checking = null, applying = null;
   let historyDisabled = false, historyError = null, historyEntries = [], protectedHistory = new Set();
   let ready = null;
@@ -638,7 +645,6 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   }
 
   function cachePath(version) { return join(updatesDir, `${PLUGIN_NAME}-${version}.tgz`); }
-  const remove = file => { try { rmSync(file, { force: true }); } catch { /* best effort */ } };
   /**
    * Only files this updater names: a cached package `<plugin>-<version>.tgz`, a download in progress
    * `<plugin>-<version>.tgz.<id>.part`, or a partial file left by an earlier version of the updater.

@@ -77,7 +77,9 @@ function PluginCard({
           <div className="uc-plugin-badges">
             <MdBadge tone={tierMeta.tone}>{tierMeta.label}</MdBadge>
             {item.category ? <MdBadge tone="neutral">{item.category}</MdBadge> : null}
-            {isConnected ? (
+            {installedInfo?.blockedReason ? (
+              <MdBadge tone="error">已安全下架 · 建议卸载</MdBadge>
+            ) : isConnected ? (
               <MdBadge tone={isFailed ? 'error' : 'success'}>
                 {isFailed ? '接入异常' : '已接入'}
               </MdBadge>
@@ -359,6 +361,8 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
     }
   }, [dialogState, submitting, onShowSnackbar, loadMarket]);
 
+  const installedBlocked = market?.installed?.filter(inst => inst.blockedReason) ?? [];
+
   const busyPluginId = submitting ? dialogState?.item?.id : market?.inFlight?.id ?? null;
   const dialogItem = dialogState?.item ?? null;
   const dialogTierMeta = dialogItem ? (TIER_BADGES[dialogItem.tier] ?? TIER_BADGES.community) : null;
@@ -402,6 +406,12 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
             ) : null}
           </div>
         </div>
+
+        {installedBlocked.map(inst => (
+          <MdStatusBanner key={`blocked-${inst.id}`} tone="error">
+            安全警示：已安装插件「{inst.id}」已被插件市场下架（{inst.blockedReason}），建议立即卸载。
+          </MdStatusBanner>
+        ))}
 
         {market?.pendingRestart ? (
           <MdStatusBanner tone="warning">
@@ -611,9 +621,13 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                     </div>
                   ) : null}
                 </div>
-                {dialogItem.tier !== 'verified' ? (
+                {dialogItem.sha256 ? (
+                  <MdStatusBanner tone="info">
+                    已锁定版本 {dialogItem.version || ''}，安装前将强制核对 SHA-256 防篡改校验，防止上游包被替换。
+                  </MdStatusBanner>
+                ) : dialogItem.tier !== 'verified' ? (
                   <MdStatusBanner tone="warning">
-                    该插件未经过主工作台维护者逐行安全审计，安装后将在本机 DSH 环境中运行其插件代码。确认安装前请先查看上方源码仓库。
+                    该插件未经过主工作台维护者逐行安全审计且未锁定校验哈希，将拉取作者仓库当前版本并在本机运行其代码（作者后续改动仓库代码会影响实际安装内容）。确认前请先查看上方源码仓库。
                   </MdStatusBanner>
                 ) : (
                   <p className="uc-muted" style={{ margin: 0 }}>

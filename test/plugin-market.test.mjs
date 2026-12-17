@@ -148,3 +148,51 @@ test('plugin market deduplicates across tiers by both id and repo, even after re
   assert.deepEqual(result.community.map(p => p.id), ['custom-dorm']);
   assert.deepEqual(result.discovered.map(p => p.id), ['fresh-plugin']);
 });
+
+test('plugin market normalizes tgzUrl/sha256 pinning and excludes blocked plugins across all lists', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-market-blocked-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const validSha = 'a'.repeat(64);
+  const fetchMock = async (url) => {
+    if (url.endsWith('/registry.json')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          verified: [{
+            id: 'dsh-ustc-notifai',
+            name: 'NotifAI',
+            repo: 'Enthusjast/dsh-ustc-notifai',
+            version: '1.0.0-beta.1',
+            tgzUrl: 'https://github.com/Enthusjast/dsh-ustc-notifai/releases/download/v1.0.0-beta.1/dsh-ustc-notifai-1.0.0-beta.1.tgz',
+            sha256: validSha.toUpperCase(),
+            tier: 'verified'
+          }],
+          community: [{ id: 'bad-ext', name: 'Bad Ext', repo: 'evil/bad-ext', tier: 'community' }],
+          blocked: [{ id: 'bad-ext', reason: 'Post-review credential theft' }]
+        })
+      };
+    }
+    if (url.endsWith('/tagged.json')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          generated: new Date(1_767_000_000_000).toISOString(),
+          plugins: [{ id: 'bad-ext', repo: 'evil/bad-ext-mirror', name: 'Bad Mirror' }]
+        })
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const market = createPluginMarket({ dir, fetch: fetchMock, now: () => 1_767_000_000_000 });
+  const result = await market.load({ force: true });
+  assert.equal(result.verified[0].sha256, validSha);
+  assert.equal(result.verified[0].version, '1.0.0-beta.1');
+  assert.deepEqual(result.community, []);
+  assert.deepEqual(result.discovered, []);
+  assert.deepEqual(result.blocked, [{ id: 'bad-ext', reason: 'Post-review credential theft', blockedAt: undefined }]);
+});

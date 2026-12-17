@@ -3,7 +3,7 @@
 `dsh-ustc-campus`（自 `1.0.0-beta.1` 起）采用**高内聚、低耦合**的开放插件内核，参考 [yetone/magpie](https://github.com/yetone/magpie) 的扩展运行时设计：你可以开发一个**独立的 DSH 同级插件**，通过标准接口向「科大校园工作台」贡献新页签、校务卡片、外部日程/待办源、自定义资讯源、本地日程联动与完整推荐画像，无需修改主仓库或宿主源码。
 
 - **插件市场目录**：[`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（欢迎提 PR 自荐或提交社区插件）
-- **官方示范外部插件**：[`TwinJades/dsh-ustc-notifai`](https://github.com/TwinJades/dsh-ustc-notifai)（从主仓库解耦拆出的第一个完整插件）
+- **独立示范外部插件**：[`Enthusjast/dsh-ustc-notifai`](https://github.com/Enthusjast/dsh-ustc-notifai)（从主仓库解耦拆出的第一个完整插件，已移交 NotifAI 团队维护）
 
 ---
 
@@ -126,5 +126,5 @@ export function apply(ctx) {
 > 在你插件仓库的 GitHub 主页右侧 **About → ⚙️ → Topics** 填入 `dsh-ustc-campus-plugin`（或运行 `gh repo edit <owner/repo> --add-topic dsh-ustc-campus-plugin`），主工作台与插件市场索引脚本才能自动发现并检测到你的插件。
 
 1. **自动发现**：只要将你的 DSH 插件 GitHub 仓库添加 Topic **`dsh-ustc-campus-plugin`**，就会被插件市场仓库的定时索引脚本扫描并在工作台「插件 → GitHub 发现」中展示（标注为未审核）。
-2. **发布建议（推荐附带 `.tgz`）**：发布版本时运行 `npm pack` 并把生成的 `.tgz` 上传到 GitHub Releases。工作台一键安装会优先校验并安装 Release `.tgz`，无需在用户机器上触发构建；若仓库内已提交构建产物（`lib/client.js`），建议在 `package.json` 中使用 `prepack` 而非 `prepare` 脚本，防止从 Git URL 安装时被 DSH `pnpm allowBuilds` 拦截。
-3. **提交到插件市场**：Fork [`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（仓库内置 `AGENTS.md`，Fork 后可直接让 AI 助手一键生成清单并提交符合规范的 PR），按该仓库 `CONTRIBUTING.md` 提交 `community/<id>/manifest.json`（保留你自己的 `README.md`）并发起 PR，由维护者核查后合入「社区自荐 · 未审核」或「作者已审核」分区。
+2. **发布建议（推荐附带 `.tgz` 与防篡改锁定）**：发布版本时运行 `npm pack` 并把生成的 `.tgz` 上传到 GitHub Releases。工作台一键安装会优先校验并安装 Release `.tgz`，无需在用户机器上触发构建；若仓库内已提交构建产物（`lib/client.js`），建议在 `package.json` 中使用 `prepack` 而非 `prepare` 脚本，防止从 Git URL 安装时被 DSH `pnpm allowBuilds` 拦截。对于合入 `verified/` 已审核目录的插件，清单强制锁定 `version`、`tgzUrl` 与 `sha256`（后续发版通过审核版本间 diff PR 升级），防止过审后上游悄悄篡改安装包。
+3. **提交到插件市场**：Fork [`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（仓库内置 `AGENTS.md`，Fork 后可直接让 AI 助手一键生成清单并提交符合规范的 PR），按该仓库 `CONTRIBUTING.md` 提交 `community/<id>/manifest.json`（保留你自己的 `README.md`）并发起 PR，由维护者核查后合入「社区自荐 · 未审核」或「作者已审核」分区。若后续发现存在供应链投毒等严重安全风险，插件将被市场 `blocked.json` 紧急下架并在用户端标红警示。

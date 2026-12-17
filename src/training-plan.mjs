@@ -1,4 +1,4 @@
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 import {
   FOUR_HISTORY_CODES, catalogKind, fourHistoryCandidates, frozenFourHistoryCandidates, readCourseCatalog

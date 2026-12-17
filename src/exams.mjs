@@ -34,7 +34,7 @@
  */
 import { classifyError } from './faults.mjs';
 
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { localMidnight } from './calendar.mjs';
 
 export const EXAM_ORIGIN = 'https://jw.ustc.edu.cn';

@@ -1,15 +1,17 @@
-import { createWriteStream, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CampusInputError } from './faults.mjs';
 
 export const MAIN_PLUGIN_ID = 'dsh-ustc-campus';
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
 const RESERVED_IDS = new Set([
   MAIN_PLUGIN_ID,
   'agenda',
@@ -507,6 +509,98 @@ export async function downloadVerifiedReleaseTgz({ repo, expectedId, targetDir, 
   return null;
 }
 
+async function sha256File(filePath) {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(filePath), hash);
+  return hash.digest('hex').toLowerCase();
+}
+
+/**
+ * Download and verify a manifest-pinned `.tgz` release asset against its audited SHA-256
+ * (and version when provided). Never falls back to unpinned tags or `github:` sources.
+ */
+export async function downloadPinnedReleaseTgz({
+  tgzUrl,
+  expectedSha256,
+  expectedId,
+  expectedVersion = null,
+  targetDir,
+  fetch = globalThis.fetch
+}) {
+  const url = safeAllowedHttps(tgzUrl);
+  if (!url) throw new Error('已审核安装包下载地址不受信任');
+  if (typeof expectedSha256 !== 'string' || !SHA256_RE.test(expectedSha256.trim())) {
+    throw new Error('已审核安装包哈希格式无效');
+  }
+  const normalizedSha = expectedSha256.trim().toLowerCase();
+
+  let ownedTempDir = null;
+  const resolvedDir = targetDir || (ownedTempDir = mkdtempSync(join(tmpdir(), 'campus-pinned-ext-')));
+  mkdirSync(resolvedDir, { recursive: true });
+  const tempFile = join(resolvedDir, `.${expectedId}-${randomUUID()}.tmp.tgz`);
+
+  const downloaded = await fetchAllowedWithRedirects(fetch, url, DOWNLOAD_TIMEOUT_MS);
+  try {
+    let totalBytes = 0;
+    const limiter = new Transform({
+      transform(chunk, _enc, cb) {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_TGZ_BYTES) {
+          cb(new Error('安装包体积超出上限'));
+          return;
+        }
+        cb(null, chunk);
+      }
+    });
+    const sourceStream = typeof downloaded.res.body?.getReader === 'function'
+      ? Readable.fromWeb(downloaded.res.body)
+      : downloaded.res.body;
+    await pipeline(sourceStream, limiter, createWriteStream(tempFile));
+  } catch (error) {
+    try {
+      if (existsSync(tempFile)) unlinkSync(tempFile);
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw error;
+  } finally {
+    downloaded.release();
+  }
+
+  try {
+    const actualSha = await sha256File(tempFile);
+    if (actualSha !== normalizedSha) {
+      throw Object.assign(
+        new Error('安全校验失败：安装包 SHA-256 与插件市场已审核记录不符，上游包可能已被篡改，已中止安装。'),
+        { tamperDetected: true }
+      );
+    }
+    const verified = await inspectExtensionTgz(tempFile, expectedId);
+    if (expectedVersion && verified.version !== expectedVersion) {
+      throw Object.assign(
+        new Error(`安全校验失败：安装包版本（${verified.version || '未知'}）与已审核版本（${expectedVersion}）不符，已中止安装。`),
+        { tamperDetected: true }
+      );
+    }
+    const finalName = `${expectedId}-${verified.version || 'pinned'}.tgz`.replace(/[^A-Za-z0-9._-]/g, '-');
+    const finalPath = join(resolvedDir, finalName);
+    renameSync(tempFile, finalPath);
+    return {
+      localTgzPath: finalPath,
+      version: verified.version,
+      cleanup: ownedTempDir ? () => rmSync(ownedTempDir, { recursive: true, force: true }) : null
+    };
+  } catch (error) {
+    try {
+      if (existsSync(tempFile)) unlinkSync(tempFile);
+    } catch {
+      /* ignore cleanup error */
+    }
+    if (ownedTempDir) rmSync(ownedTempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 function formatInstallDiagnostic(rawText) {
   const cleaned = clean(rawText);
   if (/ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED|allowBuilds/i.test(cleaned)) {
@@ -585,17 +679,23 @@ export function createPluginInstaller({
     const connected = listConnectedPlugins();
     const connectedIds = new Set(connected.map(item => item?.id).filter(Boolean));
     const { byId: catalogById, repoSet: catalogRepoSet } = indexMarketCatalog(marketData);
+    const blockedById = new Map(
+      (Array.isArray(marketData?.blocked) ? marketData.blocked : [])
+        .filter(item => item?.id)
+        .map(item => [item.id, item])
+    );
 
     const bundles = mgr ? await listBundlesSafe(mgr) : [];
     const installed = bundles
-      .filter(bundle => isCampusBundle(bundle, { connectedIds, catalogById, catalogRepoSet }))
+      .filter(bundle => isCampusBundle(bundle, { connectedIds, catalogById, catalogRepoSet }) || blockedById.has(bundle?.name))
       .map(bundle => ({
         id: bundle.name,
         version: typeof bundle.version === 'string' && bundle.version ? bundle.version : null,
         source: typeof bundle.source === 'string' && bundle.source ? bundle.source : null,
         enabled: bundle.enabled !== false,
         removable: bundle.removable !== false,
-        connected: connectedIds.has(bundle.name)
+        connected: connectedIds.has(bundle.name),
+        blockedReason: blockedById.get(bundle.name)?.reason ?? null
       }));
 
     return {
@@ -627,6 +727,11 @@ export function createPluginInstaller({
     }
 
     const marketData = await pluginMarket.load({ force: false });
+    const blockedEntry = (Array.isArray(marketData?.blocked) ? marketData.blocked : [])
+      .find(item => item?.id === data.id);
+    if (blockedEntry) {
+      throw new CampusInputError(`该插件已被插件市场下架禁用：${blockedEntry.reason}`);
+    }
     const { byId } = indexMarketCatalog(marketData);
     const entry = byId.get(data.id);
     if (!entry) {
@@ -648,16 +753,31 @@ export function createPluginInstaller({
       };
     }
 
-    if (!entry.repo || !REPO_RE.test(entry.repo)) {
+    if ((!entry.tgzUrl || !entry.sha256) && (!entry.repo || !REPO_RE.test(entry.repo))) {
       throw new CampusInputError('该插件缺少可安装的 GitHub 仓库地址');
     }
 
     inFlight = { op: 'install', id: entry.id };
+    let pinnedCleanup = null;
     try {
-      let spec = `github:${entry.repo}`;
+      let spec = entry.repo ? `github:${entry.repo}` : null;
       let options = { enabled: true };
 
-      if (dir) {
+      if (entry.tgzUrl && entry.sha256) {
+        const pinned = await downloadPinnedReleaseTgz({
+          tgzUrl: entry.tgzUrl,
+          expectedSha256: entry.sha256,
+          expectedId: entry.id,
+          expectedVersion: entry.version ?? null,
+          targetDir: dir ? join(dir, 'ext-packages') : null,
+          fetch
+        });
+        pinnedCleanup = pinned.cleanup;
+        spec = pinned.localTgzPath;
+        if (pinned.version) {
+          options = { enabled: true, expected: { name: entry.id, version: pinned.version } };
+        }
+      } else if (dir && entry.repo) {
         const downloaded = await downloadVerifiedReleaseTgz({
           repo: entry.repo,
           expectedId: entry.id,
@@ -719,10 +839,11 @@ export function createPluginInstaller({
         state: 'failed',
         id: entry.id,
         restartRequired: false,
-        fallbackCopyUrl: entry.installUrl || entry.repoUrl,
-        message: `安装「${entry.name}」失败：${clean(error?.message || '未知错误')}`
+        fallbackCopyUrl: error?.tamperDetected ? null : (entry.installUrl || entry.repoUrl),
+        message: error?.tamperDetected ? clean(error.message) : `安装「${entry.name}」失败：${clean(error?.message || '未知错误')}`
       };
     } finally {
+      pinnedCleanup?.();
       inFlight = null;
     }
   }
@@ -749,10 +870,16 @@ export function createPluginInstaller({
     const connected = listConnectedPlugins();
     const connectedIds = new Set(connected.map(item => item?.id).filter(Boolean));
     const { byId, repoSet } = indexMarketCatalog(marketData);
+    const blockedIds = new Set(
+      (Array.isArray(marketData?.blocked) ? marketData.blocked : [])
+        .map(item => item?.id)
+        .filter(Boolean)
+    );
 
     const bundles = await listBundlesSafe(mgr);
     const bundle = bundles.find(item => item?.name === data.id);
-    if (!isCampusBundle(bundle ?? { name: data.id }, { connectedIds, catalogById: byId, catalogRepoSet: repoSet })) {
+    if (!blockedIds.has(data.id)
+      && !isCampusBundle(bundle ?? { name: data.id }, { connectedIds, catalogById: byId, catalogRepoSet: repoSet })) {
       throw new CampusInputError('仅允许卸载校园扩展插件，其他 DSH 插件请在宿主侧栏管理');
     }
     if (!bundle) {

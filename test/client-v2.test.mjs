@@ -479,7 +479,10 @@ test('PluginsView supports confirmed direct install and uninstall when canManage
   const code = await bundleClientModule('src/client/PluginsView.jsx');
   const ops = [];
   const snackbars = [];
-  let installed = [{ id: 'demo-comm', version: '0.1.0', enabled: true, removable: true, connected: false }];
+  let installed = [
+    { id: 'demo-comm', version: '0.1.0', enabled: true, removable: true, connected: false },
+    { id: 'blocked-demo', version: '0.2.0', enabled: true, removable: true, connected: false, blockedReason: '安全下架测试' }
+  ];
   let pendingRestart = false;
 
   const fetch = async (_url, init) => {
@@ -496,9 +499,10 @@ test('PluginsView supports confirmed direct install and uninstall when canManage
             builtin: [{ id: 'agenda', name: '日程', summary: '周历', category: '日程', tab: 'agenda', tier: 'builtin' }],
             connected: [],
             installed,
-            verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI 公开通知', summary: '全校通知', tier: 'verified', category: '资讯', repo: 'TwinJades/dsh-ustc-notifai', repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', tab: 'notifai' }],
+            verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI 公开通知', summary: '全校通知', tier: 'verified', category: '资讯', version: '1.0.0-beta.1', sha256: 'a'.repeat(64), repo: 'TwinJades/dsh-ustc-notifai', repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', tab: 'notifai' }],
             community: [{ id: 'demo-comm', name: '社区插件示例', summary: '已安装未启用', tier: 'community', repo: 'example/demo-comm', repoUrl: 'https://github.com/example/demo-comm', installUrl: 'https://github.com/example/demo-comm' }],
             discovered: [],
+            blocked: [{ id: 'blocked-demo', reason: '安全下架测试' }],
             marketUrl: 'https://github.com/TwinJades/dsh-ustc-campus-plugins',
             topic: 'dsh-ustc-campus-plugin'
           }
@@ -525,6 +529,9 @@ test('PluginsView supports confirmed direct install and uninstall when canManage
 
   let rawTree = runner.render(PluginsView, props);
   let tree = expandTree(rawTree);
+  const fullText = runner.textOf(tree);
+  assert.ok(fullText.includes('安全警示：已安装插件「blocked-demo」已被插件市场下架'));
+  assert.ok(fullText.includes('已安全下架 · 建议卸载'));
   // Already-installed plugin appears once (in installed section) and is deduplicated from community section in 'all' view
   assert.equal(runner.find(tree, n => n.type === 'h3' && runner.textOf(n) === '社区插件示例').length, 1);
   // Switching to 'market' filter keeps showing it in its tier section with uninstall action
@@ -544,6 +551,7 @@ test('PluginsView supports confirmed direct install and uninstall when canManage
   const installDialog = runner.find(rawTree, n => n.type?.name === 'MdDialog')[0];
   assert.equal(installDialog.props.open, true);
   assert.equal(installDialog.props.title, '安装「NotifAI 公开通知」');
+  assert.ok(runner.textOf(installDialog.props.children).includes('SHA-256'));
   const confirmInstallBtn = runner.find(installDialog.props.footer, n => n.props?.onClick && runner.textOf(n) === '确认安装')[0];
   assert.ok(confirmInstallBtn);
   await confirmInstallBtn.props.onClick();

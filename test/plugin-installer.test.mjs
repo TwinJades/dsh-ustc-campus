@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 
 import { createPluginInstaller } from '../src/plugin-installer.mjs';
@@ -388,4 +389,83 @@ test('install falls back to releases.atom when GitHub API is rate-limited and su
   assert.match(blockedRes.message, /allowBuilds/);
   assert.match(blockedRes.message, /复制安装地址/);
   assert.equal(blockedRes.fallbackCopyUrl, 'https://github.com/someone/dorm-helper');
+});
+
+test('install verifies SHA-256 pinning, blocks tampered verified packages without fallback, and enforces blocked list', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-ext-pin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const cleanTgz = makeExtensionTgz({ name: 'pinned-ext', version: '1.2.0' });
+  const tamperedTgz = makeExtensionTgz({ name: 'pinned-ext', version: '1.2.0', entryName: 'package/src/pwned.mjs' });
+  const cleanSha = createHash('sha256').update(cleanTgz).digest('hex');
+
+  const bundles = [{ name: 'evil-ext', version: '0.1.0', source: 'github:evil/evil-ext', removable: true }];
+  const specs = [];
+  let payload = cleanTgz;
+  let marketData = {
+    builtin: [],
+    connected: [],
+    verified: [
+      {
+        id: 'pinned-ext',
+        name: '已审核锁定插件',
+        tier: 'verified',
+        version: '1.2.0',
+        repo: 'good/pinned-ext',
+        repoUrl: 'https://github.com/good/pinned-ext',
+        installUrl: 'https://github.com/good/pinned-ext',
+        tgzUrl: 'https://github.com/good/pinned-ext/releases/download/v1.2.0/pinned-ext-1.2.0.tgz',
+        sha256: cleanSha
+      }
+    ],
+    community: [],
+    discovered: [],
+    blocked: [{ id: 'evil-ext', reason: 'Rug pull detected' }]
+  };
+
+  const installer = createPluginInstaller({
+    dir,
+    pluginMarket: { load: async () => marketData },
+    fetch: async (url) => {
+      if (url === marketData.verified[0].tgzUrl) {
+        return { ok: true, status: 200, body: Readable.from([payload]) };
+      }
+      throw new Error(`unexpected fetch URL: ${url}`);
+    },
+    manager: {
+      listBundles: async () => bundles,
+      installBundle: async (spec, options) => {
+        specs.push({ spec, options });
+        return { application: 'applied', version: '1.2.0' };
+      },
+      removeBundle: async (id) => {
+        const idx = bundles.findIndex(b => b.name === id);
+        if (idx !== -1) bundles.splice(idx, 1);
+        return { application: 'applied' };
+      }
+    }
+  });
+
+  // Blocked installed bundle surfaces blockedReason and can still be removed safely
+  const enriched = await installer.enrichMarket(marketData);
+  assert.equal(enriched.installed[0].id, 'evil-ext');
+  assert.equal(enriched.installed[0].blockedReason, 'Rug pull detected');
+  await assert.rejects(() => installer.install({ id: 'evil-ext', confirmed: true }), /下架禁用/);
+  const rmBlocked = await installer.remove({ id: 'evil-ext', confirmed: true });
+  assert.equal(rmBlocked.state, 'removed_hot');
+
+  // Tampered .tgz fails SHA-256 verification and offers NO manual copy-URL fallback
+  payload = tamperedTgz;
+  const tamperedRes = await installer.install({ id: 'pinned-ext', confirmed: true });
+  assert.equal(tamperedRes.ok, false);
+  assert.equal(tamperedRes.fallbackCopyUrl, null);
+  assert.match(tamperedRes.message, /SHA-256/);
+  assert.equal(specs.length, 0);
+
+  // Authentic .tgz matches SHA-256 and installs cleanly
+  payload = cleanTgz;
+  const okRes = await installer.install({ id: 'pinned-ext', confirmed: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.state, 'installed_hot');
+  assert.deepEqual(specs[0].options, { enabled: true, expected: { name: 'pinned-ext', version: '1.2.0' } });
 });

@@ -6,6 +6,14 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.4 — 2026-12-18
+
+- **修复热更新（HMR）触发 `css-what` `AttributeAction.Element` 导入崩溃（#11）**：新增懒加载 HTML 解析门面 [html.mjs](src/html.mjs)，移除 10 个核心模块顶层对 `cheerio` 的静态导入；并在检测到 DSH HMR 清理 CJS 缓存导致的局部循环依赖错误时自动清理并重加载本地解析缓存。
+- **修复重启后仍残留“插件当前不可用”假警报（#11）**：`updater.mjs` 在全新进程/实例启动正常时，会自动清理磁盘上遗留的 `update_unrecovered` 故障记录，不再误报。
+- **插件市场供应链防篡改校验与紧急下架**：
+  - `verified/` 已审核插件支持（并在市场中强制）通过 `version` + `tgzUrl` + `sha256` 锁定已审计安装包；安装器只拉取钉死地址并核对文件 SHA-256，校验不通过立即中止安装且不提供手动兜底，防止过审后上游悄悄替换包内容。
+  - 接入插件市场 `blocked` 黑名单机制：被市场紧急下架的插件会从列表过滤、禁止新安装，并对已安装用户展示红色安全警示、提示立即卸载。
+
 ## v1.0.0-beta.3 — 2026-12-18
 
 - **修复插件一键安装误退回源码及 `allowBuilds` 报错**：当 `api.github.com` 遇到匿名限流或超时失败时，`downloadVerifiedReleaseTgz` 新增基于 `releases.atom` 的免限流回退解析，在仓库已转让或 API 受限的情况下依然能精准命中并校验 Release `.tgz` 安装包；若某插件确未提供 Release `.tgz` 且触发 pnpm 的 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`，弹窗直接给出清晰的中文说明并引导复制仓库地址安装。

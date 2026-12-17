@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
 import { makeFault } from './faults.mjs';
 import { JW_HOST, SCHOOL_ORIGIN, SCHOOL_SOURCE, isLoginPath, officialHost, parseUrl } from './school-url.mjs';

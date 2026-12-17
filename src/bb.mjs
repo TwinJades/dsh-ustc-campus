@@ -2,7 +2,7 @@
 // current form submission; never persist or replay a BB write.
 import { createHash } from 'node:crypto';
 import { makeFault } from './faults.mjs';
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { mapLimited } from './concurrency.mjs';
 import { shanghaiEpoch } from './public-fetch.mjs';
 

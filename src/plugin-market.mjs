@@ -18,6 +18,7 @@ const TAGGED_MAX_AGE_MS = 48 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 export const BUILTIN_PLUGINS = Object.freeze([
   { id: 'agenda', name: '日程与本地待办', summary: '北京时间周历、.ics 导入、本地待办与便笺、综合日程规划。', category: '日程', tab: 'agenda', tier: 'builtin' },
@@ -64,9 +65,31 @@ function normalizeMarketEntry(raw, fallbackTier) {
     installUrl,
     readmeUrl: safeHttps(raw.readmeUrl) ?? `${repoUrl}#readme`,
     stars: Number.isSafeInteger(raw.stars) && raw.stars >= 0 ? raw.stars : null,
+    version: sanitizeText(raw.version, 64) || undefined,
+    tgzUrl: safeHttps(raw.tgzUrl) ?? undefined,
+    sha256: typeof raw.sha256 === 'string' && SHA256_RE.test(raw.sha256.trim()) ? raw.sha256.trim().toLowerCase() : undefined,
     api: sanitizeText(raw.api, 24) || '^1',
     tab: typeof raw.tab === 'string' ? sanitizeText(raw.tab, 48) : null
   };
+}
+
+function normalizeBlockedList(rawBlocked) {
+  if (!Array.isArray(rawBlocked)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawBlocked) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const reason = sanitizeText(item.reason, 240);
+    if (!ID_RE.test(id) || !reason || seen.has(id.toLowerCase())) continue;
+    seen.add(id.toLowerCase());
+    out.push({
+      id,
+      reason,
+      blockedAt: sanitizeText(item.blockedAt, 64) || undefined
+    });
+  }
+  return out;
 }
 
 async function fetchJsonWithTimeout(fetchFn, url) {
@@ -126,7 +149,8 @@ export function createPluginMarket({
     const community = (Array.isArray(raw.community) ? raw.community : [])
       .map(item => normalizeMarketEntry(item, 'community'))
       .filter(Boolean);
-    return { verified, community };
+    const blocked = normalizeBlockedList(raw.blocked);
+    return { verified, community, blocked };
   }
 
   async function fetchTaggedOrSearch({ excludedRepos, excludedIds }) {
@@ -180,7 +204,8 @@ export function createPluginMarket({
   }
 
   function buildResponse(snapshot, { stale = false, warning = null } = {}) {
-    const seenIds = new Set(['dsh-ustc-campus']);
+    const blocked = normalizeBlockedList(snapshot?.blocked);
+    const seenIds = new Set(['dsh-ustc-campus', ...blocked.map(item => item.id.toLowerCase())]);
     const seenRepos = new Set(['twinjades/dsh-ustc-campus', MARKET_REPO.toLowerCase()]);
     const verified = dedupeEntries(snapshot?.verified, seenIds, seenRepos);
     const community = dedupeEntries(snapshot?.community, seenIds, seenRepos);
@@ -191,6 +216,7 @@ export function createPluginMarket({
       verified,
       community,
       discovered,
+      blocked,
       marketUrl: MARKET_URL,
       topic: DISCOVERY_TOPIC,
       fetchedAt: snapshot?.fetchedAt ?? null,
@@ -220,6 +246,9 @@ export function createPluginMarket({
 
     try {
       const reg = await fetchRegistry();
+      for (const item of reg.blocked) {
+        seenIds.add(item.id.toLowerCase());
+      }
       const verified = dedupeEntries(reg.verified, seenIds, seenRepos);
       const community = dedupeEntries(reg.community, seenIds, seenRepos);
       let discovered = [];
@@ -234,6 +263,7 @@ export function createPluginMarket({
         verified,
         community,
         discovered,
+        blocked: reg.blocked,
         fetchedAt: now()
       };
       memoryCache = snapshot;
