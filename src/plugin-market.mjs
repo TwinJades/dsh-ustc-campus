@@ -129,7 +129,7 @@ export function createPluginMarket({
     return { verified, community };
   }
 
-  async function fetchTaggedOrSearch(knownRepos) {
+  async function fetchTaggedOrSearch({ excludedRepos, excludedIds }) {
     for (const url of TAGGED_URLS) {
       try {
         const raw = await fetchJsonWithTimeout(fetch, url);
@@ -137,7 +137,9 @@ export function createPluginMarket({
         if (raw?.version === 1 && Number.isFinite(generated) && now() - generated <= TAGGED_MAX_AGE_MS && Array.isArray(raw.plugins)) {
           return raw.plugins
             .map(item => normalizeMarketEntry({ ...item, tier: 'discover' }, 'discover'))
-            .filter(entry => entry && (!entry.repo || !knownRepos.has(entry.repo.toLowerCase())));
+            .filter(entry => entry
+              && !excludedIds.has(entry.id.toLowerCase())
+              && (!entry.repo || !excludedRepos.has(entry.repo.toLowerCase())));
         }
       } catch {
         /* try next source */
@@ -158,16 +160,37 @@ export function createPluginMarket({
         stars: repo?.stargazers_count,
         tier: 'discover'
       }, 'discover'))
-      .filter(entry => entry && (!entry.repo || !knownRepos.has(entry.repo.toLowerCase())));
+      .filter(entry => entry
+        && !excludedIds.has(entry.id.toLowerCase())
+        && (!entry.repo || !excludedRepos.has(entry.repo.toLowerCase())));
+  }
+
+  function dedupeEntries(entries, seenIds, seenRepos) {
+    const out = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!entry || !entry.id) continue;
+      const lowerId = entry.id.toLowerCase();
+      const lowerRepo = typeof entry.repo === 'string' && entry.repo ? entry.repo.toLowerCase() : null;
+      if (seenIds.has(lowerId) || (lowerRepo && seenRepos.has(lowerRepo))) continue;
+      seenIds.add(lowerId);
+      if (lowerRepo) seenRepos.add(lowerRepo);
+      out.push(entry);
+    }
+    return out;
   }
 
   function buildResponse(snapshot, { stale = false, warning = null } = {}) {
+    const seenIds = new Set(['dsh-ustc-campus']);
+    const seenRepos = new Set(['twinjades/dsh-ustc-campus', MARKET_REPO.toLowerCase()]);
+    const verified = dedupeEntries(snapshot?.verified, seenIds, seenRepos);
+    const community = dedupeEntries(snapshot?.community, seenIds, seenRepos);
+    const discovered = dedupeEntries(snapshot?.discovered, seenIds, seenRepos);
     return {
       builtin: BUILTIN_PLUGINS,
       connected: listConnectedPlugins(),
-      verified: snapshot?.verified ?? [],
-      community: snapshot?.community ?? [],
-      discovered: snapshot?.discovered ?? [],
+      verified,
+      community,
+      discovered,
       marketUrl: MARKET_URL,
       topic: DISCOVERY_TOPIC,
       fetchedAt: snapshot?.fetchedAt ?? null,
@@ -189,26 +212,27 @@ export function createPluginMarket({
       }
     }
 
-    const excludedRepos = new Set([
+    const seenIds = new Set(['dsh-ustc-campus']);
+    const seenRepos = new Set([
       'twinjades/dsh-ustc-campus',
       MARKET_REPO.toLowerCase()
     ]);
 
     try {
       const reg = await fetchRegistry();
-      for (const item of [...reg.verified, ...reg.community]) {
-        if (item.repo) excludedRepos.add(item.repo.toLowerCase());
-      }
+      const verified = dedupeEntries(reg.verified, seenIds, seenRepos);
+      const community = dedupeEntries(reg.community, seenIds, seenRepos);
       let discovered = [];
       let warning = null;
       try {
-        discovered = await fetchTaggedOrSearch(excludedRepos);
+        const rawDiscovered = await fetchTaggedOrSearch({ excludedRepos: seenRepos, excludedIds: seenIds });
+        discovered = dedupeEntries(rawDiscovered, seenIds, seenRepos);
       } catch {
         warning = 'GitHub 主题发现暂时不可用，已展示市场目录。';
       }
       const snapshot = {
-        verified: reg.verified,
-        community: reg.community,
+        verified,
+        community,
         discovered,
         fetchedAt: now()
       };

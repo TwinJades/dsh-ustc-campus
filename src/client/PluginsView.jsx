@@ -292,9 +292,20 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
   }, [keyword]);
 
   const installedFiltered = useMemo(() => installedList.filter(matchesQuery), [installedList, matchesQuery]);
-  const verifiedItems = useMemo(() => (market?.verified ?? []).filter(matchesQuery), [market?.verified, matchesQuery]);
-  const communityItems = useMemo(() => (market?.community ?? []).filter(matchesQuery), [market?.community, matchesQuery]);
-  const discoveredItems = useMemo(() => (market?.discovered ?? []).filter(matchesQuery), [market?.discovered, matchesQuery]);
+  const installedOrConnectedIds = useMemo(() => new Set(installedList.map(item => item.id)), [installedList]);
+  const hideInstalledInAll = filter === 'all';
+  const verifiedItems = useMemo(
+    () => (market?.verified ?? []).filter(item => matchesQuery(item) && (!hideInstalledInAll || !installedOrConnectedIds.has(item.id))),
+    [market?.verified, matchesQuery, hideInstalledInAll, installedOrConnectedIds]
+  );
+  const communityItems = useMemo(
+    () => (market?.community ?? []).filter(item => matchesQuery(item) && (!hideInstalledInAll || !installedOrConnectedIds.has(item.id))),
+    [market?.community, matchesQuery, hideInstalledInAll, installedOrConnectedIds]
+  );
+  const discoveredItems = useMemo(
+    () => (market?.discovered ?? []).filter(item => matchesQuery(item) && (!hideInstalledInAll || !installedOrConnectedIds.has(item.id))),
+    [market?.discovered, matchesQuery, hideInstalledInAll, installedOrConnectedIds]
+  );
   const builtinItems = useMemo(() => (market?.builtin ?? []).filter(matchesQuery), [market?.builtin, matchesQuery]);
 
   const showInstalled = filter === 'all' || filter === 'connected';

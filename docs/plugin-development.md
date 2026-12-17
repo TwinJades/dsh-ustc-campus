@@ -126,4 +126,5 @@ export function apply(ctx) {
 > 在你插件仓库的 GitHub 主页右侧 **About → ⚙️ → Topics** 填入 `dsh-ustc-campus-plugin`（或运行 `gh repo edit <owner/repo> --add-topic dsh-ustc-campus-plugin`），主工作台与插件市场索引脚本才能自动发现并检测到你的插件。
 
 1. **自动发现**：只要将你的 DSH 插件 GitHub 仓库添加 Topic **`dsh-ustc-campus-plugin`**，就会被插件市场仓库的定时索引脚本扫描并在工作台「插件 → GitHub 发现」中展示（标注为未审核）。
-2. **提交到插件市场**：Fork [`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（仓库内置 `AGENTS.md`，Fork 后可直接让 AI 助手一键生成清单并提交符合规范的 PR），按该仓库 `CONTRIBUTING.md` 提交 `community/<id>/manifest.json`（保留你自己的 `README.md`）并发起 PR，由维护者核查后合入「社区自荐 · 未审核」或「作者已审核」分区。
+2. **发布建议（推荐附带 `.tgz`）**：发布版本时运行 `npm pack` 并把生成的 `.tgz` 上传到 GitHub Releases。工作台一键安装会优先校验并安装 Release `.tgz`，无需在用户机器上触发构建；若仓库内已提交构建产物（`lib/client.js`），建议在 `package.json` 中使用 `prepack` 而非 `prepare` 脚本，防止从 Git URL 安装时被 DSH `pnpm allowBuilds` 拦截。
+3. **提交到插件市场**：Fork [`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（仓库内置 `AGENTS.md`，Fork 后可直接让 AI 助手一键生成清单并提交符合规范的 PR），按该仓库 `CONTRIBUTING.md` 提交 `community/<id>/manifest.json`（保留你自己的 `README.md`）并发起 PR，由维护者核查后合入「社区自荐 · 未审核」或「作者已审核」分区。

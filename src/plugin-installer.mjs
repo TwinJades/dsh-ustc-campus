@@ -29,7 +29,7 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'objects.githubusercontent.com'
 ]);
 
-const API_TIMEOUT_MS = 8_000;
+const API_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 45_000;
 const MAX_TGZ_BYTES = 20 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
@@ -320,12 +320,34 @@ async function fetchJsonWithTimeout(fetchFn, url, timeoutMs = API_TIMEOUT_MS) {
   }
 }
 
+async function fetchTextWithTimeout(fetchFn, url, accept = 'application/atom+xml, application/xml, text/xml', timeoutMs = API_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetchFn(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: accept,
+        'User-Agent': 'dsh-ustc-campus'
+      }
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchAllowedWithRedirects(fetchFn, initialUrl, timeoutMs) {
   let url = safeAllowedHttps(initialUrl);
   if (!url) throw new Error('安装包下载地址不受信任');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
+  const release = () => clearTimeout(timer);
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const res = await fetchFn(url, {
@@ -343,12 +365,17 @@ async function fetchAllowedWithRedirects(fetchFn, initialUrl, timeoutMs) {
         if (!url) throw new Error('下载重定向指向不受信任的地址');
         continue;
       }
-      if (!res.ok || !res.body) throw new Error(`下载安装包失败（HTTP ${res.status}）`);
-      return res;
+      if (!res.ok || !res.body) {
+        const err = new Error(`下载安装包失败（HTTP ${res.status}）`);
+        err.httpStatus = res.status;
+        throw err;
+      }
+      return { res, release };
     }
     throw new Error('下载重定向次数过多');
-  } finally {
-    clearTimeout(timer);
+  } catch (error) {
+    release();
+    throw error;
   }
 }
 
@@ -366,7 +393,8 @@ function pickReleaseTgzAsset(releases) {
         if (url) {
           return {
             tag: clean(rel.tag_name || 'release').replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48) || 'release',
-            url
+            url,
+            fromAtom: false
           };
         }
       }
@@ -375,51 +403,120 @@ function pickReleaseTgzAsset(releases) {
   return null;
 }
 
+const ATOM_TAG_LINK_RE = /<link[^>]+href=["'](https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/releases\/tag\/([^"/?#<]+))["']/gi;
+
+async function resolveReleaseTgzCandidatesViaAtom({ repo, expectedId, fetch }) {
+  const xml = await fetchTextWithTimeout(fetch, `https://github.com/${repo}/releases.atom`);
+  if (!xml) return [];
+  const seenTags = new Set();
+  const stable = [];
+  const prerelease = [];
+  for (const match of xml.matchAll(ATOM_TAG_LINK_RE)) {
+    const resolvedRepo = match[2];
+    let tag;
+    try {
+      tag = decodeURIComponent(match[3]).trim();
+    } catch {
+      tag = match[3].trim();
+    }
+    if (!REPO_RE.test(resolvedRepo) || !tag || tag.length > 64 || seenTags.has(tag)) continue;
+    seenTags.add(tag);
+    const assetName = `${expectedId}-${tag.replace(/^v/, '')}.tgz`;
+    const url = safeAllowedHttps(
+      `https://github.com/${resolvedRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`
+    );
+    if (!url) continue;
+    const candidate = {
+      tag: clean(tag).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48) || 'release',
+      url,
+      fromAtom: true
+    };
+    if (/-[0-9A-Za-z-]+/.test(tag)) prerelease.push(candidate);
+    else stable.push(candidate);
+  }
+  return [...stable, ...prerelease].slice(0, 5);
+}
+
 /**
  * Try downloading and verifying the `.tgz` asset from a GitHub repository's releases.
- * Returns `null` cleanly if no release asset exists or GitHub Releases API cannot be queried,
- * allowing callers to fall back to installing from `github:<owner>/<repo>`.
+ * Falls back from GitHub Releases API to `releases.atom` (no API rate limit and follows repository transfers).
+ * Returns `null` cleanly if no release `.tgz` exists, allowing callers to fall back to `github:<owner>/<repo>`.
  */
 export async function downloadVerifiedReleaseTgz({ repo, expectedId, targetDir, fetch = globalThis.fetch }) {
   if (!targetDir || !REPO_RE.test(repo ?? '')) return null;
   const releases = await fetchJsonWithTimeout(fetch, `https://api.github.com/repos/${repo}/releases?per_page=5`);
-  const asset = pickReleaseTgzAsset(releases);
-  if (!asset) return null;
+  const apiAsset = pickReleaseTgzAsset(releases);
+  const candidates = apiAsset
+    ? [apiAsset]
+    : await resolveReleaseTgzCandidatesViaAtom({ repo, expectedId, fetch });
+  if (candidates.length === 0) return null;
 
   mkdirSync(targetDir, { recursive: true });
-  const tempFile = join(targetDir, `.${expectedId}-${randomUUID()}.tmp.tgz`);
-  try {
-    const res = await fetchAllowedWithRedirects(fetch, asset.url, DOWNLOAD_TIMEOUT_MS);
-    let totalBytes = 0;
-    const limiter = new Transform({
-      transform(chunk, _enc, cb) {
-        totalBytes += chunk.length;
-        if (totalBytes > MAX_TGZ_BYTES) {
-          cb(new Error('安装包体积超出上限'));
-          return;
-        }
-        cb(null, chunk);
-      }
-    });
-    const sourceStream = typeof res.body?.getReader === 'function' ? Readable.fromWeb(res.body) : res.body;
-    await pipeline(sourceStream, limiter, createWriteStream(tempFile));
-    const verified = await inspectExtensionTgz(tempFile, expectedId);
-    const finalName = `${expectedId}-${verified.version || asset.tag}.tgz`.replace(/[^A-Za-z0-9._-]/g, '-');
-    const finalPath = join(targetDir, finalName);
-    renameSync(tempFile, finalPath);
-    return { localTgzPath: finalPath, version: verified.version };
-  } catch (error) {
+  for (const candidate of candidates) {
+    const tempFile = join(targetDir, `.${expectedId}-${randomUUID()}.tmp.tgz`);
+    let downloaded;
     try {
-      if (existsSync(tempFile)) unlinkSync(tempFile);
-    } catch {
-      /* ignore cleanup error */
+      downloaded = await fetchAllowedWithRedirects(fetch, candidate.url, DOWNLOAD_TIMEOUT_MS);
+    } catch (error) {
+      if (candidate.fromAtom && error?.httpStatus === 404) continue;
+      throw error;
     }
-    throw error;
+
+    try {
+      let totalBytes = 0;
+      const limiter = new Transform({
+        transform(chunk, _enc, cb) {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_TGZ_BYTES) {
+            cb(new Error('安装包体积超出上限'));
+            return;
+          }
+          cb(null, chunk);
+        }
+      });
+      const sourceStream = typeof downloaded.res.body?.getReader === 'function'
+        ? Readable.fromWeb(downloaded.res.body)
+        : downloaded.res.body;
+      await pipeline(sourceStream, limiter, createWriteStream(tempFile));
+    } catch (error) {
+      try {
+        if (existsSync(tempFile)) unlinkSync(tempFile);
+      } catch {
+        /* ignore cleanup error */
+      }
+      throw error;
+    } finally {
+      downloaded.release();
+    }
+
+    try {
+      const verified = await inspectExtensionTgz(tempFile, expectedId);
+      const finalName = `${expectedId}-${verified.version || candidate.tag}.tgz`.replace(/[^A-Za-z0-9._-]/g, '-');
+      const finalPath = join(targetDir, finalName);
+      renameSync(tempFile, finalPath);
+      return { localTgzPath: finalPath, version: verified.version };
+    } catch (error) {
+      try {
+        if (existsSync(tempFile)) unlinkSync(tempFile);
+      } catch {
+        /* ignore cleanup error */
+      }
+      throw error;
+    }
   }
+  return null;
+}
+
+function formatInstallDiagnostic(rawText) {
+  const cleaned = clean(rawText);
+  if (/ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED|allowBuilds/i.test(cleaned)) {
+    return '该插件未提供预构建 Release 安装包（.tgz），且从 Git 源码安装需要运行构建脚本，被 pnpm 安全策略（allowBuilds）拦截。请点击下方「复制安装地址」到 DSH 侧栏「插件 → 添加插件」中授权构建脚本后安装，或等待作者发布 Release .tgz 包。';
+  }
+  return cleaned || '未知错误';
 }
 
 function diagnosticOf(result) {
-  return clean(result?.error?.diagnostic ?? result?.error?.code ?? result?.packageResult?.output ?? '未知错误');
+  return formatInstallDiagnostic(result?.error?.diagnostic ?? result?.error?.code ?? result?.packageResult?.output ?? '未知错误');
 }
 
 function indexMarketCatalog(marketData) {

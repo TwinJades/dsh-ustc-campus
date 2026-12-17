@@ -525,6 +525,17 @@ test('PluginsView supports confirmed direct install and uninstall when canManage
 
   let rawTree = runner.render(PluginsView, props);
   let tree = expandTree(rawTree);
+  // Already-installed plugin appears once (in installed section) and is deduplicated from community section in 'all' view
+  assert.equal(runner.find(tree, n => n.type === 'h3' && runner.textOf(n) === '社区插件示例').length, 1);
+  // Switching to 'market' filter keeps showing it in its tier section with uninstall action
+  const marketFilterBtn = runner.find(tree, n => n.props?.onClick && runner.textOf(n) === '插件市场')[0];
+  marketFilterBtn.props.onClick();
+  let marketTree = expandTree(runner.render(PluginsView, props));
+  assert.equal(runner.find(marketTree, n => n.type === 'h3' && runner.textOf(n) === '社区插件示例').length, 1);
+  assert.ok(runner.find(marketTree, n => n.props?.onClick && runner.textOf(n) === '卸载').length >= 1);
+  const allFilterBtn = runner.find(marketTree, n => n.props?.onClick && runner.textOf(n) === '全部')[0];
+  allFilterBtn.props.onClick();
+  tree = expandTree(runner.render(PluginsView, props));
   const installBtn = runner.find(tree, n => n.props?.onClick && runner.textOf(n) === '安装')[0];
   assert.ok(installBtn);
   installBtn.props.onClick();

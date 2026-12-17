@@ -6,6 +6,11 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.3 — 2026-12-18
+
+- **修复插件一键安装误退回源码及 `allowBuilds` 报错**：当 `api.github.com` 遇到匿名限流或超时失败时，`downloadVerifiedReleaseTgz` 新增基于 `releases.atom` 的免限流回退解析，在仓库已转让或 API 受限的情况下依然能精准命中并校验 Release `.tgz` 安装包；若某插件确未提供 Release `.tgz` 且触发 pnpm 的 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`，弹窗直接给出清晰的中文说明并引导复制仓库地址安装。
+- **插件重复来源全链路去重**：服务端市场严格按 `verified > community > discovered` 对插件 `id` 与 `repo` 双键去重（避免仓库更名/转让后同时在「GitHub 发现」重复出现，也清理重复的 `tagged.json` 项）；前端「全部」视图中已安装的插件只保留在顶部「已安装的扩展插件」分组，不再在下方市场列表中重复渲染。
+
 ## v1.0.0-beta.2 — 2026-12-17
 
 - **「插件」页直接一键安装与安全卸载**：通过 DSH 宿主 `pluginManager` 服务，支持在工作台「插件」页识别当前 DSH 配置已安装的校园扩展插件，并提供带明确二次确认（未审核社区插件附带风险提示）的**一键安装**与**安全卸载**能力，以及需要重启时的顶栏提醒。

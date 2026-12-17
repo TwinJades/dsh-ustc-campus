@@ -317,3 +317,75 @@ test('remove protects non-campus/unremovable bundles and removes campus bundles 
   assert.equal(missingRes.ok, true);
   assert.equal(missingRes.state, 'not_installed');
 });
+
+test('install falls back to releases.atom when GitHub API is rate-limited and surfaces allowBuilds guidance', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-ext-atom-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validBytes = makeExtensionTgz({ name: 'dsh-ustc-notifai', version: '1.0.0-beta.1' });
+  const specs = [];
+  const fetchMock = async (url) => {
+    if (url.includes('api.github.com/repos/')) {
+      return { ok: false, status: 403, statusText: 'rate limit exceeded' };
+    }
+    if (url === 'https://github.com/TwinJades/dsh-ustc-notifai/releases.atom') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/Enthusjast/dsh-ustc-notifai/releases/tag/v1.0.0-beta.1"/>
+    <title>v1.0.0-beta.1</title>
+  </entry>
+</feed>`
+      };
+    }
+    if (url === 'https://github.com/Enthusjast/dsh-ustc-notifai/releases/download/v1.0.0-beta.1/dsh-ustc-notifai-1.0.0-beta.1.tgz') {
+      return { ok: true, status: 200, body: Readable.from([validBytes]) };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const atomInstaller = createPluginInstaller({
+    dir,
+    pluginMarket: mockMarket(),
+    fetch: fetchMock,
+    manager: {
+      listBundles: async () => [],
+      installBundle: async (spec, options) => {
+        specs.push({ spec, options });
+        return { application: 'applied', version: '1.0.0-beta.1' };
+      },
+      removeBundle: async () => ({ application: 'applied' })
+    }
+  });
+
+  const atomRes = await atomInstaller.install({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(atomRes.ok, true);
+  assert.equal(atomRes.state, 'installed_hot');
+  assert.equal(specs.length, 1);
+  assert.match(specs[0].spec, /dsh-ustc-notifai-1\.0\.0-beta\.1\.tgz$/);
+  assert.deepEqual(specs[0].options, { enabled: true, expected: { name: 'dsh-ustc-notifai', version: '1.0.0-beta.1' } });
+
+  const allowBuildsInstaller = createPluginInstaller({
+    dir,
+    pluginMarket: mockMarket(),
+    fetch: async () => ({ ok: false, status: 404 }),
+    manager: {
+      listBundles: async () => [],
+      installBundle: async () => ({
+        application: 'failed',
+        error: { diagnostic: 'ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED: not in allowBuilds allowlist' }
+      }),
+      removeBundle: async () => ({ application: 'applied' })
+    }
+  });
+
+  const blockedRes = await allowBuildsInstaller.install({ id: 'dorm-helper', confirmed: true });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.state, 'failed');
+  assert.match(blockedRes.message, /allowBuilds/);
+  assert.match(blockedRes.message, /复制安装地址/);
+  assert.equal(blockedRes.fallbackCopyUrl, 'https://github.com/someone/dorm-helper');
+});
