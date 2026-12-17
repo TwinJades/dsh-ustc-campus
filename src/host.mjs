@@ -26,7 +26,9 @@ import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
 import { createTrainingPlan } from './training-plan.mjs';
 import { createPlanner } from './planning.mjs';
-import { createNotifAi } from './notifai.mjs';
+import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
+import { createExtensionHost } from './ext-host.mjs';
+import { createPluginMarket } from './plugin-market.mjs';
 import { createUpdater, readPackageInfo } from './updater.mjs';
 import { CampusInputError, classifyError, makeFault } from './faults.mjs';
 
@@ -96,12 +98,17 @@ export function apply(ctx, config) {
       finally {
         profile.clear();
         personal.invalidate();
+        extHost._notifyInvalidated();
       }
     }
   });
   const { read: readForAccount, refreshOnVerified } = account;
   const school = createSchool({ dir, observeCheck, vault: createSchoolVault(dir),
-    invalidateAccountData: account.invalidate, onAccountVerified: setAccountOwner });
+    invalidateAccountData: account.invalidate,
+    onAccountVerified: (ownerKey) => {
+      setAccountOwner(ownerKey);
+      if (ownerKey) extHost._notifyVerified();
+    } });
   // Session counters are local to this Host. Never expose the school owner key.
   const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
@@ -112,23 +119,28 @@ export function apply(ctx, config) {
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolRequest});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
+  const extRuntime = createExtensionRuntime();
+  let extHost;
   const personal = createAccountData({ dir, observeCheck, school, youth, bb, libraryBooking, hsLibrary,
     currentEpoch: account.currentEpoch,
+    externalAgendaSources: () => extHost?.agendaSources.list() ?? [],
     onYouthRegistrations: campus.syncYouthRegistrationSnapshot,
     createExams: cache => createExams({ observeCheck, currentEpoch: account.currentEpoch, withSchoolContext: school.withSchoolRequest, cache }) });
   const { exams } = personal;
-  const notifai = createNotifAi({ dir, recommender: campus.recommender,
-    recommendationContext: () => campus.recommendationContext(personal.courseTitles(), reconcileIdentity()),
-    localRevision: campus.localRevision,
-    mutateItem: campus.mutateItem,
-    findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
+  const pluginMarket = createPluginMarket({ dir, listConnectedPlugins: () => extRuntime.listPlugins() });
+  const updater = config?.selfUpdate === false ? null : createUpdater({
+    ctx,
+    dir,
+    beforeReplace: () => {
+      extHost?._notifyBeforeReplace();
+      return school.prepareReplacement();
+    }
   });
-  const updater = config?.selfUpdate === false ? null : createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
   const localOps = new Map([
     ['onboarding-get', onboarding.get], ['onboarding-set', onboarding.set],
     ['feedback-preferences', feedback.preferences], ['feedback-set', feedback.setPreference],
-    ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
-    ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
+    ['ext-plugins', () => ({ apiVersion: CAMPUS_API_VERSION, plugins: extRuntime.listPlugins() })],
+    ['plugin-market', (data) => pluginMarket.load({ force: data?.force === true })],
     ['plugin-info', updater?.desktopInfo ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
   ]);
   if (updater) {
@@ -159,8 +171,26 @@ export function apply(ctx, config) {
   const transit = createCampusTransit({ dir });
   const booking = createLibraryApprovals({ libraryBooking, account,
     refresh: date => personal.refreshReservations('west', date) });
-  const profile = createFeedProfile({ campus, school, personal, transit, trainingPlan, account, sourceLabels: notifai.sourceLabels });
+  const profile = createFeedProfile({
+    campus, school, personal, transit, trainingPlan, account,
+    sourceLabels: () => extHost?.profile.allSourceLabels() ?? {},
+    externalFeedSources: () => extHost?.feedSources.list() ?? []
+  });
   const { reconcileIdentity, refreshIdentity, readFeedProfile, recordFeedFeedback, queryFeed, refreshFeed } = profile;
+  extHost = createExtensionHost({
+    runtime: extRuntime,
+    campus,
+    profile,
+    personal,
+    school,
+    account,
+    grades,
+    exams,
+    trainingPlan,
+    youth,
+    bb,
+    transit
+  });
 
   function verifiedYouth(result) {
     const accountKey = school.feedAccountKey();
@@ -333,7 +363,7 @@ export function apply(ctx, config) {
     feedProfile: readFeedProfile,
     refresh: refreshFeed
   });
-  ctx.provide('ustcNotifAi', { list: notifai.list, sync: notifai.sync, status: notifai.status, detail: notifai.detail, cachedDetail: notifai.cachedDetail });
+  ctx.provide('ustcCampusExt', extHost);
   const { withSchoolPage, withSchoolRequest, ...publicSchool } = school;
   ctx.provide('ustcSchool', { ...publicSchool, async agenda(data) {
     campus.validateAgendaRange(data?.from, data?.through);
@@ -369,9 +399,9 @@ export function apply(ctx, config) {
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => {
+    extHost.close();
     account.close();
     const feedbackClosed = feedback.close();
-    notifai.close();
     personal.close();
     campus.close();
     await Promise.all([school.close(), feedbackClosed]);

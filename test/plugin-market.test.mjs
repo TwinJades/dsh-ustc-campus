@@ -1,0 +1,105 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { BUILTIN_PLUGINS, createPluginMarket } from '../src/plugin-market.mjs';
+
+test('plugin market loads registry, deduplicates GitHub topic discovery, and falls back to disk cache when offline', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-market-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let mode = 'tagged';
+  let currentNow = 1_767_000_000_000;
+  const fetchMock = async (url) => {
+    if (mode === 'offline') throw new Error('ENETUNREACH');
+    if (url.endsWith('/registry.json')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          verified: [{
+            id: 'dsh-ustc-notifai',
+            name: 'NotifAI 公开通知',
+            summary: '全校公开通知',
+            repo: 'TwinJades/dsh-ustc-notifai',
+            tier: 'verified'
+          }],
+          community: [{
+            id: 'dorm-helper',
+            name: '宿舍助手',
+            summary: '社区插件',
+            repo: 'someone/dorm-helper',
+            tier: 'community'
+          }]
+        })
+      };
+    }
+    if (url.endsWith('/tagged.json')) {
+      if (mode === 'search') return { ok: false, status: 404 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          generated: new Date(currentNow - 60_000).toISOString(),
+          plugins: [
+            { repo: 'TwinJades/dsh-ustc-notifai', name: 'NotifAI', summary: 'duplicate should drop' },
+            { repo: 'TwinJades/dsh-ustc-campus', name: 'Main repo', summary: 'main repo should drop' },
+            { repo: 'ustc/topic-plugin', name: 'Topic Plugin', summary: 'From tagged.json', stars: 9 }
+          ]
+        })
+      };
+    }
+    if (url.includes('api.github.com/search/repositories')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            {
+              name: 'search-plugin',
+              full_name: 'ustc/search-plugin',
+              html_url: 'https://github.com/ustc/search-plugin',
+              description: 'Discovered via GitHub Search',
+              stargazers_count: 5,
+              owner: { login: 'ustc' }
+            }
+          ]
+        })
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const market = createPluginMarket({
+    dir,
+    fetch: fetchMock,
+    now: () => currentNow,
+    listConnectedPlugins: () => [{ id: 'dsh-ustc-notifai', name: 'NotifAI', status: 'active' }]
+  });
+
+  const first = await market.load();
+  assert.equal(first.stale, false);
+  assert.equal(first.builtin.length, BUILTIN_PLUGINS.length);
+  assert.equal(first.connected.length, 1);
+  assert.equal(first.verified.length, 1);
+  assert.equal(first.community.length, 1);
+  assert.deepEqual(first.discovered.map(d => d.repo), ['ustc/topic-plugin']);
+
+  // Fallback to GitHub search when tagged.json fails
+  mode = 'search';
+  const searched = await market.load({ force: true });
+  assert.deepEqual(searched.discovered.map(d => d.repo), ['ustc/search-plugin']);
+  assert.equal(searched.discovered[0].stars, 5);
+
+  // Offline fallback returns persisted snapshot without throwing
+  mode = 'offline';
+  currentNow += 20 * 60_000;
+  const offline = await market.load({ force: true });
+  assert.equal(offline.stale, true);
+  assert.ok(offline.warning);
+  assert.equal(offline.verified.length, 1);
+});

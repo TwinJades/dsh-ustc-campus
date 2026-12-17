@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   addDaysIso,
   campusApi,
@@ -8,6 +8,7 @@ import {
   shCurrentMinutes,
   shIsoDate
 } from './api.mjs';
+import { getCampusUiRegistry, PluginErrorBoundary } from './ext-ui.mjs';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import {
   BusIcon,
@@ -61,9 +62,13 @@ function formatCountdown(diffMin) {
   return m ? `${h} 小时 ${m} 分钟后` : `${h} 小时后`;
 }
 
-export function ServicesView({ active, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus }) {
+export function ServicesView({ active, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus, kit, campus }) {
   const [gradesOpen, setGradesOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
+  const registry = useMemo(() => getCampusUiRegistry(), []);
+  const uiSnapshot = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+  const mainCards = useMemo(() => uiSnapshot.serviceCards.filter(c => c.area !== 'aside'), [uiSnapshot.serviceCards]);
+  const asideCards = useMemo(() => uiSnapshot.serviceCards.filter(c => c.area === 'aside'), [uiSnapshot.serviceCards]);
 
   return (
     <div className="uc-page-container">
@@ -75,6 +80,19 @@ export function ServicesView({ active, accountVersion, recoveryVersion, schoolSt
               onOpenGrades={() => setGradesOpen(true)}
               onOpenPlan={() => setPlanOpen(true)}
             />
+            {mainCards.map(card => (
+              <PluginErrorBoundary key={card.id} pluginName={card.title}>
+                <card.Component
+                  active={active}
+                  accountVersion={accountVersion}
+                  recoveryVersion={recoveryVersion}
+                  schoolStatus={schoolStatus}
+                  onOpenSchoolDialog={onOpenSchoolDialog}
+                  kit={kit}
+                  campus={campus}
+                />
+              </PluginErrorBoundary>
+            ))}
           </div>
           <div className="uc-services-aside">
             <ExamsSection
@@ -86,9 +104,22 @@ export function ServicesView({ active, accountVersion, recoveryVersion, schoolSt
               onOpenSchoolDialog={onOpenSchoolDialog}
               onReportFault={onReportFault}
             />
+            {asideCards.map(card => (
+              <PluginErrorBoundary key={card.id} pluginName={card.title}>
+                <card.Component
+                  active={active}
+                  accountVersion={accountVersion}
+                  recoveryVersion={recoveryVersion}
+                  schoolStatus={schoolStatus}
+                  onOpenSchoolDialog={onOpenSchoolDialog}
+                  kit={kit}
+                  campus={campus}
+                />
+              </PluginErrorBoundary>
+            ))}
           </div>
           <div className="uc-services-links">
-            <ExternalLinksSection />
+            <ExternalLinksSection extraLinks={uiSnapshot.quickLinks} />
           </div>
         </div>
       </div>
@@ -744,11 +775,11 @@ function ExamsSection({ active, accountVersion, recoveryVersion, schoolStatus, o
   );
 }
 
-function QuickLinkContent({ title, mark }) {
+function QuickLinkContent({ title, mark, icon: Icon }) {
   return (
     <>
       <span className="uc-quick-mark">
-        {mark ? <img width="40" height="40" src={mark} alt="" /> : <CampusCapIcon size={32} />}
+        {mark ? <img width="40" height="40" src={mark} alt="" /> : Icon ? <Icon size={32} /> : <CampusCapIcon size={32} />}
       </span>
       <span>{title}</span>
     </>
@@ -773,22 +804,23 @@ function PersonalAcademicsSection({ onOpenGrades, onOpenPlan }) {
   );
 }
 
-function ExternalLinksSection() {
+function ExternalLinksSection({ extraLinks = [] }) {
+  const allLinks = useMemo(() => [...QUICK_LINKS, ...extraLinks], [extraLinks]);
   return (
     <section className="uc-surface-card" aria-label="常用网站直达">
       <div className="uc-section-head">
         <h2 className="uc-section-title">常用网站直达</h2>
       </div>
       <div className="uc-quick-links">
-        {QUICK_LINKS.map((item) => (
+        {allLinks.map((item) => (
           <a
-            key={item.url}
+            key={item.id ?? item.url}
             href={item.url}
             target="_blank"
             rel="noopener noreferrer"
             className="uc-quick-link-card"
           >
-            <QuickLinkContent title={item.title} mark={item.mark} />
+            <QuickLinkContent title={item.title} mark={item.mark} icon={item.icon} />
           </a>
         ))}
       </div>

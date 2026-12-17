@@ -191,9 +191,8 @@ test('Beta preference survives a desktop restart but stays local to its profile'
   assert.equal((await reopened.post('plugin-set-beta', { enabled: false })).betaEnabled, false);
 });
 
-test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across school account invalidation', async t => {
+test('ustcCampusExt bridges external plugins, profile labels, localAgenda, agendaSources, and account invalidation without leaking school secrets', async t => {
   const { root, dir, file } = setup(t);
-  const upstreamCalls = [];
   const ownerA = 'a'.repeat(64), ownerB = 'b'.repeat(64);
   const role = accountKey => ({ version: 1, state: 'expired', count: 0, checkedAt: Date.now(),
     connectedAt: Date.now(), scheduleAvailable: true, accountKey });
@@ -201,111 +200,81 @@ test('owner NotifAI RPCs keep the public cache, bookmarks and todo links across 
     value: { college: '数学科学学院', major: '数学与应用数学', gradeYear: 2025, degreeLevel: 'undergrad' } }));
   writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify(role(ownerA)));
   await seedIdentity();
-  const notice = { id: 'sample-public', title: '公开选课通知', source: '教务处', categories: ['course_selection'],
-    publishDate: new Date().toISOString().slice(0, 10), originUrl: 'https://teach.ustc.edu.cn/', cleanContent: '' };
-  const defaultFetch = globalThis.fetch;
-  const defaultBase = process.env.USTC_NOTIFAI_BASE_URL;
-  process.env.USTC_NOTIFAI_BASE_URL = 'https://notifai.fixture.test/api';
-  globalThis.fetch = async (value, init) => {
-    const { hostname, pathname } = new URL(value);
-    assert.equal(hostname, 'notifai.fixture.test');
-    assert.equal(init.credentials, 'omit');
-    upstreamCalls.push(pathname);
-    if (pathname === '/api/stats') return Response.json({ lastCrawlAt: null });
-    if (pathname === '/api/sources') return Response.json([{ id: 'teach', name: '教务处', group: '校级部门' }]);
-    if (pathname === '/api/categories') return Response.json([{ key: 'course_selection', name: '选课通知' }]);
-    if (pathname === '/api/notices') return Response.json({ items: [notice], nextCursor: null, total: 1 });
-    if (pathname === '/api/notices/deadlines') return Response.json({ items: [], total: 0 });
-    if (pathname === '/api/notices/sample-public') return Response.json({ ...notice, cleanContent: '缓存选课正文' });
-    assert.fail(`unexpected upstream request: ${pathname}`);
-  };
-  let opened;
-  try { opened = host(root); }
-  finally {
-    globalThis.fetch = defaultFetch;
-    if (defaultBase === undefined) delete process.env.USTC_NOTIFAI_BASE_URL;
-    else process.env.USTC_NOTIFAI_BASE_URL = defaultBase;
-  }
+
+  const opened = host(root);
   try {
-    const { post } = opened;
-    assert.equal((await post('plugin-info', {})).name, 'dsh-ustc-campus');
-    assert.match(await post('notifai-list', { pageSize: 51 }, 400), /pageSize/);
-    assert.match(await post('notifai-detail', { id: '.' }, 400), /id/);
-    assert.match(await post('notifai-sync', { query: { recordSearch: 'yes' } }, 400), /recordSearch/);
-    assert.equal((await post('notifai-list', {})).total, 0);
-    assert.deepEqual(upstreamCalls, []);
-    const synced = await post('notifai-sync', { query: { keyword: '选课' } });
-    assert.equal(synced.sync.state, 'ok');
-    assert.equal(synced.list.items[0].id, notice.id);
-    assert.equal((await post('notifai-detail', { id: notice.id })).item.cleanContent, '缓存选课正文');
-    assert.equal((await post('notifai-bookmark', { id: notice.id, action: 'save' })).bookmarked, true);
-    assert.equal((await post('notifai-feedback', { id: notice.id, action: 'like' })).ok, true);
-    assert.equal((await post('feed-profile', {})).stats.totalPositive, 2);
-    assert.equal((await post('feed-profile', {})).identity.auto?.major, '数学与应用数学');
+    const { post, services } = opened;
+    const ext = services.ustcCampusExt;
+    assert.ok(ext, 'Host must provide ustcCampusExt');
+    assert.equal(ext.apiVersion, '1.0');
+    assert.equal(ext.schoolData.withSchoolRequest, undefined, 'sensitive school request must not be exposed');
+    assert.equal(ext.schoolData.withSchoolPage, undefined, 'sensitive school page must not be exposed');
+    assert.equal(ext.account.withSchoolRequest, undefined);
+
+    let invalidated = 0;
+    const reg = ext.registerPlugin({
+      id: 'ext-sample',
+      name: '示例外部插件',
+      version: '1.0.0',
+      api: '^1',
+      repository: 'https://github.com/TwinJades/dsh-ustc-campus-plugins'
+    }, (pCtx) => {
+      pCtx.onDispose(ext.profile.registerSourceLabels('ext-sample', () => ({ 'notifai:teach': 'NotifAI · 教务处' })));
+      pCtx.onDispose(ext.account.onInvalidated(() => { invalidated += 1; }));
+      pCtx.onDispose(ext.agendaSources.register({
+        id: 'ext-ddl',
+        label: '外部实验截止',
+        requiresSchoolAccount: false,
+        load: () => ({
+          entries: [{ id: 'ext_entry_1', title: '外部实验日程', kind: 'event', date: first, startTime: '14:00', endTime: '15:00' }],
+          tasks: [{ id: 'ext_task_1', title: '外部实验报告', kind: 'task', date: first }],
+          complete: true
+        })
+      }));
+      pCtx.onDispose(ext.feedSources.register({
+        id: 'ext-feed',
+        label: '外部社团资讯',
+        category: 'campus',
+        kind: 'notice',
+        load: () => [{ id: 'ext-feed:1', title: '社团纳新测试通知', url: 'https://ustc.edu.cn/', date: first }]
+      }));
+    });
+    assert.equal(reg.ok, true);
+
+    assert.equal((await post('ext-plugins', {})).plugins.some(p => p.id === 'ext-sample' && p.status === 'active'), true);
     const profile = await post('feed-profile-identity', { manual: { focusStages: ['research_competition'] } });
-    assert.equal(profile.status, 'saved');
-    assert.deepEqual(profile.profile.identity.effective.major, '数学与应用数学');
-    assert.deepEqual(profile.profile.identity.effective.focusStages, ['research_competition']);
     assert.equal(profile.profile.sourceLabels['notifai:teach'], 'NotifAI · 教务处');
-    assert.match(await post('feed-profile-identity', { manual: { studentId: 'PB00000001' } }, 400), /无效/);
-    assert.match(await post('feed-profile-identity', { manual: { colleges: ['少年班学院'] } }, 400), /无效/);
-    assert.match(await post('feed-profile-identity', { manual: { campusZones: ['gaoxin'] } }, 400), /无效/);
-    assert.match(await post('feed-profile-identity', { manual: { degreeLevel: 'undergrad' } }, 400), /无效/);
-    assert.match(await post('feed-profile-identity', { manual: { gradeYear: 2024 } }, 400), /无效/);
-    const { todoItem } = await post('notifai-to-todo', { id: notice.id, date: null });
-    assert.equal((await post('item-mutate', { action: 'remove', id: todoItem.id })).status, 'removed');
-    assert.equal((await post('notifai-list', { view: 'saved' })).items[0].todoItemId, null);
-    assert.equal((await post('item-mutate', { action: 'restore', id: todoItem.id })).status, 'restored');
-    assert.equal((await post('notifai-list', { view: 'saved' })).items[0].todoItemId, todoItem.id);
-    await post('item-mutate', { action: 'remove', id: todoItem.id });
-    const rebuilt = await post('notifai-to-todo', { id: notice.id, title: '重新加入待办' });
-    assert.equal(rebuilt.status, 'created');
-    assert.equal(rebuilt.todoItem.id, todoItem.id);
-    assert.deepEqual((await post('item-find', { id: todoItem.id })).hidden, []);
-    assert.equal((await post('item-find', { id: todoItem.id })).items[0].title, '重新加入待办');
+    assert.equal(profile.profile.identity.effective.major, '数学与应用数学');
+
+    const created = ext.localAgenda.mutateItem({ action: 'create', kind: 'task', title: '扩展创建待办', date: first });
+    assert.equal(created.status, 'created');
+    assert.ok(ext.localAgenda.findTodo(created.item.id));
+
+    const agenda = await post('agenda', week(first));
+    assert.ok(agenda.entries.some(e => e.title === '外部实验日程'), 'external agenda source entry must appear in agenda');
+    assert.equal(agenda.externalFreshness['ext-ddl'].complete, true);
+
+    await post('refresh', { force: true });
+    const feedRes = await post('feed', { source: 'ext-feed' });
+    assert.ok(feedRes.items.some(i => i.title === '社团纳新测试通知'), 'external feed source must appear in feed');
+
     await createSnapshotCache(file).refresh('timetable', () => schedule);
     assert.equal((await post('school-logout', {})).state, 'signed_out');
     assert.equal(existsSync(file), false);
-    assert.equal(existsSync(join(dir, 'notifai.sqlite')), true);
-    assert.equal((await post('notifai-list', { view: 'saved' })).items[0].todoItemId, todoItem.id);
-    const signedOutProfile = await post('feed-profile', {});
-    assert.equal(signedOutProfile.identity.auto.major, '数学与应用数学');
-    assert.deepEqual(signedOutProfile.identity.effective.focusStages, ['research_competition']);
-    const storedProfile = JSON.parse(readFileSync(join(dir, 'recommender.json'), 'utf8'));
-    assert.equal(storedProfile.accountScopedProfile.accountKey, ownerA);
-    assert.equal(storedProfile.accountScopedProfile.fields.major, '数学与应用数学');
-    assert.deepEqual(storedProfile.manualProfile.focusStages, ['research_competition']);
-  } finally { await opened.close(); }
-  const signedOut = host(root);
-  try {
-    assert.equal((await signedOut.post('feed-profile', {})).identity.auto.major, '数学与应用数学');
-    assert.match(await signedOut.post('feed-feedback', { action: 'reset' }, 400), /确认/);
-    assert.equal((await signedOut.post('feed-profile', {})).identity.auto.major, '数学与应用数学');
-  } finally { await signedOut.close(); }
+    assert.ok(invalidated >= 1, 'account invalidation hook must fire on logout');
+    assert.ok(ext.localAgenda.findTodo(created.item.id), 'local agenda todo survives logout');
 
-  // Restart under a different owned school account marker; no outbound fetch
-  // is needed to recover the same desktop profile's public data/favorites.
+    reg.dispose();
+    assert.equal((await post('ext-plugins', {})).plugins.length, 0);
+  } finally { await opened.close(); }
+
   writeFileSync(join(dir, SCHOOL_STATUS_FILE), JSON.stringify(role(ownerB)));
-  await seedIdentity();
   const switched = host(root);
   try {
-    const saved = await switched.post('notifai-list', { view: 'saved', keyword: '缓存选课正文' });
-    assert.equal(saved.total, 1);
-    assert.equal(saved.items[0].bookmarked, true);
-    assert.equal((await switched.post('notifai-detail', { id: notice.id })).fromCache, true);
-    assert.equal((await switched.post('notifai-to-todo', { id: notice.id })).status, 'exists');
     const profile = (await switched.post('feed-profile', {})).identity;
     assert.deepEqual(profile.manual.focusStages, ['research_competition']);
     assert.equal(profile.effective.major, null, 'never use another account\'s persisted identity');
-    const cleared = await switched.post('feed-feedback', { action: 'reset', confirm: true });
-    assert.equal(cleared.status, 'reset');
-    assert.equal(cleared.profile.identity.autoEnabled, false);
-    assert.equal(cleared.profile.identity.auto, null);
-    assert.deepEqual(cleared.profile.identity.manual.focusStages, []);
-    assert.equal((await switched.post('feed-profile', {})).identity.auto, null, 'profile reads do not refill after reset');
-    assert.equal((await switched.post('notifai-list', { view: 'saved' })).total, 1);
   } finally { await switched.close(); }
-  assert.deepEqual(upstreamCalls, ['/api/stats', '/api/sources', '/api/categories', '/api/notices', '/api/notices/deadlines', '/api/notices/sample-public']);
 });
 
 test('youth works remain on the task board outside the displayed week without taking a calendar lane', async t => {

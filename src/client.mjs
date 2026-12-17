@@ -7,6 +7,7 @@ import {
   registerPanelSelector
 } from './client/api.mjs';
 import { CampusApp } from './client/CampusApp.jsx';
+import { getCampusUiRegistry } from './client/ext-ui.mjs';
 import { CampusCapIcon } from './client/icons.jsx';
 import {
   CalendarToolCard,
@@ -51,6 +52,10 @@ export function apply(ctx) {
     });
   }
   registerPanelSelector((panelId) => ctx.layout?.selectPanel?.(panelId));
+  const uiRegistry = getCampusUiRegistry();
+  if (typeof ctx.provide === 'function') {
+    try { ctx.provide('ustcCampusUI', uiRegistry); } catch { /* ignore if host restricts client provide */ }
+  }
 
   ctx.effect(() => {
     const openLocalLink = (event) => {

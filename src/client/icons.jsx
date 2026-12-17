@@ -305,11 +305,10 @@ export function SparkleIcon({ size = 16 }) {
   );
 }
 
-export function NotifAiIcon({ size = 20 }) {
+export function PluginsIcon({ size = 20 }) {
   return (
     <Svg size={size}>
-      <path d="M6 8a6 6 0 0 1 12 0c0 4.5 2 6.5 2 6.5H4s2-2 2-6.5" />
-      <path d="M10.3 18.5a1.94 1.94 0 0 0 3.4 0" />
+      <path d="M14.5 4a2 2 0 0 1 2 2v2H19a2 2 0 0 1 2 2v3h-2a2 2 0 0 0 0 4h2v2a2 2 0 0 1-2 2h-3v-2a2 2 0 0 0-4 0v2H6a2 2 0 0 1-2-2v-3h2a2 2 0 0 0 0-4H4V8a2 2 0 0 1 2-2h2.5V4a2 2 0 0 1 2-2h4z" />
     </Svg>
   );
 }

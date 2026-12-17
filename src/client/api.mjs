@@ -7,13 +7,25 @@ export const PANEL_ID = 'ustc-campus';
 export const THEME_STORAGE_KEY = 'ustc-campus.theme';
 const PALETTE_STORAGE_KEY = 'ustc-campus.palette';
 const NAV_STORAGE_KEY = 'ustc-campus.navigation';
-export const DEFAULT_NAV_ORDER = Object.freeze(['agenda', 'feed', 'services', 'notifai']);
+export const DEFAULT_NAV_ORDER = Object.freeze(['agenda', 'feed', 'services', 'plugins']);
+export const MARKET_REPOSITORY_URL = 'https://github.com/TwinJades/dsh-ustc-campus-plugins';
+const NAV_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 let sessionNavOrder;
 
 function normalizeNavOrder(order) {
   if (!Array.isArray(order)) return DEFAULT_NAV_ORDER;
-  const valid = [...new Set(order.filter(id => DEFAULT_NAV_ORDER.includes(id)))];
+  const valid = [...new Set(order.filter(id => typeof id === 'string' && NAV_ID_RE.test(id)))];
   return [...valid, ...DEFAULT_NAV_ORDER.filter(id => !valid.includes(id))];
+}
+
+export function resolveVisibleNavOrder(savedOrder, visibleIds = DEFAULT_NAV_ORDER) {
+  const visible = Array.isArray(visibleIds) ? visibleIds : DEFAULT_NAV_ORDER;
+  const visibleSet = new Set(visible);
+  const ordered = normalizeNavOrder(savedOrder).filter(id => visibleSet.has(id));
+  for (const id of visible) {
+    if (!ordered.includes(id)) ordered.push(id);
+  }
+  return ordered;
 }
 
 export function getNavOrder() {

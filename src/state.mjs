@@ -28,6 +28,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   let recommendationAgenda;
   const feedSnapshots = new Map();
   let localRevision = 0;
+  const agendaListeners = new Set();
   const { setOwner, ...local } = createLocalAgenda({ ...storage, now, savedEvents: () => saved, onChange: agendaChanged });
   let snapshotsVersion;
   let indexedExtras;
@@ -46,6 +47,14 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
   function agendaChanged() {
     localRevision++;
     recommendationAgenda = undefined;
+    for (const listener of [...agendaListeners]) {
+      try { listener(localRevision); } catch { /* isolate */ }
+    }
+  }
+  function onAgendaChange(listener) {
+    if (typeof listener !== 'function') return () => {};
+    agendaListeners.add(listener);
+    return () => { agendaListeners.delete(listener); };
   }
   function findAnyFeedItem(lookupId) {
     return feed.getItemById(lookupId) ?? customFeeds.getItemById(lookupId) ?? lastExtraItemsById.get(lookupId) ?? null;
@@ -269,7 +278,7 @@ export function openCampus(dir, { now = Date.now, fetch = globalThis.fetch } = {
     }
   }
   return { ...local, queryFeed, saveEvent,
-    recommender, localRevision: () => localRevision, invalidateRecommendations,
+    recommender, localRevision: () => localRevision, onAgendaChange, invalidateRecommendations,
     recommendationCampusZones: trusted => getRecommendationAgenda(trusted, now()).campusZones,
     recommendationContext(schoolTitles, trusted) {
       const coverage = getRecommendationAgenda(trusted, now());

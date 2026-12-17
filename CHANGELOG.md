@@ -6,6 +6,12 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.1 — 2026-12-17
+
+- **开放插件化架构（Campus Plugin API v1）**：参考 Magpie 扩展机制重构内核，暴露后端 `ustcCampusExt` 与前端 `ustcCampusUI` 扩展接口，支持第三方 DSH 插件注册独立工作台页签、校务页功能卡片、常用网站入口、应用内深链、完整本地推荐画像读写、本地日程读写、外部日程/待办数据源、自定义资讯源与账号非敏感生命周期事件，并自带 `onDispose` 逆序清理与 `PluginErrorBoundary` 崩溃隔离；`school.mjs` 统一身份认证、凭据库与浏览器页面保持核心黑盒，不向外部开放。
+- **新增「插件」工作台页面**：内置与「日程 / 资讯 / 校务」平级的「插件」页，展示已接入外部插件、内置模块、社区插件市场（`dsh-ustc-campus-plugins`，区分作者已审核与社区自荐·未审核）及 GitHub Topic 发现（`dsh-ustc-campus-plugin`）。
+- **NotifAI 拆分为独立插件 `dsh-ustc-notifai`**：原内置 NotifAI 全校公开通知功能与独立 MCP 工具（`notifai_search` / `notifai_detail`）已完整剥离至独立插件仓库 [`dsh-ustc-notifai`](https://github.com/TwinJades/dsh-ustc-notifai)。从 `0.6.x` 升级后安装 `dsh-ustc-notifai` 时，会自动无损迁移旧目录中的 `notifai.sqlite` 缓存、收藏与待办关联；升级前排好的页签顺序也会继续保留。
+
 ## v0.6.3 — 2026-12-16
 
 - 修复青春科大为附件名追加序号后，已提交作品仍提示无法核实的问题。核对时仍要求活动、作品名、附件数量和上传地址一致。

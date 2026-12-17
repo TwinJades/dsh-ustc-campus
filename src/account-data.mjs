@@ -15,7 +15,7 @@ import { createAccountSnapshot } from './account-snapshot.mjs';
 const RECOVERY_RETRY_MS = 60_000;
 
 export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLibrary, createExams, onYouthRegistrations, now = Date.now,
-  readTrainingPlan: trainingPlanReader = null, currentEpoch = null, observeCheck = null }) {
+  readTrainingPlan: trainingPlanReader = null, currentEpoch = null, observeCheck = null, externalAgendaSources = () => [] }) {
   const cache = createSnapshotCache(join(dir, 'school-cache.json'), { now });
   if (!school.ownsCachedData()) cache.clear();
   const exams = createExams(cache);
@@ -416,9 +416,44 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
       west:libraryAge(reservationTimes.filter((_,i)=>reservationSources[i] !== hsSource)),
       hs:hsSource ? age(hsSource.key,hsSource.maxAge) : null
     };
+    const extSources = typeof externalAgendaSources === 'function' ? externalAgendaSources() : [];
+    const extResults = extSources.length ? await Promise.all(extSources.map(async (src) => {
+      const extKey = `ext:${src.id}`;
+      if (src.requiresSchoolAccount && !visible) return { src, snapshot: EMPTY };
+      const cached = cache.get(extKey);
+      const due = force || !cached || now() - cached.at >= src.maxAge;
+      if (!due && !waitForSources) return { src, snapshot: cached.value ?? EMPTY, at: cached.at, stale: false };
+      try {
+        const loaded = await Promise.race([
+          cache.refresh(extKey, async () => {
+            const raw = await src.load({ from, through, force, epoch: owner });
+            const entries = Array.isArray(raw?.entries) ? raw.entries.map(e => ({ ...e, source: e.source || src.label })) : [];
+            const tasks = Array.isArray(raw?.tasks) ? raw.tasks.map(t => ({ ...t, source: t.source || src.label })) : [];
+            return { state: entries.length || tasks.length ? 'ok' : 'empty', complete: raw?.complete !== false, entries, tasks };
+          }, { maxAge: src.maxAge, force, accept: usable }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000))
+        ]);
+        const fresh = cache.get(extKey);
+        return { src, snapshot: loaded ?? fresh?.value ?? EMPTY, at: fresh?.at ?? now(), stale: false };
+      } catch {
+        return {
+          src,
+          snapshot: cached?.value ?? { ...EMPTY, state: 'unavailable' },
+          at: cached?.at ?? null,
+          stale: true,
+          error: true
+        };
+      }
+    })) : [];
+    const extEntries = extResults.flatMap(({ snapshot }) => (snapshot.entries ?? []).filter(entry => inRange(entry, from, through)));
+    const extTasks = extResults.flatMap(({ snapshot }) => (snapshot.tasks ?? []).filter(entry => !entry.date || inRange(entry, from, through)));
+    const externalFreshness = Object.fromEntries(extResults.map(({ src, snapshot, at, stale }) => [
+      src.id, { label: src.label, at: at ?? null, stale: Boolean(stale), complete: snapshot.complete === true }
+    ]));
     return {
       ...(fault ? { fault, faults } : {}),
       freshness,
+      ...(extResults.length ? { externalFreshness } : {}),
       school: { state: course?.state ?? school.status().state, complete: Boolean(course?.complete) && (!waitForSources || !schoolData?.mappedDates?.length ||
         (schoolData.mappedDates[0] <= from && schoolData.mappedDates.at(-1) >= through)) },
       exams: { state: usable(exam) ? examRows.length ? 'ok' : 'empty' : exam.state, complete: exam.complete },
@@ -432,7 +467,8 @@ export function createAccountData({ dir, school, youth, bb, libraryBooking, hsLi
         completed: assignmentRows.completed
       },
       reservations: { count: reservationRows.length, complete: bookings.every(snapshot => snapshot.complete) },
-      schoolEntries: [...(course?.entries ?? []), ...examRows, ...youthRows, ...reservationRows],
+      schoolEntries: [...(course?.entries ?? []), ...examRows, ...youthRows, ...reservationRows, ...extEntries],
+      ...(extTasks.length ? { extTasks } : {}),
       stale: current && !force && (hit || syncing),
       syncing: current && syncing,
       cachedAt: school.ownsCachedData() ? cache.get('timetable')?.at ?? null : null

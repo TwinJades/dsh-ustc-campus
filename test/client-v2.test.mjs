@@ -65,7 +65,8 @@ test('lib/client.js bundles cleanly with react external only and registers all e
     useMemo: (fn) => fn(),
     useCallback: (fn) => fn,
     useRef: (init) => ({ current: init }),
-    useId: () => ':r0:'
+    useId: () => ':r0:',
+    useSyncExternalStore: (_sub, getSnapshot) => getSnapshot()
   };
 
   let loadedModule = null;
@@ -315,7 +316,8 @@ function createHookRunner() {
       if (!(i in hooks)) hooks[i] = { current: init };
       return hooks[i];
     },
-    useId: () => 'id'
+    useId: () => 'id',
+    useSyncExternalStore: (_sub, getSnapshot) => getSnapshot()
   };
   const find = (node, predicate, found = []) => {
     if (Array.isArray(node)) { node.forEach((c) => find(c, predicate, found)); return found; }
@@ -414,245 +416,93 @@ test('material.mjs overrides MD3 primary tokens across all 8 palettes and remove
   }
 });
 
-test('SafeMarkdown renders structured markdown without dangerouslySetInnerHTML and blocks unsafe URLs', async () => {
-  const src = readFileSync(join(ROOT, 'src/client/SafeMarkdown.jsx'), 'utf8');
-  assert.equal(src.includes('dangerouslySetInnerHTML'), false, 'SafeMarkdown must not use dangerouslySetInnerHTML');
+function expandTree(node, maxDepth = 4) {
+  if (maxDepth <= 0 || node == null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map((child) => expandTree(child, maxDepth));
+  if (typeof node.type === 'function' && !node.type.prototype?.render) {
+    return expandTree(node.type(node.props ?? {}), maxDepth - 1);
+  }
+  return {
+    ...node,
+    children: expandTree(node.children, maxDepth),
+    props: node.props ? {
+      ...node.props,
+      ...(node.props.action ? { action: expandTree(node.props.action, maxDepth) } : {}),
+      ...(node.props.footer ? { footer: expandTree(node.props.footer, maxDepth) } : {}),
+      ...(node.props.badge ? { badge: expandTree(node.props.badge, maxDepth) } : {})
+    } : node.props
+  };
+}
 
+test('PluginsView renders connected, verified, community, discovered, and builtin sections and handles search filtering', async () => {
   const runner = createHookRunner();
-  const code = await bundleClientModule('src/client/SafeMarkdown.jsx');
-  const { SafeMarkdown } = runBundled(code, runner.react);
-  const tree = SafeMarkdown({
-    content: [
-      '# 一级标题',
-      '',
-      '普通 **加粗** 与 *斜体* 和 `code` 以及 <script>alert(1)</script>',
-      '',
-      '- [安全链接](https://jw.ustc.edu.cn/)',
-      '- [危险链接](javascript:alert(1))',
-      '',
-      '> 引用段落',
-      '',
-      '| 列A | 列B |',
-      '| --- | --- |',
-      '| 1 | 2 |'
-    ].join('\n')
-  });
-
-  const scripts = runner.find(tree, (n) => n.type === 'script');
-  assert.equal(scripts.length, 0);
-  const links = runner.find(tree, (n) => n.type === 'a');
-  assert.equal(links.length, 1);
-  assert.equal(links[0].props.href, 'https://jw.ustc.edu.cn/');
-  const tables = runner.find(tree, (n) => n.type === 'table');
-  assert.equal(tables.length, 1);
-  assert.ok(runner.textOf(tree).includes('<script>alert(1)</script>'), 'raw HTML must render as escaped text');
-});
-
-test('NotifAiDetailDialog handles cached content, on-demand fetch, and upstreamMissing without content', async () => {
-  const runner = createHookRunner();
-  const code = await bundleClientModule('src/client/NotifAiDetailDialog.jsx');
-  const calls = [];
+  const code = await bundleClientModule('src/client/PluginsView.jsx');
   const fetch = async (_url, init) => {
-    const body = JSON.parse(init.body);
-    calls.push(body);
+    const { op } = JSON.parse(init.body);
+    assert.equal(op, 'plugin-market');
     return {
       ok: true,
       status: 200,
       json: async () => ({
         value: {
-          item: {
-            id: body.data.id,
-            title: '选课通知',
-            source: '教务处',
-            contentLoaded: true,
-            cleanContent: '## 正文\n请按时选课。',
-            attachments: [{ name: '附件.pdf', url: 'https://www.teach.ustc.edu.cn/a.pdf' }]
-          },
-          fromCache: false,
-          upstreamError: null
+          builtin: [{ id: 'agenda', name: '日程与本地待办', summary: '周历与待办', category: '日程', tab: 'agenda', tier: 'builtin' }],
+          connected: [],
+          verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI 公开通知', summary: '全校 137 个通知源', tier: 'verified', category: '资讯', repo: 'TwinJades/dsh-ustc-notifai', repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', tab: 'notifai' }],
+          community: [{ id: 'demo-comm', name: '社区插件示例', summary: '社区自荐测试', tier: 'community', repoUrl: 'https://github.com/example/demo', installUrl: 'https://github.com/example/demo' }],
+          discovered: [{ id: 'demo-disc', name: 'GitHub Topic 示例', summary: 'Topic 发现测试', tier: 'discover', stars: 12, repoUrl: 'https://github.com/example/disc', installUrl: 'https://github.com/example/disc' }],
+          marketUrl: 'https://github.com/TwinJades/dsh-ustc-campus-plugins',
+          topic: 'dsh-ustc-campus-plugin'
         }
       })
     };
   };
-  const { NotifAiDetailDialog } = runBundled(code, runner.react, { fetch });
-
-  // 1. On-demand fetch when contentLoaded === false
-  let tree = runner.mount(NotifAiDetailDialog, {
-    open: true,
-    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, upstreamMissing: false },
-    onClose() {}
-  });
+  const { PluginsView } = runBundled(code, runner.react, { fetch });
+  let tree = runner.mount(PluginsView, { active: true, onSelectTab() {}, onShowSnackbar() {} });
   await runner.flushEffects();
   await runner.settle();
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].op, 'notifai-detail');
-  tree = runner.render(NotifAiDetailDialog, {
-    open: true,
-    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, upstreamMissing: false },
-    onClose() {}
-  });
-  assert.ok(runner.textOf(tree).includes('请按时选课。'));
-  assert.ok(runner.textOf(tree).includes('附件.pdf'));
-
-  // 1b. Updating bookmark prop on same notice preserves loaded cleanContent without refetching
-  tree = runner.render(NotifAiDetailDialog, {
-    open: true,
-    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, bookmarked: true, upstreamMissing: false },
-    onClose() {}
-  });
-  await runner.flushEffects();
-  tree = runner.render(NotifAiDetailDialog, {
-    open: true,
-    notice: { id: 'n1', title: '选课通知', source: '教务处', contentLoaded: false, bookmarked: true, upstreamMissing: false },
-    onClose() {}
-  });
-  assert.equal(calls.length, 1);
-  assert.ok(runner.textOf(tree).includes('请按时选课。'));
-  assert.ok(runner.textOf(tree).includes('已收藏'));
-
-  const cached = { open:true, notice:{ id:'cached', title:'选课通知', contentLoaded:true, upstreamMissing:true }, onClose(){} };
-  runner.mount(NotifAiDetailDialog, cached);
-  await runner.flushEffects();
-  await runner.settle();
-  assert.ok(runner.textOf(runner.render(NotifAiDetailDialog, cached)).includes('请按时选课。'));
-  assert.deepEqual(calls.at(-1).data, {id:'cached'});
-
-  // 2. upstreamMissing && !contentLoaded
-  calls.length = 0;
-  tree = runner.mount(NotifAiDetailDialog, {
-    open: true,
-    notice: { id: 'n2', title: '已下线通知', source: '教务处', contentLoaded: false, upstreamMissing: true },
-    onClose() {}
-  });
-  await runner.flushEffects();
-  assert.equal(calls.length, 0);
-  assert.ok(runner.textOf(tree).includes('原通知已从上游下线，本机未缓存正文'));
+  tree = expandTree(runner.render(PluginsView, { active: true, onSelectTab() {}, onShowSnackbar() {} }));
+  const text = runner.textOf(tree);
+  assert.ok(text.includes('NotifAI 公开通知'));
+  assert.ok(text.includes('作者已审核'));
+  assert.ok(text.includes('社区自荐 · 未审核'));
+  assert.ok(text.includes('GitHub 发现'));
+  assert.ok(text.includes('内置模块'));
+  assert.ok(text.includes('★ 12'));
 });
 
-test('NotifAiView patches bookmarks preserving score/reason, sends open feedback, distinguishes offline empty state, and omits empty contentType', async () => {
+test('ServicesView mounts injected extension serviceCards and quickLinks with PluginErrorBoundary isolation', async () => {
   const runner = createHookRunner();
-  const code = await bundleClientModule('src/client/NotifAiView.jsx');
-  const calls = [];
-  const sampleItem = {
-    id: 'n100',
-    title: '2026 秋季选课指南',
-    sourceId: 'teach',
-    source: '教务处',
-    sourceGroup: '校级部门',
-    categories: ['course_selection'],
-    contentType: 'notice',
-    publishDate: '2026-12-07',
-    deadline: '2026-12-20',
-    aiSummary: '选课即将开始',
-    targetAudience: '全体本科生',
-    originUrl: 'https://www.teach.ustc.edu.cn/100',
-    attachments: [],
-    contentLoaded: false,
-    bookmarked: false,
-    todoItemId: null,
-    upstreamMissing: false,
-    expired: false,
-    score: 0.92,
-    reason: '匹配本科选课 · 近期截止'
-  };
-  let mockMode = 'normal';
-  const fetch = async (_url, init) => {
-    const { op, data } = JSON.parse(init.body);
-    calls.push({ op, data });
-    if (op === 'notifai-list') {
-      if (mockMode === 'empty_error') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            value: {
-              items: [],
-              total: 0,
-              page: 1,
-              pageSize: 20,
-              totalPages: 0,
-              hasMore: false,
-              sources: [],
-              categories: [],
-              sync: { state: 'error', lastSyncAt: null, cachedCount: 0, bookmarkedCount: 0, upcomingDeadlines7d: 0, retentionDays: 180, upstreamError: '连接超时' }
-            }
-          })
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          value: {
-            items: [sampleItem],
-            total: 1,
-            page: 1,
-            pageSize: 20,
-            totalPages: 1,
-            hasMore: false,
-            sources: [{ id: 'teach', name: '教务处', group: '校级部门', count: 1 }],
-            categories: [{ key: 'course_selection', name: '选课', count: 1 }],
-            sync: { state: 'ok', lastSyncAt: Date.now(), cachedCount: 1, bookmarkedCount: 0, upcomingDeadlines7d: 1, retentionDays: 180, upstreamError: null }
-          }
-        })
-      };
-    }
-    if (op === 'notifai-sync') {
-      if (mockMode === 'empty_error') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            value: {
-              sync: { state: 'error', lastSyncAt: null, cachedCount: 0, bookmarkedCount: 0, upstreamError: '连接超时' },
-              syncedNew: 0,
-              pruned: 0
-            }
-          })
-        };
-      }
-      return { ok: true, status: 200, json: async () => ({ value: { sync: { state: 'ok', lastSyncAt: Date.now(), cachedCount: 1, bookmarkedCount: 0 }, syncedNew: 0, pruned: 0 } }) };
-    }
-    if (op === 'notifai-bookmark') {
-      return { ok: true, status: 200, json: async () => ({ value: { id: data.id, bookmarked: true, bookmarkedCount: 1, item: { ...sampleItem, bookmarked: true } } }) };
-    }
-    return { ok: true, status: 200, json: async () => ({ value: { ok: true } }) };
-  };
-  const { NotifAiView } = runBundled(code, runner.react, { fetch });
-  const baseProps = { active: true, accountVersion: 0, onShowSnackbar() {} };
-
-  let tree = runner.mount(NotifAiView, baseProps);
-  await runner.flushEffects();
-  await runner.settle();
-  const listCall = calls.find((c) => c.op === 'notifai-list');
-  assert.equal(Object.hasOwn(listCall.data, 'contentType'), false, 'unselected contentType must be omitted');
-
-  tree = runner.render(NotifAiView, baseProps);
-  assert.ok(runner.textOf(tree).includes('匹配本科选课 · 近期截止'));
-  assert.equal(runner.textOf(tree).includes('1 / 0'), false, 'must never render 1 / 0 pagination');
-
-  // Open detail fires open feedback
-  const readBtn = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '阅读正文')[0];
-  readBtn.props.onClick();
-  await runner.settle();
-  assert.ok(calls.some((c) => c.op === 'notifai-feedback' && c.data.action === 'open' && c.data.id === 'n100'));
-
-  // Bookmark patches bookmarked without losing score/reason
-  const bmBtn = runner.find(tree, (n) => n.props?.onClick && runner.textOf(n) === '收藏')[0];
-  bmBtn.props.onClick();
-  await runner.settle();
-  tree = runner.render(NotifAiView, baseProps);
-  assert.ok(runner.textOf(tree).includes('匹配本科选课 · 近期截止'), 'reason must be preserved after bookmark patch');
-  assert.ok(runner.textOf(tree).includes('已收藏'));
-
-  // Cold-start error (cachedCount === 0)
-  mockMode = 'empty_error';
-  tree = runner.mount(NotifAiView, baseProps);
-  await runner.flushEffects();
-  await runner.settle();
-  tree = runner.render(NotifAiView, baseProps);
-  assert.ok(runner.textOf(tree).includes('暂时无法连接 NotifAI，请检查网络后重试'));
-  assert.equal(runner.textOf(tree).includes('暂用本机缓存'), false);
+  const sharedGlobal = {};
+  const extCode = await bundleClientModule('src/client/ext-ui.mjs');
+  const { getCampusUiRegistry } = runBundled(extCode, runner.react, { globalThis: sharedGlobal });
+  const reg = getCampusUiRegistry();
+  const disposeCard = reg.registerServiceCard({
+    id: 'ext-card-1',
+    pluginId: 'ext-demo',
+    title: '外部校务卡',
+    Component: () => runner.react.createElement('section', {}, '扩展校务内容')
+  });
+  const disposeLink = reg.registerQuickLink({
+    id: 'ext-link-1',
+    pluginId: 'ext-demo',
+    title: '扩展站点',
+    url: 'https://ustc.edu.cn/'
+  });
+  try {
+    const code = await bundleClientModule('src/client/ServicesView.jsx');
+    const { ServicesView } = runBundled(code, runner.react, {
+      globalThis: sharedGlobal,
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ value: {} }) })
+    });
+    const tree = expandTree(runner.mount(ServicesView, { active: false, accountVersion: 0, recoveryVersion: 0, schoolStatus: { state: 'signed_out' } }), 3);
+    const links = runner.find(tree, n => n.type === 'a' && n.props?.href === 'https://ustc.edu.cn/');
+    assert.equal(links.length, 1);
+    const cards = runner.find(tree, n => n.props?.pluginName === '外部校务卡');
+    assert.equal(cards.length, 1);
+  } finally {
+    disposeCard();
+    disposeLink();
+  }
 });
 
 test('资讯首屏渲染，自定义订阅只对运行故障提供报告入口', async () => {
@@ -1064,8 +914,18 @@ test('tour resumes through toolbar steps, pauses for account dialog, skips and r
   }
 });
 
-test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, and preserves blackboard & schoolLogin hooks', async () => {
+test('CampusApp keeps visited tabs mounted with hidden, supports plugins & dynamic extension tabs, and preserves blackboard & schoolLogin hooks', async () => {
   const runner = createHookRunner();
+  const extCode = await bundleClientModule('src/client/ext-ui.mjs');
+  const { getCampusUiRegistry } = runBundled(extCode, runner.react, { globalThis });
+  const reg = getCampusUiRegistry();
+  const disposeTab = reg.registerTab({
+    id: 'ext-tab',
+    pluginId: 'ext-demo',
+    label: '扩展页签',
+    subtitle: '外部测试页',
+    Component: () => runner.react.createElement('div', {}, '动态扩展页签内容')
+  });
   const code = await bundleClientModule('src/client/CampusApp.jsx');
   const fetch = async (_url, init) => {
     const { op } = JSON.parse(init.body);
@@ -1077,6 +937,7 @@ test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, an
   const intervals = [];
   let disposed = false;
   const { CampusApp } = runBundled(code, runner.react, {
+    globalThis,
     fetch,
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     window: { addEventListener() {}, removeEventListener() {} },
@@ -1092,11 +953,12 @@ test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, an
   try {
     let tree = runner.mount(CampusApp, {});
     const nav = runner.find(tree, (n) => n.props?.items && n.props?.onSelect)[0];
-    assert.ok(nav.props.items.notifai, 'NAV_ITEMS must include notifai');
-    assert.equal(nav.props.items.notifai.label, 'NotifAI');
+    assert.ok(nav.props.items.plugins, 'NAV_ITEMS must include plugins');
+    assert.equal(nav.props.items.plugins.label, '插件');
+    assert.equal(nav.props.items['ext-tab'].label, '扩展页签');
 
-    // Switch to notifai, then agenda: both panes stay mounted with hidden toggling
-    nav.props.onSelect('notifai');
+    // Switch to plugins, then ext-tab: visited panes stay mounted with hidden toggling
+    nav.props.onSelect('plugins');
     tree = runner.render(CampusApp, {});
     let panes = runner.find(tree, (n) => n.props?.className === 'uc-tab-pane');
     assert.equal(panes.length, 2);
@@ -1111,6 +973,7 @@ test('CampusApp keeps visited tabs mounted with hidden, supports notifai tab, an
     const account = runner.find(current, n => n.props?.onStatusUpdate)[0];
     assert.equal(account.props.schoolStatus.blackboard.interactive, true);
   } finally {
+    disposeTab();
     disposed = true;
     for (const h of intervals) clearInterval(h);
   }

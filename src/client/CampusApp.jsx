@@ -1,47 +1,101 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createSchoolStatusSync } from './school-status.mjs';
 import { ensureCampusStyles } from '../material.mjs';
 import {
-  campusApi, hasCampusPreferences, getNavOrder,
+  campusApi, DAY_MS, hasCampusPreferences, getNavOrder,
   readStoredInterests, writeStoredInterests,
+  resolveVisibleNavOrder,
   getResolvedTheme,
   getThemePalette,
   getThemePreference,
+  safeExternalUrl,
   saveNavOrder,
+  shClock,
+  shIsoDate,
   SNACKBAR_DURATION_MS,
+  subscribeAgendaRefresh,
   subscribeCampusResult,
   subscribeTheme,
-  takePendingCampusResult
+  takePendingCampusResult,
+  triggerAgendaRefresh
 } from './api.mjs';
 import { CampusTour } from './CampusTour.jsx';
 import { AgendaView } from './AgendaView.jsx';
 import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
+import { getCampusUiRegistry, PluginErrorBoundary } from './ext-ui.mjs';
+import { FeedProfileDialog } from './FeedProfileDialog.jsx';
 import { FeedView } from './FeedView.jsx';
 import {
   CalendarIcon,
   NewspaperIcon,
-  NotifAiIcon,
+  PluginsIcon,
   ServicesIcon
 } from './icons.jsx';
-import { NotifAiView } from './NotifAiView.jsx';
 import { PluginInfoDrawer } from './PluginInfoDrawer.jsx';
+import { PluginsView } from './PluginsView.jsx';
 import { AccountStatusPill, SchoolAccountDialog } from './SchoolAccountDialog.jsx';
 import { ServicesView } from './ServicesView.jsx';
-import { MdSnackbar } from './ui.jsx';
+import {
+  MdBadge,
+  MdButton,
+  MdChip,
+  MdDialog,
+  MdIconButton,
+  MdSegmentedButton,
+  MdSnackbar,
+  MdStatusBanner,
+  SafeLink
+} from './ui.jsx';
 import { WorkbenchNav } from './WorkbenchNav.jsx';
 
-const NAV_ITEMS = {
+const BUILTIN_NAV_ITEMS = {
   agenda: { label: '日程', subtitle: '北京时间 · 周历与待办', icon: CalendarIcon },
   feed: { label: '资讯', subtitle: '25 官方源 · 二课与推荐', icon: NewspaperIcon },
   services: { label: '校务', subtitle: '班车 · 成绩考试 · 直达', icon: ServicesIcon },
-  notifai: { label: 'NotifAI', subtitle: '全校公开通知 · 摘要与截止', icon: NotifAiIcon }
+  plugins: { label: '插件', subtitle: '扩展中心 · 市场与发现', icon: PluginsIcon }
 };
 
 export function CampusApp({ openFaultDiagnosis, openSignup }) {
-  const [navOrder, setNavOrder] = useState(getNavOrder);
+  const registry = useMemo(() => getCampusUiRegistry(), []);
+  const uiSnapshot = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+
+  const navItems = useMemo(() => {
+    const items = { ...BUILTIN_NAV_ITEMS };
+    for (const tab of uiSnapshot.tabs) {
+      if (!items[tab.id]) {
+        items[tab.id] = {
+          label: tab.label,
+          subtitle: tab.subtitle || '第三方校园扩展',
+          icon: tab.icon || PluginsIcon,
+          pluginId: tab.pluginId,
+          Component: tab.Component
+        };
+      }
+    }
+    return items;
+  }, [uiSnapshot.tabs]);
+
+  const [savedNavOrder, setSavedNavOrder] = useState(getNavOrder);
+  const navOrder = useMemo(
+    () => resolveVisibleNavOrder(savedNavOrder, Object.keys(navItems)),
+    [savedNavOrder, navItems]
+  );
   const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'agenda');
   const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'agenda']));
+  const effectiveActiveTab = navItems[activeTab] ? activeTab : (navOrder[0] ?? 'agenda');
+  useEffect(() => {
+    if (effectiveActiveTab !== activeTab) {
+      setActiveTab(effectiveActiveTab);
+      setVisitedTabs((prev) => {
+        if (prev.has(effectiveActiveTab)) return prev;
+        const next = new Set(prev);
+        next.add(effectiveActiveTab);
+        return next;
+      });
+    }
+  }, [effectiveActiveTab, activeTab]);
+  const [profileDialogOpen, setProfileDialogOpen] = useState(false);
   const [themePreference, setThemePreference] = useState(() => getThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState(() => getResolvedTheme());
   const [palette, setPalette] = useState(getThemePalette);
@@ -200,6 +254,12 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
       openSchoolDialog();
       return;
     }
+    if (target.extPluginId) {
+      const matchedTab = uiSnapshot.tabs.find(t => t.pluginId === target.extPluginId || t.id === target.extPluginId);
+      if (matchedTab) selectTab(matchedTab.id);
+      registry.dispatchDeepLink(target.extPluginId, target.extPath ?? '', target.extQuery ?? {});
+      return;
+    }
     if (target.youthId) {
       selectTab('feed');
       setYouthTarget({ id: target.youthId });
@@ -215,7 +275,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
     }
     selectTab('agenda');
     setFocusTarget({ ...target, _nonce: Date.now() });
-  }, [openSchoolDialog, selectTab]);
+  }, [openSchoolDialog, registry, selectTab, uiSnapshot.tabs]);
 
   useEffect(() => {
     const unsub = subscribeCampusResult(handleOpenResult);
@@ -241,21 +301,52 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
     return () => { disposed = true; };
   }, [saveStep]);
 
-  const tourPaused = schoolDialogOpen || bbDialogState.open || libDialogState.open || Boolean(focusTarget || youthTarget);
+  const tourPaused = schoolDialogOpen || bbDialogState.open || libDialogState.open || profileDialogOpen || Boolean(focusTarget || youthTarget);
   const handleSchoolStateHint = useCallback((state) => {
     if (state && state !== statusRef.current?.state) refreshStatus();
   }, [refreshStatus]);
 
-  const currentNav = NAV_ITEMS[activeTab] ?? NAV_ITEMS.agenda;
+  const openProfileDialog = useCallback(() => setProfileDialogOpen(true), []);
+  const extensionKit = useMemo(() => ({
+    MdBadge,
+    MdButton,
+    MdChip,
+    MdDialog,
+    MdIconButton,
+    MdSegmentedButton,
+    MdStatusBanner,
+    SafeLink
+  }), []);
+  const extensionCampus = useMemo(() => ({
+    openProfileDialog,
+    showSnackbar,
+    interests,
+    onInterestsChange: updateInterests,
+    triggerAgendaRefresh,
+    subscribeAgendaRefresh,
+    theme: resolvedTheme,
+    palette,
+    accountVersion,
+    selectTab,
+    dateUtils: { DAY_MS, shIsoDate, shClock, safeExternalUrl }
+  }), [openProfileDialog, showSnackbar, interests, updateInterests, resolvedTheme, palette, accountVersion, selectTab]);
+
+  const handleReorder = useCallback((visibleOrder) => {
+    const visibleSet = new Set(visibleOrder);
+    const preserved = savedNavOrder.filter(id => !visibleSet.has(id));
+    setSavedNavOrder(saveNavOrder([...visibleOrder, ...preserved]));
+  }, [savedNavOrder]);
+
+  const currentNav = navItems[effectiveActiveTab] ?? navItems.agenda;
 
   return (
     <div className="uc-workbench" data-uc-theme={resolvedTheme} data-uc-palette={palette}>
       <WorkbenchNav
         order={navOrder}
-        items={NAV_ITEMS}
-        active={activeTab}
+        items={navItems}
+        active={effectiveActiveTab}
         onSelect={selectTab}
-        onReorder={(order) => setNavOrder(saveNavOrder(order))}
+        onReorder={handleReorder}
       />
 
       {/* Main Content Area */}
@@ -279,9 +370,9 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
 
         <main key={accountVersion} className="uc-scroll-area">
           {visitedTabs.has('agenda') ? (
-            <div className="uc-tab-pane" hidden={activeTab !== 'agenda'}>
+            <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'agenda'}>
               <AgendaView
-                active={activeTab === 'agenda'}
+                active={effectiveActiveTab === 'agenda'}
                 accountVersion={accountVersion}
                 schoolStatus={schoolStatus}
                 onOpenSchoolDialog={openSchoolDialog}
@@ -296,11 +387,11 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
           ) : null}
 
           {visitedTabs.has('feed') ? (
-            <div className="uc-tab-pane" hidden={activeTab !== 'feed'}>
+            <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'feed'}>
               <FeedView openSignup={openSignup}
                 youthTarget={youthTarget} onYouthTargetHandled={clearYouthTarget}
                 interests={interests} onInterestsChange={updateInterests}
-                active={activeTab === 'feed'}
+                active={effectiveActiveTab === 'feed'}
                 accountVersion={accountVersion}
                 onShowSnackbar={showSnackbar}
                 onReportFault={handleReportFault}
@@ -309,30 +400,50 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
           ) : null}
 
           {visitedTabs.has('services') ? (
-            <div className="uc-tab-pane" hidden={activeTab !== 'services'}>
+            <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'services'}>
               <ServicesView
-                active={activeTab === 'services'}
+                active={effectiveActiveTab === 'services'}
                 onSyncSchoolStatus={syncSchoolStatus}
                 recoveryVersion={recoveryVersion}
                 accountVersion={accountVersion}
                 schoolStatus={schoolStatus}
                 onOpenSchoolDialog={openSchoolDialog}
                 onReportFault={handleReportFault}
+                kit={extensionKit}
+                campus={extensionCampus}
               />
             </div>
           ) : null}
 
-          {visitedTabs.has('notifai') ? (
-            <div className="uc-tab-pane" hidden={activeTab !== 'notifai'}>
-              <NotifAiView
-                localInterests={interests} onInterestsChange={updateInterests}
-                active={activeTab === 'notifai'}
-                accountVersion={accountVersion}
+          {visitedTabs.has('plugins') ? (
+            <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'plugins'}>
+              <PluginsView
+                active={effectiveActiveTab === 'plugins'}
+                onSelectTab={selectTab}
                 onShowSnackbar={showSnackbar}
-                onReportFault={handleReportFault}
               />
             </div>
           ) : null}
+
+          {uiSnapshot.tabs.map((tab) => (
+            visitedTabs.has(tab.id) ? (
+              <div key={tab.id} className="uc-tab-pane" hidden={effectiveActiveTab !== tab.id}>
+                <PluginErrorBoundary pluginName={tab.label}>
+                  <tab.Component
+                    active={effectiveActiveTab === tab.id}
+                    accountVersion={accountVersion}
+                    recoveryVersion={recoveryVersion}
+                    schoolStatus={schoolStatus}
+                    kit={extensionKit}
+                    campus={extensionCampus}
+                    onShowSnackbar={showSnackbar}
+                    onOpenProfileDialog={openProfileDialog}
+                    onSelectTab={selectTab}
+                  />
+                </PluginErrorBoundary>
+              </div>
+            ) : null
+          ))}
         </main>
       </div>
 
@@ -366,6 +477,14 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
 
       <CampusTour step={tourStep} onStep={moveTour} paused={tourPaused} connected={schoolStatus?.state === 'connected'}
         targetRef={tourStep === 2 ? linksTarget : tourStep >= 3 ? settingsTarget : accountTarget} />
+
+      <FeedProfileDialog
+        open={profileDialogOpen}
+        onClose={() => setProfileDialogOpen(false)}
+        interests={interests}
+        onInterestsChange={updateInterests}
+        onProfileChanged={() => {}}
+      />
 
       {/* Global Snackbar */}
       <MdSnackbar snackbar={snackbar} onDismiss={dismissSnackbar} />

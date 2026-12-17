@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   THEME_STORAGE_KEY, hasCampusPreferences,
   getNavOrder,
+  resolveVisibleNavOrder,
   getResolvedTheme,
   getThemePalette,
   getThemePreference,
@@ -119,13 +120,15 @@ test('explicit appearance selections persist independently and update both surfa
   }
 });
 
-test('reopening navigation restores the default page order, without losing valid tabs from stale preferences', () => {
-  const env = installThemeEnv({ stored: { 'ustc-campus.navigation': '["services","old","services"]' } });
+test('reopening navigation restores the default page order, preserves uninstalled tab order, and resolves visible tabs', () => {
+  const env = installThemeEnv({ stored: { 'ustc-campus.navigation': '["services","notifai","old","services"]' } });
   try {
-    assert.deepEqual(getNavOrder(), ['services', 'agenda', 'feed', 'notifai']);
-    saveNavOrder(['feed', 'services', 'agenda']);
+    assert.deepEqual(getNavOrder(), ['services', 'notifai', 'old', 'agenda', 'feed', 'plugins']);
+    assert.deepEqual(resolveVisibleNavOrder(getNavOrder(), ['agenda', 'feed', 'services', 'plugins']), ['services', 'agenda', 'feed', 'plugins']);
+    assert.deepEqual(resolveVisibleNavOrder(getNavOrder(), ['agenda', 'feed', 'services', 'plugins', 'notifai']), ['services', 'notifai', 'agenda', 'feed', 'plugins']);
+    saveNavOrder(['feed', 'notifai', 'services', 'agenda']);
     const reopened = installThemeEnv({ stored: Object.fromEntries(env.storage.values) });
-    try { assert.deepEqual(getNavOrder(), ['feed', 'services', 'agenda', 'notifai']); }
+    try { assert.deepEqual(getNavOrder(), ['feed', 'notifai', 'services', 'agenda', 'plugins']); }
     finally { reopened.cleanup(); }
   } finally { env.cleanup(); }
 });

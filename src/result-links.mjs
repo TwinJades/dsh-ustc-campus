@@ -26,9 +26,17 @@ export function localResultLink({ id, date, removed = false } = {}) {
 }
 
 const YOUTH_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const EXT_PLUGIN_ID = /^[a-z0-9][a-z0-9-]{1,47}$/;
 export function youthActivityLink(id) {
   return typeof id === 'string' && YOUTH_ID.test(id)
     ? { kind: 'local', label: '在校园页查看该场活动', url: `${LOCAL_ORIGIN}/youth/${id}` } : null;
+}
+
+export function extensionResultLink(pluginId, subpath = '', label = '在校园页打开') {
+  if (typeof pluginId !== 'string' || !EXT_PLUGIN_ID.test(pluginId)) return null;
+  const cleanSub = typeof subpath === 'string' ? subpath.replace(/^\/+/, '').slice(0, 200) : '';
+  const path = cleanSub ? `/ext/${pluginId}/${cleanSub}` : `/ext/${pluginId}`;
+  return { kind: 'local', label: String(label || '在校园页打开').slice(0, 60), url: `${LOCAL_ORIGIN}${path}` };
 }
 
 export function parseLocalResultLink(url) {
@@ -36,6 +44,15 @@ export function parseLocalResultLink(url) {
   try { u = new URL(url); } catch { return null; }
   if (u.origin !== LOCAL_ORIGIN || u.username || u.password || u.hash) return null;
   if (u.pathname === '/school') return u.search ? null : { schoolLogin: true };
+  if (u.pathname.startsWith('/ext/')) {
+    const rest = u.pathname.slice('/ext/'.length);
+    const slash = rest.indexOf('/');
+    const extPluginId = slash === -1 ? rest : rest.slice(0, slash);
+    const extPath = slash === -1 ? '' : rest.slice(slash + 1);
+    if (!EXT_PLUGIN_ID.test(extPluginId)) return null;
+    const extQuery = Object.fromEntries(u.searchParams.entries());
+    return { extPluginId, extPath, extQuery };
+  }
   if (u.pathname.startsWith('/youth/')) {
     const youthId = u.pathname.slice('/youth/'.length);
     return !u.search && YOUTH_ID.test(youthId) ? { youthId } : null;
