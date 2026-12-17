@@ -37,8 +37,8 @@
 
 ### 插件与开放生态
 
-- **分层展示与发现**：在「插件」页按 **全部 / 已接入 / 插件市场 / GitHub 发现 / 内置模块** 浏览。市场目录来自 [`dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)，区分 **作者已审核** 与 **社区自荐 · 未审核**；同时支持扫描带 `dsh-ustc-campus-plugin` Topic 的 GitHub 仓库。
-- **安装独立插件**：第三方插件作为同级 DSH 插件独立安装。点击卡片上的 **复制安装地址** 或 **复制 AI 安装指令**，在 DSH 侧栏「插件 → 添加插件」中即可安装。例如原来的 **NotifAI 全校公开通知** 已拆为独立插件 [`dsh-ustc-notifai`](https://github.com/TwinJades/dsh-ustc-notifai)，安装启用后会自动出现在左侧导航栏并继承原有本地缓存。
+- **分层展示与发现**：在「插件」页按 **全部 / 已安装 / 插件市场 / GitHub 发现 / 内置模块** 浏览。市场目录来自 [`dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)，区分 **作者已审核** 与 **社区自荐 · 未审核**；同时支持扫描带 `dsh-ustc-campus-plugin` Topic 的 GitHub 仓库。
+- **安装与卸载独立插件**：第三方插件作为同级 DSH 插件独立运行。在开放 `pluginManager` 的原版 DSH 桌面端中，可直接在卡片上点 **安装** / **卸载**（弹出确认框，社区未审核插件附带风险提醒；优先校验 Release `.tgz`，无资产时回退 `github:owner/repo`），热生效或提示重启；若当前宿主未开放管理器接口，自动降级显示 **复制安装地址** 与 **复制 AI 安装指令**。例如原来的 **NotifAI 全校公开通知** 已拆为独立插件 [`dsh-ustc-notifai`](https://github.com/TwinJades/dsh-ustc-notifai)，安装启用后会自动出现在左侧导航栏并继承原有本地缓存。
 - **安全边界**：`school.mjs` 统一身份认证、凭据库与浏览器会话保持核心黑盒，绝不向外部插件开放；外部页签与校务卡片运行在独立的错误边界内，单个扩展异常不会影响整个工作台。
 
 ### 校务

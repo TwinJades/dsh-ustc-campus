@@ -1,12 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { campusApi } from './api.mjs';
 import { getCampusUiRegistry } from './ext-ui.mjs';
-import { CopyIcon, ExternalLinkIcon, RefreshIcon, SearchIcon } from './icons.jsx';
-import { MdBadge, MdButton, MdSegmentedButton, MdStatusBanner, SafeLink } from './ui.jsx';
+import {
+  CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  RefreshIcon,
+  SearchIcon,
+  TrashIcon
+} from './icons.jsx';
+import {
+  MdBadge,
+  MdButton,
+  MdDialog,
+  MdSegmentedButton,
+  MdStatusBanner,
+  SafeLink
+} from './ui.jsx';
 
 const FILTER_OPTIONS = [
   { value: 'all', label: '全部' },
-  { value: 'connected', label: '已接入' },
+  { value: 'connected', label: '已安装' },
   { value: 'market', label: '插件市场' },
   { value: 'discover', label: 'GitHub 发现' },
   { value: 'builtin', label: '内置模块' }
@@ -36,8 +50,13 @@ async function copyText(text, onShowSnackbar, successMessage) {
 function PluginCard({
   item,
   connectedInfo,
+  installedInfo,
+  canManage,
+  busy,
   tabId,
   onSelectTab,
+  onRequestInstall,
+  onRequestRemove,
   onShowSnackbar
 }) {
   const tierMeta = TIER_BADGES[item.tier] ?? TIER_BADGES.community;
@@ -45,8 +64,10 @@ function PluginCard({
   const aiPrompt = installUrl
     ? `请从 GitHub 仓库 ${installUrl} 安装并启用「${item.name}」插件。如果需要我确认运行构建脚本或重启，请先告诉我。`
     : '';
-  const isConnected = Boolean(connectedInfo || tabId);
+  const isConnected = Boolean(connectedInfo || (item.tier !== 'builtin' && tabId));
+  const isInstalled = Boolean(installedInfo);
   const isFailed = connectedInfo?.status === 'failed';
+  const versionText = installedInfo?.version || item.version;
 
   return (
     <article className="uc-surface-card uc-plugin-card">
@@ -60,6 +81,8 @@ function PluginCard({
               <MdBadge tone={isFailed ? 'error' : 'success'}>
                 {isFailed ? '接入异常' : '已接入'}
               </MdBadge>
+            ) : isInstalled ? (
+              <MdBadge tone="neutral">已安装 · 待重启或未启用</MdBadge>
             ) : null}
           </div>
         </div>
@@ -74,36 +97,75 @@ function PluginCard({
 
       <div className="uc-plugin-meta uc-muted">
         {item.author ? <span>作者：{item.author}</span> : null}
-        {item.version ? <span className="uc-tabular">版本：{item.version}</span> : null}
+        {versionText ? <span className="uc-tabular">版本：{versionText}</span> : null}
         {item.repo ? <span className="uc-tabular">{item.repo}</span> : null}
         {connectedInfo?.error ? <span style={{ color: 'var(--md-sys-color-error)' }}>异常：{connectedInfo.error}</span> : null}
       </div>
 
       <footer className="uc-plugin-actions">
-        {tabId && typeof onSelectTab === 'function' ? (
+        {tabId && (item.tier === 'builtin' || isConnected) && typeof onSelectTab === 'function' ? (
           <MdButton variant="filled" size="sm" onClick={() => onSelectTab(tabId)}>
             打开页面
           </MdButton>
         ) : null}
-        {installUrl && !isConnected ? (
-          <>
-            <MdButton
-              variant="tonal"
-              size="sm"
-              icon={<CopyIcon size={14} />}
-              onClick={() => void copyText(installUrl, onShowSnackbar, '已复制仓库安装地址，请在 DSH「插件 → 添加插件」中粘贴')}
-            >
-              复制安装地址
-            </MdButton>
-            <MdButton
-              variant="outlined"
-              size="sm"
-              icon={<CopyIcon size={14} />}
-              onClick={() => void copyText(aiPrompt, onShowSnackbar, '已复制 AI 安装指令，可直接发给对话中的 AI')}
-            >
-              复制 AI 安装指令
-            </MdButton>
-          </>
+        {item.tier !== 'builtin' ? (
+          canManage ? (
+            <>
+              {!isInstalled && !isConnected && installUrl ? (
+                <>
+                  <MdButton
+                    variant="tonal"
+                    size="sm"
+                    disabled={busy}
+                    icon={<DownloadIcon size={14} />}
+                    onClick={() => onRequestInstall?.(item)}
+                  >
+                    {busy ? '安装中…' : '安装'}
+                  </MdButton>
+                  <MdButton
+                    variant="outlined"
+                    size="sm"
+                    icon={<CopyIcon size={14} />}
+                    onClick={() => void copyText(installUrl, onShowSnackbar, '已复制仓库安装地址')}
+                  >
+                    复制地址
+                  </MdButton>
+                </>
+              ) : null}
+              {isInstalled && installedInfo.removable !== false ? (
+                <MdButton
+                  variant="outlined"
+                  size="sm"
+                  disabled={busy}
+                  icon={<TrashIcon size={14} />}
+                  onClick={() => onRequestRemove?.(item, installedInfo)}
+                >
+                  {busy ? '卸载中…' : '卸载'}
+                </MdButton>
+              ) : null}
+            </>
+          ) : (
+            installUrl && !isConnected && !isInstalled ? (
+              <>
+                <MdButton
+                  variant="tonal"
+                  size="sm"
+                  icon={<CopyIcon size={14} />}
+                  onClick={() => void copyText(installUrl, onShowSnackbar, '已复制仓库安装地址，请在 DSH「插件 → 添加插件」中粘贴')}
+                >
+                  复制安装地址
+                </MdButton>
+                <MdButton
+                  variant="outlined"
+                  size="sm"
+                  icon={<CopyIcon size={14} />}
+                  onClick={() => void copyText(aiPrompt, onShowSnackbar, '已复制 AI 安装指令，可直接发给对话中的 AI')}
+                >
+                  复制 AI 安装指令
+                </MdButton>
+              </>
+            ) : null
+          )
         ) : null}
         {item.repoUrl ? (
           <SafeLink href={item.repoUrl} className="uc-btn uc-btn--text uc-btn--sm" showIcon={false}>
@@ -124,6 +186,9 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
+  const [dialogState, setDialogState] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [dialogError, setDialogError] = useState(null);
 
   const loadMarket = useCallback(async (force = false) => {
     setLoading(true);
@@ -141,6 +206,8 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
     if (active && !market) void loadMarket(false);
   }, [active, market, loadMarket]);
 
+  const canManage = Boolean(market?.canManage);
+
   const uiTabByPluginId = useMemo(() => {
     const map = new Map();
     for (const tab of uiSnapshot.tabs) {
@@ -150,35 +217,72 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
     return map;
   }, [uiSnapshot.tabs]);
 
-  const marketTierById = useMemo(() => {
+  const catalogById = useMemo(() => {
     const map = new Map();
-    for (const item of market?.verified ?? []) map.set(item.id, 'verified');
-    for (const item of market?.community ?? []) map.set(item.id, 'community');
-    for (const item of market?.discovered ?? []) map.set(item.id, 'discover');
+    for (const item of market?.verified ?? []) map.set(item.id, item);
+    for (const item of market?.community ?? []) if (!map.has(item.id)) map.set(item.id, item);
+    for (const item of market?.discovered ?? []) if (!map.has(item.id)) map.set(item.id, item);
     return map;
   }, [market?.verified, market?.community, market?.discovered]);
 
-  const connectedList = useMemo(() => {
-    const byId = new Map();
+  const connectedById = useMemo(() => {
+    const map = new Map();
     for (const item of market?.connected ?? []) {
-      byId.set(item.id, { ...item, tier: marketTierById.get(item.id) ?? 'connected' });
+      map.set(item.id, { ...item, tier: catalogById.get(item.id)?.tier ?? 'connected' });
     }
     for (const tab of uiSnapshot.tabs) {
       const key = tab.pluginId || tab.id;
-      if (!byId.has(key)) {
-        byId.set(key, {
+      if (!map.has(key)) {
+        map.set(key, {
           id: key,
           name: tab.label,
           summary: tab.subtitle || '已接入工作台的外部扩展页签',
           status: 'active',
-          tier: marketTierById.get(key) ?? 'connected'
+          tier: catalogById.get(key)?.tier ?? 'connected'
         });
       }
     }
-    return Array.from(byId.values());
-  }, [market?.connected, uiSnapshot.tabs, marketTierById]);
+    return map;
+  }, [market?.connected, uiSnapshot.tabs, catalogById]);
 
-  const connectedById = useMemo(() => new Map(connectedList.map(item => [item.id, item])), [connectedList]);
+  const installedById = useMemo(() => {
+    const map = new Map();
+    for (const inst of market?.installed ?? []) {
+      map.set(inst.id, inst);
+    }
+    return map;
+  }, [market?.installed]);
+
+  const installedList = useMemo(() => {
+    const merged = new Map();
+    for (const inst of market?.installed ?? []) {
+      const catalog = catalogById.get(inst.id);
+      const connected = connectedById.get(inst.id);
+      merged.set(inst.id, {
+        ...(catalog ?? {}),
+        id: inst.id,
+        name: catalog?.name || connected?.name || inst.id,
+        summary: catalog?.summary || connected?.summary || '已安装至当前 DSH 配置的校园扩展插件',
+        version: inst.version || connected?.version || catalog?.version,
+        tier: catalog?.tier ?? connected?.tier ?? 'connected',
+        status: connected?.status,
+        error: connected?.error
+      });
+    }
+    for (const [id, conn] of connectedById.entries()) {
+      if (!merged.has(id)) {
+        const catalog = catalogById.get(id);
+        merged.set(id, {
+          ...(catalog ?? {}),
+          ...conn,
+          id,
+          name: conn.name || catalog?.name || id,
+          summary: conn.summary || catalog?.summary
+        });
+      }
+    }
+    return Array.from(merged.values());
+  }, [market?.installed, catalogById, connectedById]);
 
   const keyword = query.trim().toLowerCase();
   const matchesQuery = useCallback((item) => {
@@ -187,16 +291,66 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
     return text.includes(keyword);
   }, [keyword]);
 
+  const installedFiltered = useMemo(() => installedList.filter(matchesQuery), [installedList, matchesQuery]);
   const verifiedItems = useMemo(() => (market?.verified ?? []).filter(matchesQuery), [market?.verified, matchesQuery]);
   const communityItems = useMemo(() => (market?.community ?? []).filter(matchesQuery), [market?.community, matchesQuery]);
   const discoveredItems = useMemo(() => (market?.discovered ?? []).filter(matchesQuery), [market?.discovered, matchesQuery]);
   const builtinItems = useMemo(() => (market?.builtin ?? []).filter(matchesQuery), [market?.builtin, matchesQuery]);
-  const connectedFiltered = useMemo(() => connectedList.filter(matchesQuery), [connectedList, matchesQuery]);
 
-  const showConnected = filter === 'all' || filter === 'connected';
+  const showInstalled = filter === 'all' || filter === 'connected';
   const showMarket = filter === 'all' || filter === 'market';
   const showDiscover = filter === 'all' || filter === 'discover';
   const showBuiltin = filter === 'all' || filter === 'builtin';
+
+  const openInstallDialog = useCallback((item) => {
+    setDialogError(null);
+    setDialogState({ mode: 'install', item, installedInfo: null });
+  }, []);
+
+  const openRemoveDialog = useCallback((item, installedInfo) => {
+    setDialogError(null);
+    setDialogState({ mode: 'remove', item, installedInfo });
+  }, []);
+
+  const closeDialog = useCallback(() => {
+    if (submitting) return;
+    setDialogState(null);
+    setDialogError(null);
+  }, [submitting]);
+
+  const handleConfirmDialog = useCallback(async () => {
+    if (!dialogState || submitting) return;
+    const { mode, item } = dialogState;
+    setSubmitting(true);
+    setDialogError(null);
+    try {
+      const payload = mode === 'install'
+        ? await campusApi('plugin-install', { id: item.id, repo: item.repo, confirmed: true })
+        : await campusApi('plugin-remove', { id: item.id, confirmed: true });
+      if (payload?.ok) {
+        setDialogState(null);
+        setDialogError(null);
+        onShowSnackbar?.({ message: payload.message || (mode === 'install' ? '安装成功' : '卸载成功') });
+        await loadMarket(true);
+      } else {
+        setDialogError({
+          message: payload?.message || (mode === 'install' ? '安装失败' : '卸载失败'),
+          fallbackCopyUrl: payload?.fallbackCopyUrl || item.installUrl || item.repoUrl || null
+        });
+      }
+    } catch (error) {
+      setDialogError({
+        message: error?.message || (mode === 'install' ? '安装失败' : '卸载失败'),
+        fallbackCopyUrl: item.installUrl || item.repoUrl || null
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }, [dialogState, submitting, onShowSnackbar, loadMarket]);
+
+  const busyPluginId = submitting ? dialogState?.item?.id : market?.inFlight?.id ?? null;
+  const dialogItem = dialogState?.item ?? null;
+  const dialogTierMeta = dialogItem ? (TIER_BADGES[dialogItem.tier] ?? TIER_BADGES.community) : null;
 
   return (
     <div className="uc-page-container">
@@ -238,30 +392,43 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
           </div>
         </div>
 
+        {market?.pendingRestart ? (
+          <MdStatusBanner tone="warning">
+            插件安装或卸载已写入 DSH 配置，请重启 DSH 使其生效。
+          </MdStatusBanner>
+        ) : null}
+
         <MdStatusBanner tone="info">
-          第三方插件与本工作台同级运行于 DSH，无法由本页直接一键安装或卸载。复制仓库安装地址或 AI 指令，在 DSH 侧栏「插件 → 添加插件」中即可安装；涉及社区未审核插件请注意核对源码。
+          {canManage
+            ? '可直接在本页一键安装或卸载校园扩展插件；安装社区未审核插件前请核对仓库源码。'
+            : '当前宿主未开放插件管理接口，无法直接一键安装或卸载。可复制仓库地址或 AI 指令，在 DSH 侧栏「插件 → 添加插件」中手动安装。'}
         </MdStatusBanner>
 
         {market?.warning ? <MdStatusBanner tone="warning">{market.warning}</MdStatusBanner> : null}
 
-        {showConnected ? (
-          <section className="uc-plugins-section" aria-label="已接入的外部插件">
+        {showInstalled ? (
+          <section className="uc-plugins-section" aria-label="已安装的扩展插件">
             <div className="uc-section-head">
-              <h2 className="uc-section-title">已接入的外部插件（{connectedFiltered.length}）</h2>
+              <h2 className="uc-section-title">已安装的扩展插件（{installedFiltered.length}）</h2>
             </div>
-            {connectedFiltered.length === 0 ? (
+            {installedFiltered.length === 0 ? (
               <div className="uc-surface-card uc-empty-state">
-                <span>尚未接入其他校园扩展插件。可以从下方插件市场安装，例如「NotifAI 全校公开通知」。</span>
+                <span>尚未安装其他校园扩展插件。可以从下方插件市场一键安装，例如「NotifAI 全校公开通知」。</span>
               </div>
             ) : (
               <div className="uc-plugins-grid">
-                {connectedFiltered.map(item => (
+                {installedFiltered.map(item => (
                   <PluginCard
                     key={item.id}
                     item={item}
-                    connectedInfo={item}
+                    connectedInfo={connectedById.get(item.id)}
+                    installedInfo={installedById.get(item.id)}
+                    canManage={canManage}
+                    busy={busyPluginId === item.id}
                     tabId={uiTabByPluginId.get(item.id)}
                     onSelectTab={onSelectTab}
+                    onRequestInstall={openInstallDialog}
+                    onRequestRemove={openRemoveDialog}
                     onShowSnackbar={onShowSnackbar}
                   />
                 ))}
@@ -287,8 +454,13 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                       key={item.id}
                       item={item}
                       connectedInfo={connectedById.get(item.id)}
-                      tabId={item.tab || uiTabByPluginId.get(item.id)}
+                      installedInfo={installedById.get(item.id)}
+                      canManage={canManage}
+                      busy={busyPluginId === item.id}
+                      tabId={uiTabByPluginId.get(item.id)}
                       onSelectTab={onSelectTab}
+                      onRequestInstall={openInstallDialog}
+                      onRequestRemove={openRemoveDialog}
                       onShowSnackbar={onShowSnackbar}
                     />
                   ))}
@@ -311,8 +483,13 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                       key={item.id}
                       item={item}
                       connectedInfo={connectedById.get(item.id)}
-                      tabId={item.tab || uiTabByPluginId.get(item.id)}
+                      installedInfo={installedById.get(item.id)}
+                      canManage={canManage}
+                      busy={busyPluginId === item.id}
+                      tabId={uiTabByPluginId.get(item.id)}
                       onSelectTab={onSelectTab}
+                      onRequestInstall={openInstallDialog}
+                      onRequestRemove={openRemoveDialog}
                       onShowSnackbar={onShowSnackbar}
                     />
                   ))}
@@ -338,8 +515,13 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                     key={item.repoUrl || item.id}
                     item={item}
                     connectedInfo={connectedById.get(item.id)}
+                    installedInfo={installedById.get(item.id)}
+                    canManage={canManage}
+                    busy={busyPluginId === item.id}
                     tabId={uiTabByPluginId.get(item.id)}
                     onSelectTab={onSelectTab}
+                    onRequestInstall={openInstallDialog}
+                    onRequestRemove={openRemoveDialog}
                     onShowSnackbar={onShowSnackbar}
                   />
                 ))}
@@ -367,6 +549,106 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
           </section>
         ) : null}
       </div>
+
+      <MdDialog
+        open={Boolean(dialogState)}
+        onClose={closeDialog}
+        closedBy={submitting ? 'none' : 'closerequest'}
+        title={dialogItem
+          ? (dialogState.mode === 'install' ? `安装「${dialogItem.name}」` : `卸载「${dialogItem.name}」`)
+          : ''}
+        footer={dialogItem ? (
+          <>
+            <MdButton variant="outlined" autoFocus disabled={submitting} onClick={closeDialog}>
+              取消
+            </MdButton>
+            {dialogState.mode === 'install' ? (
+              <MdButton variant="filled" disabled={submitting} onClick={() => void handleConfirmDialog()}>
+                {submitting ? '安装中…' : '确认安装'}
+              </MdButton>
+            ) : (
+              <MdButton variant="danger" disabled={submitting} onClick={() => void handleConfirmDialog()}>
+                {submitting ? '卸载中…' : '确认卸载'}
+              </MdButton>
+            )}
+          </>
+        ) : null}
+      >
+        {dialogItem ? (
+          <div className="uc-plugin-dialog-body">
+            {dialogState.mode === 'install' ? (
+              <>
+                <div className="uc-plugin-dialog-meta">
+                  <div>
+                    <span className="uc-muted">插件 ID：</span>
+                    <code className="uc-tabular">{dialogItem.id}</code>
+                  </div>
+                  {dialogItem.author ? (
+                    <div>
+                      <span className="uc-muted">作者：</span>
+                      <span>{dialogItem.author}</span>
+                    </div>
+                  ) : null}
+                  <div>
+                    <span className="uc-muted">审核状态：</span>
+                    <MdBadge tone={dialogTierMeta.tone}>{dialogTierMeta.label}</MdBadge>
+                  </div>
+                  {dialogItem.repoUrl ? (
+                    <div>
+                      <span className="uc-muted">源码仓库：</span>
+                      <SafeLink href={dialogItem.repoUrl} className="uc-link">{dialogItem.repo || dialogItem.repoUrl}</SafeLink>
+                    </div>
+                  ) : null}
+                </div>
+                {dialogItem.tier !== 'verified' ? (
+                  <MdStatusBanner tone="warning">
+                    该插件未经过主工作台维护者逐行安全审计，安装后将在本机 DSH 环境中运行其插件代码。确认安装前请先查看上方源码仓库。
+                  </MdStatusBanner>
+                ) : (
+                  <p className="uc-muted" style={{ margin: 0 }}>
+                    将优先校验并安装其 GitHub Release 安装包（无资产时从仓库安装），安装结果会同步到当前 DSH 配置。
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <p style={{ margin: 0 }}>
+                  将从当前 DSH 配置中移除扩展插件「{dialogItem.name}」。插件此前在本机保存的缓存与本地数据不会自动删除。
+                </p>
+                <div className="uc-plugin-dialog-meta">
+                  <div>
+                    <span className="uc-muted">插件 ID：</span>
+                    <code className="uc-tabular">{dialogItem.id}</code>
+                  </div>
+                  {dialogState.installedInfo?.version ? (
+                    <div>
+                      <span className="uc-muted">已装版本：</span>
+                      <span className="uc-tabular">{dialogState.installedInfo.version}</span>
+                    </div>
+                  ) : null}
+                </div>
+              </>
+            )}
+            {dialogError ? (
+              <MdStatusBanner
+                tone="error"
+                action={dialogError.fallbackCopyUrl ? (
+                  <MdButton
+                    variant="outlined"
+                    size="sm"
+                    icon={<CopyIcon size={14} />}
+                    onClick={() => void copyText(dialogError.fallbackCopyUrl, onShowSnackbar, '已复制安装地址')}
+                  >
+                    复制安装地址
+                  </MdButton>
+                ) : null}
+              >
+                {dialogError.message}
+              </MdStatusBanner>
+            ) : null}
+          </div>
+        ) : null}
+      </MdDialog>
     </div>
   );
 }

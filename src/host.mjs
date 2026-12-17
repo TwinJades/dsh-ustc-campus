@@ -29,6 +29,7 @@ import { createPlanner } from './planning.mjs';
 import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
 import { createExtensionHost } from './ext-host.mjs';
 import { createPluginMarket } from './plugin-market.mjs';
+import { createPluginInstaller } from './plugin-installer.mjs';
 import { createUpdater, readPackageInfo } from './updater.mjs';
 import { CampusInputError, classifyError, makeFault } from './faults.mjs';
 
@@ -128,6 +129,13 @@ export function apply(ctx, config) {
     createExams: cache => createExams({ observeCheck, currentEpoch: account.currentEpoch, withSchoolContext: school.withSchoolRequest, cache }) });
   const { exams } = personal;
   const pluginMarket = createPluginMarket({ dir, listConnectedPlugins: () => extRuntime.listPlugins() });
+  const pluginInstaller = createPluginInstaller({
+    ctx,
+    dir,
+    pluginMarket,
+    listConnectedPlugins: () => extRuntime.listPlugins(),
+    enabled: config?.selfUpdate !== false
+  });
   const updater = config?.selfUpdate === false ? null : createUpdater({
     ctx,
     dir,
@@ -140,7 +148,9 @@ export function apply(ctx, config) {
     ['onboarding-get', onboarding.get], ['onboarding-set', onboarding.set],
     ['feedback-preferences', feedback.preferences], ['feedback-set', feedback.setPreference],
     ['ext-plugins', () => ({ apiVersion: CAMPUS_API_VERSION, plugins: extRuntime.listPlugins() })],
-    ['plugin-market', (data) => pluginMarket.load({ force: data?.force === true })],
+    ['plugin-market', async (data) => pluginInstaller.enrichMarket(await pluginMarket.load({ force: data?.force === true }))],
+    ['plugin-install', (data) => pluginInstaller.install(data)],
+    ['plugin-remove', (data) => pluginInstaller.remove(data)],
     ['plugin-info', updater?.desktopInfo ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
   ]);
   if (updater) {

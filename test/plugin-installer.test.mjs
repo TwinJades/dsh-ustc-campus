@@ -1,0 +1,319 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { Readable } from 'node:stream';
+
+import { createPluginInstaller } from '../src/plugin-installer.mjs';
+import { CampusInputError } from '../src/faults.mjs';
+
+function makeTar(entries) {
+  const octal = (n, size) => n.toString(8).padStart(size - 1, '0') + '\0';
+  const out = [];
+  for (const item of entries) {
+    const header = Buffer.alloc(512);
+    const data = Buffer.from(item.data ?? '');
+    header.write(item.name ?? '', 0, 100);
+    header.write(octal(0o644, 8), 100);
+    header.write(octal(0, 8), 108);
+    header.write(octal(0, 8), 116);
+    header.write(octal(data.length, 12), 124);
+    header.write('        ', 148);
+    header.write(item.type ?? '0', 156);
+    header.write('ustar\0' + '00', 257);
+    let sum = 0;
+    for (const b of header) sum += b;
+    header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+    out.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
+  }
+  out.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(out));
+}
+
+function makeExtensionTgz({ name = 'dsh-ustc-notifai', version = '1.0.0-beta.1', dsh = { bundle: {} }, entryName = 'package/src/host.mjs' } = {}) {
+  return makeTar([
+    { name: 'package/package.json', data: JSON.stringify({ name, version, dsh }) },
+    { name: entryName, data: 'export function apply() {}\n' }
+  ]);
+}
+
+function mockMarket(overrides = {}) {
+  const data = {
+    builtin: [{ id: 'agenda', name: '日程', tier: 'builtin' }],
+    connected: [],
+    verified: [
+      {
+        id: 'dsh-ustc-notifai',
+        name: 'NotifAI 全校公开通知',
+        tier: 'verified',
+        repo: 'TwinJades/dsh-ustc-notifai',
+        repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai',
+        installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai'
+      }
+    ],
+    community: [
+      {
+        id: 'dorm-helper',
+        name: '宿舍助手',
+        tier: 'community',
+        repo: 'someone/dorm-helper',
+        repoUrl: 'https://github.com/someone/dorm-helper',
+        installUrl: 'https://github.com/someone/dorm-helper'
+      }
+    ],
+    discovered: [
+      {
+        id: 'topic-tool',
+        name: 'Topic 小工具',
+        tier: 'discover',
+        repo: 'someone/topic-tool',
+        repoUrl: 'https://github.com/someone/topic-tool',
+        installUrl: 'https://github.com/someone/topic-tool'
+      }
+    ],
+    ...overrides
+  };
+  return {
+    async load() {
+      return data;
+    }
+  };
+}
+
+test('pluginInstaller degrades gracefully when pluginManager is unavailable or disabled', async () => {
+  const market = mockMarket();
+  const marketData = await market.load();
+
+  const missingMgr = createPluginInstaller({
+    ctx: { get: () => undefined },
+    pluginMarket: market,
+    listConnectedPlugins: () => [{ id: 'dsh-ustc-notifai', name: 'NotifAI' }]
+  });
+  const enrichedMissing = await missingMgr.enrichMarket(marketData);
+  assert.equal(enrichedMissing.canManage, false);
+  assert.match(enrichedMissing.manageDisabledReason, /未开放插件管理器/);
+  assert.deepEqual(enrichedMissing.installed, []);
+  await assert.rejects(
+    () => missingMgr.install({ id: 'dsh-ustc-notifai', confirmed: true }),
+    CampusInputError
+  );
+  await assert.rejects(
+    () => missingMgr.remove({ id: 'dsh-ustc-notifai', confirmed: true }),
+    CampusInputError
+  );
+
+  const disabledMgr = createPluginInstaller({
+    ctx: { get: () => ({ listBundles: async () => [], installBundle: async () => {}, removeBundle: async () => {} }) },
+    pluginMarket: market,
+    enabled: false
+  });
+  const enrichedDisabled = await disabledMgr.enrichMarket(marketData);
+  assert.equal(enrichedDisabled.canManage, false);
+  assert.match(enrichedDisabled.manageDisabledReason, /已禁用/);
+});
+
+test('enrichMarket filters strictly to campus extensions and excludes host/system/unrelated bundles', async () => {
+  const market = mockMarket();
+  const bundles = [
+    { name: '@deepseek-ai/dsh-base', version: '0.2.2', source: 'npm', enabled: true, removable: false },
+    { name: 'dsh-ustc-campus', version: '1.0.0-beta.2', source: 'file:campus.tgz', enabled: true, removable: true },
+    { name: 'dsh-study', version: '1.0.0', source: 'github:DDNdles/dsh-study', enabled: true, removable: true },
+    { name: 'dsh-ustc-notifai', version: '1.0.0-beta.1', source: 'github:TwinJades/dsh-ustc-notifai', enabled: true, removable: true },
+    { name: 'aliased-topic', version: '0.1.0', source: 'github:someone/topic-tool', enabled: false, removable: true }
+  ];
+  const installer = createPluginInstaller({
+    ctx: {
+      get: name => name === 'pluginManager' ? ({
+        listBundles: async () => bundles,
+        installBundle: async () => ({ application: 'applied' }),
+        removeBundle: async () => ({ application: 'applied' })
+      }) : undefined
+    },
+    pluginMarket: market,
+    listConnectedPlugins: () => [{ id: 'dsh-ustc-notifai', name: 'NotifAI' }]
+  });
+
+  const enriched = await installer.enrichMarket(await market.load());
+  assert.equal(enriched.canManage, true);
+  assert.equal(enriched.manageDisabledReason, null);
+  assert.deepEqual(enriched.installed.map(item => item.id), ['dsh-ustc-notifai', 'aliased-topic']);
+  assert.equal(enriched.installed[0].connected, true);
+  assert.equal(enriched.installed[1].enabled, false);
+});
+
+test('install verifies confirmation, catalog membership, reserved IDs, and repo match', async () => {
+  const installer = createPluginInstaller({
+    ctx: {
+      get: () => ({
+        listBundles: async () => [],
+        installBundle: async () => ({ application: 'applied' }),
+        removeBundle: async () => ({ application: 'applied' })
+      })
+    },
+    pluginMarket: mockMarket()
+  });
+
+  await assert.rejects(() => installer.install({ id: 'dsh-ustc-notifai' }), /需要明确确认/);
+  await assert.rejects(() => installer.install({ id: 'dsh-ustc-campus', confirmed: true }), /受保护/);
+  await assert.rejects(() => installer.install({ id: 'agenda', confirmed: true }), /受保护/);
+  await assert.rejects(() => installer.install({ id: 'evil-pkg', confirmed: true }), /仅支持安装插件市场/);
+  await assert.rejects(() => installer.install({ id: 'dsh-ustc-notifai', repo: 'evil/fork', confirmed: true }), /不匹配/);
+});
+
+test('install downloads and verifies GitHub prerelease .tgz, handles restart-required, and cleans temp on tampered tar', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-ext-inst-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validBytes = makeExtensionTgz({ name: 'dsh-ustc-notifai', version: '1.0.0-beta.1' });
+  const badNameBytes = makeExtensionTgz({ name: 'wrong-plugin', version: '1.0.0' });
+  const traversalBytes = makeTar([
+    { name: 'package/../evil.txt', data: 'x' },
+    { name: 'package/package.json', data: JSON.stringify({ name: 'dsh-ustc-notifai', version: '1.0.0', dsh: { bundle: {} } }) }
+  ]);
+
+  let mode = 'valid';
+  const calls = [];
+  const fetchMock = async (url) => {
+    if (url.endsWith('/releases?per_page=5')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ([
+          {
+            tag_name: 'v1.0.0-beta.1',
+            draft: false,
+            prerelease: true,
+            assets: [{ name: 'dsh-ustc-notifai-1.0.0-beta.1.tgz', browser_download_url: 'https://github.com/TwinJades/dsh-ustc-notifai/releases/download/v1.0.0-beta.1/dsh-ustc-notifai-1.0.0-beta.1.tgz' }]
+          }
+        ])
+      };
+    }
+    if (url.includes('dsh-ustc-notifai-1.0.0-beta.1.tgz')) {
+      const payload = mode === 'valid' ? validBytes : mode === 'bad-name' ? badNameBytes : traversalBytes;
+      return { ok: true, status: 200, body: Readable.from([payload]) };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const bundles = [];
+  const installer = createPluginInstaller({
+    dir,
+    pluginMarket: mockMarket(),
+    fetch: fetchMock,
+    manager: {
+      listBundles: async () => bundles,
+      installBundle: async (spec, options) => {
+        calls.push({ spec, options });
+        bundles.push({ name: 'dsh-ustc-notifai', version: '1.0.0-beta.1', source: spec, removable: true });
+        return { application: 'restart-required', version: '1.0.0-beta.1' };
+      },
+      removeBundle: async () => ({ application: 'applied' })
+    }
+  });
+
+  // Tampered name rejected cleanly with fallback URL and no stray temp file
+  mode = 'bad-name';
+  const badRes = await installer.install({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.state, 'failed');
+  assert.match(badRes.message, /属于其他插件/);
+  assert.equal(badRes.fallbackCopyUrl, 'https://github.com/TwinJades/dsh-ustc-notifai');
+  assert.equal(readdirSync(join(dir, 'ext-packages')).length, 0);
+
+  // Path traversal rejected cleanly
+  mode = 'traversal';
+  const travRes = await installer.install({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(travRes.ok, false);
+  assert.match(travRes.message, /不安全路径/);
+  assert.equal(readdirSync(join(dir, 'ext-packages')).length, 0);
+
+  // Valid prerelease .tgz installed with restart-required
+  mode = 'valid';
+  const okRes = await installer.install({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.state, 'restart_required');
+  assert.equal(okRes.restartRequired, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].spec, /dsh-ustc-notifai-1\.0\.0-beta\.1\.tgz$/);
+  assert.deepEqual(calls[0].options, { enabled: true, expected: { name: 'dsh-ustc-notifai', version: '1.0.0-beta.1' } });
+
+  const marketAfter = await installer.enrichMarket(await mockMarket().load());
+  assert.equal(marketAfter.pendingRestart, true);
+
+  // Re-installing returns already_installed idempotently
+  const dupRes = await installer.install({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(dupRes.state, 'already_installed');
+});
+
+test('install falls back to github:owner/repo when repo has no release .tgz and enforces single-flight', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-ext-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let releaseInstall;
+  const specs = [];
+  const installer = createPluginInstaller({
+    dir,
+    pluginMarket: mockMarket(),
+    fetch: async () => ({ ok: true, status: 200, json: async () => [] }),
+    manager: {
+      listBundles: async () => [],
+      installBundle: async (spec) => {
+        specs.push(spec);
+        await new Promise(resolve => { releaseInstall = resolve; });
+        return { application: 'applied' };
+      },
+      removeBundle: async () => ({ application: 'applied' })
+    }
+  });
+
+  const firstPromise = installer.install({ id: 'dorm-helper', confirmed: true });
+  // Yield past async load & release check so inFlight is active
+  await new Promise(r => setTimeout(r, 20));
+  await assert.rejects(
+    () => installer.install({ id: 'topic-tool', confirmed: true }),
+    /正在执行插件操作/
+  );
+  releaseInstall();
+  const res = await firstPromise;
+  assert.equal(res.ok, true);
+  assert.equal(res.state, 'installed_hot');
+  assert.deepEqual(specs, ['github:someone/dorm-helper']);
+});
+
+test('remove protects non-campus/unremovable bundles and removes campus bundles cleanly', async () => {
+  const bundles = [
+    { name: 'dsh-study', version: '1.0.0', source: 'github:DDNdles/dsh-study', removable: true },
+    { name: 'dorm-helper', version: '0.2.0', source: 'github:someone/dorm-helper', removable: false },
+    { name: 'dsh-ustc-notifai', version: '1.0.0-beta.1', source: 'github:TwinJades/dsh-ustc-notifai', removable: true }
+  ];
+  const removed = [];
+  const installer = createPluginInstaller({
+    pluginMarket: mockMarket(),
+    manager: {
+      listBundles: async () => bundles,
+      installBundle: async () => ({ application: 'applied' }),
+      removeBundle: async (id) => {
+        removed.push(id);
+        const idx = bundles.findIndex(b => b.name === id);
+        if (idx !== -1) bundles.splice(idx, 1);
+        return { application: 'applied' };
+      }
+    }
+  });
+
+  await assert.rejects(() => installer.remove({ id: 'dsh-ustc-notifai' }), /需要明确确认/);
+  await assert.rejects(() => installer.remove({ id: 'dsh-ustc-campus', confirmed: true }), /不能卸载/);
+  await assert.rejects(() => installer.remove({ id: 'dsh-study', confirmed: true }), /仅允许卸载校园扩展插件/);
+  await assert.rejects(() => installer.remove({ id: 'dorm-helper', confirmed: true }), /不可移除/);
+
+  const okRes = await installer.remove({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.state, 'removed_hot');
+  assert.deepEqual(removed, ['dsh-ustc-notifai']);
+
+  const missingRes = await installer.remove({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(missingRes.ok, true);
+  assert.equal(missingRes.state, 'not_installed');
+});

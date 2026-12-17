@@ -445,8 +445,10 @@ test('PluginsView renders connected, verified, community, discovered, and builti
       status: 200,
       json: async () => ({
         value: {
+          canManage: false,
           builtin: [{ id: 'agenda', name: '日程与本地待办', summary: '周历与待办', category: '日程', tab: 'agenda', tier: 'builtin' }],
           connected: [],
+          installed: [],
           verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI 公开通知', summary: '全校 137 个通知源', tier: 'verified', category: '资讯', repo: 'TwinJades/dsh-ustc-notifai', repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', tab: 'notifai' }],
           community: [{ id: 'demo-comm', name: '社区插件示例', summary: '社区自荐测试', tier: 'community', repoUrl: 'https://github.com/example/demo', installUrl: 'https://github.com/example/demo' }],
           discovered: [{ id: 'demo-disc', name: 'GitHub Topic 示例', summary: 'Topic 发现测试', tier: 'discover', stars: 12, repoUrl: 'https://github.com/example/disc', installUrl: 'https://github.com/example/disc' }],
@@ -468,6 +470,101 @@ test('PluginsView renders connected, verified, community, discovered, and builti
   assert.ok(text.includes('GitHub 发现'));
   assert.ok(text.includes('内置模块'));
   assert.ok(text.includes('★ 12'));
+  assert.ok(text.includes('复制安装地址'));
+  assert.ok(text.includes('复制 AI 安装指令'));
+});
+
+test('PluginsView supports confirmed direct install and uninstall when canManage is true', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginsView.jsx');
+  const ops = [];
+  const snackbars = [];
+  let installed = [{ id: 'demo-comm', version: '0.1.0', enabled: true, removable: true, connected: false }];
+  let pendingRestart = false;
+
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    ops.push({ op, data });
+    if (op === 'plugin-market') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            canManage: true,
+            pendingRestart,
+            builtin: [{ id: 'agenda', name: '日程', summary: '周历', category: '日程', tab: 'agenda', tier: 'builtin' }],
+            connected: [],
+            installed,
+            verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI 公开通知', summary: '全校通知', tier: 'verified', category: '资讯', repo: 'TwinJades/dsh-ustc-notifai', repoUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', installUrl: 'https://github.com/TwinJades/dsh-ustc-notifai', tab: 'notifai' }],
+            community: [{ id: 'demo-comm', name: '社区插件示例', summary: '已安装未启用', tier: 'community', repo: 'example/demo-comm', repoUrl: 'https://github.com/example/demo-comm', installUrl: 'https://github.com/example/demo-comm' }],
+            discovered: [],
+            marketUrl: 'https://github.com/TwinJades/dsh-ustc-campus-plugins',
+            topic: 'dsh-ustc-campus-plugin'
+          }
+        })
+      };
+    }
+    if (op === 'plugin-install') {
+      installed = [...installed, { id: data.id, version: '1.0.0-beta.1', enabled: true, removable: true, connected: false }];
+      pendingRestart = true;
+      return { ok: true, status: 200, json: async () => ({ value: { ok: true, state: 'restart_required', id: data.id, restartRequired: true, message: '已安装，请重启生效' } }) };
+    }
+    if (op === 'plugin-remove') {
+      installed = installed.filter(i => i.id !== data.id);
+      return { ok: true, status: 200, json: async () => ({ value: { ok: true, state: 'removed_hot', id: data.id, restartRequired: false, message: '已卸载插件' } }) };
+    }
+    return { ok: false, status: 400, json: async () => ({}) };
+  };
+
+  const props = { active: true, onSelectTab() {}, onShowSnackbar: s => snackbars.push(s) };
+  const { PluginsView } = runBundled(code, runner.react, { fetch });
+  runner.mount(PluginsView, props);
+  await runner.flushEffects();
+  await runner.settle();
+
+  let rawTree = runner.render(PluginsView, props);
+  let tree = expandTree(rawTree);
+  const installBtn = runner.find(tree, n => n.props?.onClick && runner.textOf(n) === '安装')[0];
+  assert.ok(installBtn);
+  installBtn.props.onClick();
+
+  rawTree = runner.render(PluginsView, props);
+  const installDialog = runner.find(rawTree, n => n.type?.name === 'MdDialog')[0];
+  assert.equal(installDialog.props.open, true);
+  assert.equal(installDialog.props.title, '安装「NotifAI 公开通知」');
+  const confirmInstallBtn = runner.find(installDialog.props.footer, n => n.props?.onClick && runner.textOf(n) === '确认安装')[0];
+  assert.ok(confirmInstallBtn);
+  await confirmInstallBtn.props.onClick();
+  await runner.flushEffects();
+  await runner.settle();
+
+  assert.deepEqual(ops.find(x => x.op === 'plugin-install')?.data, {
+    id: 'dsh-ustc-notifai',
+    repo: 'TwinJades/dsh-ustc-notifai',
+    confirmed: true
+  });
+  assert.equal(snackbars.at(-1)?.message, '已安装，请重启生效');
+
+  rawTree = runner.render(PluginsView, props);
+  tree = expandTree(rawTree);
+  assert.ok(runner.textOf(tree).includes('请重启 DSH 使其生效'));
+  const removeBtn = runner.find(tree, n => n.props?.onClick && runner.textOf(n) === '卸载')[0];
+  assert.ok(removeBtn);
+  removeBtn.props.onClick();
+
+  rawTree = runner.render(PluginsView, props);
+  const removeDialog = runner.find(rawTree, n => n.type?.name === 'MdDialog')[0];
+  assert.equal(removeDialog.props.open, true);
+  assert.equal(removeDialog.props.title, '卸载「社区插件示例」');
+  const confirmRemoveBtn = runner.find(removeDialog.props.footer, n => n.props?.onClick && runner.textOf(n) === '确认卸载')[0];
+  assert.ok(confirmRemoveBtn);
+  await confirmRemoveBtn.props.onClick();
+  await runner.flushEffects();
+  await runner.settle();
+
+  assert.deepEqual(ops.find(x => x.op === 'plugin-remove')?.data, { id: 'demo-comm', confirmed: true });
+  assert.equal(snackbars.at(-1)?.message, '已卸载插件');
 });
 
 test('ServicesView mounts injected extension serviceCards and quickLinks with PluginErrorBoundary isolation', async () => {

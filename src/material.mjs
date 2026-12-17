@@ -3113,6 +3113,23 @@ ${coursePalette.map((_, slot) => `
   gap: 8px;
 }
 
+.uc-plugin-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.uc-plugin-dialog-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
 .uc-ext-error-card {
   padding: 16px;
   border-radius: var(--md-sys-shape-corner-large);

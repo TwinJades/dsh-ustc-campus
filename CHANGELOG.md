@@ -6,6 +6,11 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.2 — 2026-12-17
+
+- **「插件」页直接一键安装与安全卸载**：通过 DSH 宿主 `pluginManager` 服务，支持在工作台「插件」页识别当前 DSH 配置已安装的校园扩展插件，并提供带明确二次确认（未审核社区插件附带风险提示）的**一键安装**与**安全卸载**能力，以及需要重启时的顶栏提醒。
+- **安装校验与自动降级**：安装前优先从目标插件 GitHub Releases 拉取 `.tgz` 并执行 tar 结构、`package.json` 标识与 `dsh.bundle` 校验，无 Release 资产时自动回退到 `github:owner/repo`；卸载严格限定校园扩展白名单，绝不误删宿主组件或其他无关插件。当集成宿主未开放 `pluginManager` 时，自动优雅降级为复制仓库安装地址与 AI 安装指令。
+
 ## v1.0.0-beta.1 — 2026-12-17
 
 - **开放插件化架构（Campus Plugin API v1）**：参考 Magpie 扩展机制重构内核，暴露后端 `ustcCampusExt` 与前端 `ustcCampusUI` 扩展接口，支持第三方 DSH 插件注册独立工作台页签、校务页功能卡片、常用网站入口、应用内深链、完整本地推荐画像读写、本地日程读写、外部日程/待办数据源、自定义资讯源与账号非敏感生命周期事件，并自带 `onDispose` 逆序清理与 `PluginErrorBoundary` 崩溃隔离；`school.mjs` 统一身份认证、凭据库与浏览器页面保持核心黑盒，不向外部开放。
