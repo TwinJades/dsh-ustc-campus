@@ -2588,3 +2588,198 @@ test('AgendaView closes open youth-work detail and submission confirmation at th
   assert.equal(h.snackbars.length, 2);
   h.runner.unmount();
 });
+
+test('PluginsView renders MdSwitch on both builtin and installed external plugins and triggers plugin-toggle', async () => {
+  const runner = createHookRunner();
+  const code = await bundleClientModule('src/client/PluginsView.jsx');
+  const toggleOps = [];
+  const stateChanges = [];
+  const snackbars = [];
+  const pluginState = { disabledBuiltins: [], disabledExternals: [] };
+
+  const fetch = async (_url, init) => {
+    const { op, data } = JSON.parse(init.body);
+    if (op === 'plugin-market') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            canManage: true,
+            toggleMode: 'soft',
+            pluginState,
+            builtin: [
+              { id: 'agenda', name: '日程与本地待办', summary: '周历', category: '日程', tab: 'agenda', tier: 'builtin', enabled: true },
+              { id: 'campus-guides', name: '校园办事指南与网站导航', summary: '指南', category: '服务', tab: 'services', tier: 'builtin', enabled: true }
+            ],
+            connected: [{ id: 'dsh-ustc-notifai', name: 'NotifAI', summary: '通知', status: 'active' }],
+            installed: [{ id: 'dsh-ustc-notifai', version: '1.0.0-beta.1', enabled: true, removable: true, connected: true }],
+            verified: [{ id: 'dsh-ustc-notifai', name: 'NotifAI', summary: '通知', tier: 'verified', category: '资讯', repo: 'Enthusjast/dsh-ustc-notifai', repoUrl: 'https://github.com/Enthusjast/dsh-ustc-notifai', installUrl: 'https://github.com/Enthusjast/dsh-ustc-notifai' }],
+            community: [{ id: 'uninstalled-comm', name: '未安装插件', summary: '市场插件', tier: 'community', repo: 'someone/uninstalled-comm', repoUrl: 'https://github.com/someone/uninstalled-comm', installUrl: 'https://github.com/someone/uninstalled-comm' }],
+            discovered: [],
+            marketUrl: 'https://github.com/TwinJades/dsh-ustc-campus-plugins',
+            topic: 'dsh-ustc-campus-plugin'
+          }
+        })
+      };
+    }
+    if (op === 'plugin-toggle') {
+      toggleOps.push(data);
+      const nextBuiltins = new Set(pluginState.disabledBuiltins);
+      const nextExternals = new Set(pluginState.disabledExternals);
+      if (data.kind === 'builtin') {
+        if (data.enabled) nextBuiltins.delete(data.id);
+        else nextBuiltins.add(data.id);
+      } else {
+        if (data.enabled) nextExternals.delete(data.id);
+        else nextExternals.add(data.id);
+      }
+      pluginState.disabledBuiltins = [...nextBuiltins];
+      pluginState.disabledExternals = [...nextExternals];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          value: {
+            ok: true,
+            kind: data.kind,
+            id: data.id,
+            enabled: data.enabled,
+            mode: data.kind === 'builtin' ? 'builtin' : 'soft',
+            pluginState: { ...pluginState },
+            message: `${data.enabled ? '已开启' : '已关闭'} ${data.id}`
+          }
+        })
+      };
+    }
+    return { ok: false, status: 400, json: async () => ({}) };
+  };
+
+  const props = {
+    active: true,
+    pluginState,
+    onPluginStateChange: next => stateChanges.push(next),
+    onSelectTab() {},
+    onShowSnackbar: s => snackbars.push(s)
+  };
+  const { PluginsView } = runBundled(code, runner.react, { fetch });
+  runner.mount(PluginsView, props);
+  await runner.flushEffects();
+  await runner.settle();
+
+  let tree = expandTree(runner.render(PluginsView, props));
+  const switches = runner.find(tree, n => n.type === 'input' && n.props?.role === 'switch');
+  // 2 builtin plugins + 1 installed external plugin = 3 switches (NOT on uninstalled-comm)
+  assert.equal(switches.length, 3);
+  assert.ok(switches.every(sw => Object.hasOwn(sw.props, 'switch')));
+
+  // Toggle external plugin off
+  await switches[0].props.onChange({ target: { checked: false } });
+  await runner.flushEffects();
+  await runner.settle();
+
+  // Toggle builtin plugin `campus-guides` off
+  tree = expandTree(runner.render(PluginsView, props));
+  const switchesAfterExt = runner.find(tree, n => n.type === 'input' && n.props?.role === 'switch');
+  await switchesAfterExt[2].props.onChange({ target: { checked: false } });
+  await runner.flushEffects();
+  await runner.settle();
+
+  assert.deepEqual(toggleOps, [
+    { kind: 'external', id: 'dsh-ustc-notifai', enabled: false },
+    { kind: 'builtin', id: 'campus-guides', enabled: false }
+  ]);
+  assert.deepEqual(stateChanges.at(-1), {
+    disabledBuiltins: ['campus-guides'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  tree = expandTree(runner.render(PluginsView, props));
+  assert.ok(runner.textOf(tree).includes('已关闭'));
+});
+
+test('ServicesView and CampusApp hide disabled builtin modules, owned quick links, and disabled external tabs while keeping plugins tab', async () => {
+  const servicesRunner = createHookRunner();
+  const servicesCode = await bundleClientModule('src/client/ServicesView.jsx');
+  const { ServicesView } = runBundled(servicesCode, servicesRunner.react, {
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ value: {} }) })
+  });
+  const svTree = expandTree(servicesRunner.mount(ServicesView, {
+    active: false,
+    accountVersion: 0,
+    recoveryVersion: 0,
+    schoolStatus: { state: 'signed_out' },
+    disabledBuiltins: new Set(['transit', 'campus-guides', 'academics']),
+    disabledExternals: new Set()
+  }), 3);
+  const svText = servicesRunner.textOf(svTree);
+  assert.equal(svText.includes('校园班车速查'), false);
+  assert.equal(svText.includes('近期考试安排'), false);
+  assert.equal(svText.includes('我的科大'), false);
+  assert.equal(svText.includes('教务指南'), false);
+  // BlackBoard / Library / Materials-Reviews remain enabled
+  assert.equal(svText.includes('Blackboard'), true);
+  assert.equal(svText.includes('西区图书馆'), true);
+  assert.equal(svText.includes('评课社区'), true);
+
+  // CampusApp hides disabled tabs and keeps `plugins` tab even if all 9 built-ins are disabled
+  const appRunner = createHookRunner();
+  const sharedGlobal = {};
+  const extCode = await bundleClientModule('src/client/ext-ui.mjs');
+  const { getCampusUiRegistry } = runBundled(extCode, appRunner.react, { globalThis: sharedGlobal });
+  const reg = getCampusUiRegistry();
+  const disposeExtTab = reg.registerTab({
+    id: 'notifai',
+    pluginId: 'dsh-ustc-notifai',
+    label: '公开通知',
+    Component: () => appRunner.react.createElement('div', {}, 'NotifAI 面板')
+  });
+  try {
+    const appCode = await bundleClientModule('src/client/CampusApp.jsx');
+    const allNineBuiltins = [
+      'agenda', 'feed', 'academics', 'blackboard', 'youth',
+      'library', 'transit', 'materials-reviews', 'campus-guides'
+    ];
+    const fetch = async (_url, init) => {
+      const { op } = JSON.parse(init.body);
+      if (op === 'plugin-state') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            value: {
+              disabledBuiltins: allNineBuiltins,
+              disabledExternals: ['dsh-ustc-notifai']
+            }
+          })
+        };
+      }
+      if (op === 'plugin-market') {
+        return { ok: true, status: 200, json: async () => ({ value: { builtin: [], connected: [], installed: [], verified: [], community: [], discovered: [] } }) };
+      }
+      if (op === 'onboarding-get') {
+        return { ok: true, status: 200, json: async () => ({ value: { step: 0, started: true } }) };
+      }
+      if (op === 'school-status') {
+        return { ok: true, status: 200, json: async () => ({ value: { state: 'signed_out', accountEpoch: 0, sessionVersion: 1 } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ value: {} }) };
+    };
+    const { CampusApp } = runBundled(appCode, appRunner.react, {
+      globalThis: sharedGlobal,
+      window: { addEventListener() {}, removeEventListener() {} },
+      document: { head: null, hidden: false, addEventListener() {}, removeEventListener() {} },
+      setInterval: () => 0,
+      clearInterval() {},
+      fetch
+    });
+    appRunner.mount(CampusApp, {});
+    await appRunner.flushEffects();
+    await appRunner.settle();
+    const rendered = appRunner.render(CampusApp, {});
+    const nav = appRunner.find(rendered, n => n.type?.name === 'WorkbenchNav')[0];
+    assert.deepEqual([...nav.props.order], ['plugins']);
+    assert.equal(nav.props.active, 'plugins');
+  } finally {
+    disposeExtTab();
+  }
+});

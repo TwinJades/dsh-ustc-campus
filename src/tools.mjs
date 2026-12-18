@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { getBuiltinPlugin, ownerPluginOfNativeTool } from './builtin-plugins.mjs';
 import { registerCampusSkills } from './skills.mjs';
 import { calendarReceiptLink } from './result-links.mjs';
 import { conversationApproval } from './approval.mjs';
@@ -35,14 +36,22 @@ function stripFaultAndAttachReport(name, result, observe = null) {
 const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED',
   'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(code);
 export function apply(ctx) {
-  ctx.inject(['skills'], registerCampusSkills);
   const campus = ctx.ustcCampus;
+  ctx.inject(['skills'], (scope) => registerCampusSkills(scope, campus));
   const observe = typeof campus?.observeFault === 'function'
     ? (name, fault) => campus.observeFault(name, fault)
     : null;
+  function disabledPluginResult(toolName) {
+    const ownerId = ownerPluginOfNativeTool(toolName);
+    if (!ownerId || campus?.isPluginEnabled?.(ownerId) !== false) return null;
+    const pluginName = getBuiltinPlugin(ownerId)?.name || ownerId;
+    return JSON.stringify({ state: 'disabled', message: `内置模块「${pluginName}」已在「插件」页关闭，请先开启后再试。` });
+  }
   function register(name, description, parameters, run) {
     ctx.tools.register(defineTool({ name, description, parameters, output: toolOutput,
       async execute(args,exec) {
+        const disabled = disabledPluginResult(name);
+        if (disabled) return disabled;
         try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,exec), observe)); }
         catch (error) {
           if (error?.name === 'CampusInputError') return JSON.stringify({ state: 'invalid', message: error.message });
@@ -79,6 +88,8 @@ export function apply(ctx) {
     ]) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
+          const disabled = disabledPluginResult(name);
+          if (disabled) return disabled;
           if(!exec.agent || exec.agent.session.header.origin==='subagent') return JSON.stringify({state:'unavailable',message:'请在主对话中提交。'});
           try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,conversationApproval(scope,exec),exec.signal), observe)); }
           catch(error) {
@@ -104,6 +115,8 @@ export function apply(ctx) {
         planId: optional('仅用于核对上次提交结果；提供时不得再传 mode、itemId、worksName 或 filePaths')
       }, output: toolOutput,
       async execute(args, exec) {
+        const disabled = disabledPluginResult('campus_submit_youth_work');
+        if (disabled) return disabled;
         if (!exec.agent || exec.agent.session.header.origin === 'subagent') return JSON.stringify({ state:'unavailable', message:'请在主对话中办理。' });
         if (args.planId !== undefined) {
           if (args.mode !== undefined || args.itemId !== undefined || args.worksName !== undefined || args.filePaths !== undefined) {

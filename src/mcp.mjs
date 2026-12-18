@@ -46,6 +46,7 @@ import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.m
 import { sanitizeText } from './public-fetch.mjs';
 import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
+import { getBuiltinPlugin } from './builtin-plugins.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, BLACKBOARD_LOGIN_LINK, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
@@ -1124,6 +1125,23 @@ function registerTools(server) {
         const effectiveScope = scope ?? (
           hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all'
         );
+        const stateReply = await requestHost('plugin-state', {});
+        const disabledBuiltins = new Set(
+          stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
+            ? stateReply.value.disabledBuiltins
+            : []
+        );
+        const feedDisabled = disabledBuiltins.has('feed');
+        const materialsDisabled = disabledBuiltins.has('materials-reviews');
+        if (effectiveScope === 'feed' && feedDisabled) {
+          return errorResult(`内置模块「${getBuiltinPlugin('feed')?.name || '校园资讯与推荐'}」已在「插件」页关闭，请先开启后再试。`);
+        }
+        if (effectiveScope === 'materials' && materialsDisabled) {
+          return errorResult(`内置模块「${getBuiltinPlugin('materials-reviews')?.name || '也西书架与评课社区'}」已在「插件」页关闭，请先开启后再试。`);
+        }
+        if (effectiveScope === 'all' && feedDisabled && materialsDisabled) {
+          return errorResult('内置模块「校园资讯与推荐」与「也西书架与评课社区」均已在「插件」页关闭，请先开启后再试。');
+        }
         const result = {
           timezone: 'Asia/Shanghai',
           feed: null,
@@ -1131,7 +1149,7 @@ function registerTools(server) {
         };
         let feedFault = null;
         let materialsFault = null;
-        if (effectiveScope !== 'materials') {
+        if (effectiveScope !== 'materials' && !feedDisabled) {
           const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit,
             recordSearch: Boolean(keyword), searchChannel: 'chat' });
           if (hostReply.ok && hostReply.value && Array.isArray(hostReply.value.items)) {
@@ -1168,7 +1186,7 @@ function registerTools(server) {
             feedFault = sanitizeFault(feed.fault);
           }
         }
-        if (effectiveScope !== 'feed' && hasQuery) {
+        if (effectiveScope !== 'feed' && hasQuery && !materialsDisabled) {
           const matRaw = await getCampus().lookup(query.trim());
           materialsFault = sanitizeFault(matRaw?.fault);
           result.materials = materialsResult(matRaw);
@@ -1210,6 +1228,11 @@ function registerTools(server) {
       }
     },
     async ({ query, teachers, courseId, limit, reviewLimit, excerptChars }) => {
+      const stateReply = await requestHost('plugin-state', {});
+      if (stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
+        && stateReply.value.disabledBuiltins.includes('materials-reviews')) {
+        return errorResult(`内置模块「${getBuiltinPlugin('materials-reviews')?.name || '也西书架与评课社区'}」已在「插件」页关闭，请先开启后再试。`);
+      }
       if (!courseId && !(typeof query === 'string' && query.trim())) {
         return errorResult('请提供课程名/课程号，或评课社区课程 ID。');
       }

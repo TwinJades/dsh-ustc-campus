@@ -5,6 +5,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { createHash, randomUUID } from 'node:crypto';
+import { getBuiltinPlugin, isBuiltinPluginId } from './builtin-plugins.mjs';
 import { CampusInputError } from './faults.mjs';
 
 export const MAIN_PLUGIN_ID = 'dsh-ustc-campus';
@@ -647,6 +648,7 @@ export function createPluginInstaller({
   ctx = null,
   dir = null,
   pluginMarket,
+  pluginState = null,
   listConnectedPlugins = () => [],
   fetch = globalThis.fetch,
   enabled = true,
@@ -656,6 +658,13 @@ export function createPluginInstaller({
   let pendingRestart = false;
 
   const getManager = () => (enabled ? managerOf(ctx, manager) : null);
+
+  function detectToggleCapability(mgr) {
+    if (!mgr) return 'soft';
+    if (typeof mgr.setBundleEnabled === 'function') return 'setBundleEnabled';
+    if (typeof mgr.enableBundle === 'function' && typeof mgr.disableBundle === 'function') return 'enableDisable';
+    return 'soft';
+  }
 
   async function listBundlesSafe(mgr) {
     if (!mgr) return [];
@@ -685,23 +694,41 @@ export function createPluginInstaller({
         .map(item => [item.id, item])
     );
 
+    const stateSnapshot = pluginState?.snapshot() ?? { disabledBuiltins: [], disabledExternals: [] };
+    const toggleCap = detectToggleCapability(mgr);
+    const toggleMode = toggleCap === 'soft' ? 'soft' : 'host';
+    const builtin = (Array.isArray(marketData?.builtin) ? marketData.builtin : []).map(item => ({
+      ...item,
+      enabled: pluginState ? pluginState.isBuiltinEnabled(item.id) : true
+    }));
+
     const bundles = mgr ? await listBundlesSafe(mgr) : [];
     const installed = bundles
       .filter(bundle => isCampusBundle(bundle, { connectedIds, catalogById, catalogRepoSet }) || blockedById.has(bundle?.name))
-      .map(bundle => ({
-        id: bundle.name,
-        version: typeof bundle.version === 'string' && bundle.version ? bundle.version : null,
-        source: typeof bundle.source === 'string' && bundle.source ? bundle.source : null,
-        enabled: bundle.enabled !== false,
-        removable: bundle.removable !== false,
-        connected: connectedIds.has(bundle.name),
-        blockedReason: blockedById.get(bundle.name)?.reason ?? null
-      }));
+      .map(bundle => {
+        const hostEnabled = bundle.enabled !== false;
+        const softEnabled = pluginState ? pluginState.isExternalEnabled(bundle.name) : true;
+        return {
+          id: bundle.name,
+          version: typeof bundle.version === 'string' && bundle.version ? bundle.version : null,
+          source: typeof bundle.source === 'string' && bundle.source ? bundle.source : null,
+          enabled: hostEnabled && softEnabled,
+          hostEnabled,
+          softEnabled,
+          toggleMode,
+          removable: bundle.removable !== false,
+          connected: connectedIds.has(bundle.name),
+          blockedReason: blockedById.get(bundle.name)?.reason ?? null
+        };
+      });
 
     return {
       ...marketData,
+      builtin,
       canManage,
       manageDisabledReason,
+      toggleMode,
+      pluginState: stateSnapshot,
       installed,
       inFlight: inFlight ? { ...inFlight } : null,
       pendingRestart
@@ -915,6 +942,7 @@ export function createPluginInstaller({
       }
 
       if (result?.application === 'applied') {
+        pluginState?.clearExternal(data.id);
         return {
           ok: true,
           state: 'removed_hot',
@@ -924,6 +952,7 @@ export function createPluginInstaller({
         };
       }
       if (result?.application === 'restart-required') {
+        pluginState?.clearExternal(data.id);
         pendingRestart = true;
         return {
           ok: true,
@@ -945,5 +974,117 @@ export function createPluginInstaller({
     }
   }
 
-  return { enrichMarket, install, remove };
+  async function toggle(data = {}) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new CampusInputError('开关参数无效');
+    }
+    const kind = data.kind;
+    const id = typeof data.id === 'string' ? data.id.trim() : '';
+    const nextEnabled = data.enabled;
+    if ((kind !== 'builtin' && kind !== 'external') || !id || typeof nextEnabled !== 'boolean') {
+      throw new CampusInputError('开关参数无效');
+    }
+    if (!pluginState) {
+      throw new CampusInputError('当前模式未启用插件开关持久化');
+    }
+
+    if (kind === 'builtin') {
+      const meta = getBuiltinPlugin(id);
+      if (!meta) throw new CampusInputError('未知的内置模块');
+      const snapshot = pluginState.setBuiltinEnabled(id, nextEnabled);
+      return {
+        ok: true,
+        kind: 'builtin',
+        id,
+        enabled: nextEnabled,
+        mode: 'builtin',
+        restartRequired: false,
+        pluginState: snapshot,
+        message: nextEnabled ? `已开启内置模块「${meta.name}」` : `已关闭内置模块「${meta.name}」`
+      };
+    }
+
+    if (!isManageableId(id)) {
+      throw new CampusInputError('不能停用主工作台或受保护的系统组件');
+    }
+
+    const connected = listConnectedPlugins();
+    const displayName = connected.find(item => item?.id === id)?.name || id;
+    const mgr = getManager();
+    const cap = detectToggleCapability(mgr);
+
+    if (cap === 'setBundleEnabled' || cap === 'enableDisable') {
+      let result;
+      try {
+        result = cap === 'setBundleEnabled'
+          ? await mgr.setBundleEnabled(id, nextEnabled)
+          : await (nextEnabled ? mgr.enableBundle(id) : mgr.disableBundle(id));
+      } catch (error) {
+        return {
+          ok: false,
+          kind: 'external',
+          id,
+          enabled: !nextEnabled,
+          mode: 'host',
+          restartRequired: false,
+          pluginState: pluginState.snapshot(),
+          message: `${nextEnabled ? '开启' : '停用'}「${displayName}」失败：${clean(error?.message || '未知错误')}`
+        };
+      }
+      const application = result?.application;
+      if (application === 'restart-required') {
+        pendingRestart = true;
+        const snapshot = pluginState.setExternalEnabled(id, nextEnabled);
+        return {
+          ok: true,
+          kind: 'external',
+          id,
+          enabled: nextEnabled,
+          mode: 'host',
+          restartRequired: true,
+          pluginState: snapshot,
+          message: `${nextEnabled ? '已启用' : '已停用'}「${displayName}」，请重启 DSH 生效`
+        };
+      }
+      if ((!application && result?.ok !== false && !result?.error) || application === 'applied') {
+        const snapshot = pluginState.setExternalEnabled(id, nextEnabled);
+        return {
+          ok: true,
+          kind: 'external',
+          id,
+          enabled: nextEnabled,
+          mode: 'host',
+          restartRequired: false,
+          pluginState: snapshot,
+          message: `${nextEnabled ? '已启用' : '已停用'}「${displayName}」`
+        };
+      }
+      return {
+        ok: false,
+        kind: 'external',
+        id,
+        enabled: !nextEnabled,
+        mode: 'host',
+        restartRequired: false,
+        pluginState: pluginState.snapshot(),
+        message: `${nextEnabled ? '开启' : '停用'}「${displayName}」失败：${diagnosticOf(result)}`
+      };
+    }
+
+    const snapshot = pluginState.setExternalEnabled(id, nextEnabled);
+    return {
+      ok: true,
+      kind: 'external',
+      id,
+      enabled: nextEnabled,
+      mode: 'soft',
+      restartRequired: false,
+      pluginState: snapshot,
+      message: nextEnabled
+        ? `已开启扩展「${displayName}」的工作台接入`
+        : `已关闭扩展「${displayName}」的工作台接入（若含独立 AI 工具，可在 DSH 侧栏插件页同步停用）`
+    };
+  }
+
+  return { enrichMarket, install, remove, toggle };
 }

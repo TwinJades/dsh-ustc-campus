@@ -3060,13 +3060,125 @@ ${coursePalette.map((_, slot) => `
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
+  transition: opacity var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.uc-plugin-card--disabled {
+  opacity: 0.78;
 }
 
 .uc-plugin-card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  gap: 10px;
+}
+
+.uc-plugin-card-controls {
+  display: flex;
+  align-items: center;
   gap: 8px;
+  flex: none;
+}
+
+.uc-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+}
+
+.uc-switch--disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.uc-switch-input {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+  accent-color: var(--md-sys-color-primary);
+}
+
+.uc-switch-track {
+  position: relative;
+  display: inline-block;
+  inline-size: 46px;
+  block-size: 26px;
+  border: 2px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-outline);
+  transition:
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.uc-switch:hover .uc-switch-track {
+  border-color: var(--md-sys-color-on-surface-variant);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.uc-switch-thumb {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 4px;
+  inline-size: 14px;
+  block-size: 14px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: currentColor;
+  translate: 0 -50%;
+  transition:
+    inset-inline-start var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    inline-size var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    block-size var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.uc-switch-input:checked + .uc-switch-track {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.uc-switch-input:checked + .uc-switch-track .uc-switch-thumb {
+  inset-inline-start: 20px;
+  inline-size: 20px;
+  block-size: 20px;
+}
+
+.uc-switch-input:focus-visible + .uc-switch-track {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .uc-switch-track {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+
+  .uc-switch-input:checked + .uc-switch-track {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uc-plugin-card,
+  .uc-switch-track,
+  .uc-switch-thumb {
+    transition: none;
+  }
 }
 
 .uc-plugin-title-group {

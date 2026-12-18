@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { BUILTIN_PLUGINS as REGISTRY_BUILTIN_PLUGINS, publicBuiltinSummary } from './builtin-plugins.mjs';
 import { sanitizeText } from './public-fetch.mjs';
 
 export const MARKET_REPO = 'TwinJades/dsh-ustc-campus-plugins';
@@ -20,16 +21,7 @@ const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
-export const BUILTIN_PLUGINS = Object.freeze([
-  { id: 'agenda', name: '日程与本地待办', summary: '北京时间周历、.ics 导入、本地待办与便笺、综合日程规划。', category: '日程', tab: 'agenda', tier: 'builtin' },
-  { id: 'feed', name: '校园资讯与推荐', summary: '25 个官方及校内公开资讯源、自定义订阅、本地兴趣画像排序。', category: '资讯', tab: 'feed', tier: 'builtin' },
-  { id: 'academics', name: '教务与个人学业', summary: '课表同步、成绩与 GPA 查询、培养方案核算、近期考试安排。', category: '教务', tab: 'services', tier: 'builtin' },
-  { id: 'blackboard', name: 'Blackboard 课程作业', summary: '当前学期课程与作业截止同步、提交状态核对与附件提交。', category: '学习', tab: 'agenda', tier: 'builtin' },
-  { id: 'youth', name: '青春科大第二课堂', summary: '二课活动检索、五育学时、对话/桌面报名取消与作品提交。', category: '活动', tab: 'feed', tier: 'builtin' },
-  { id: 'library', name: '西区与高新图书馆', summary: '学习空间分类、实时占用查询与研讨室预约/取消。', category: '场地', tab: 'services', tier: 'builtin' },
-  { id: 'transit', name: '校园班车时刻', summary: '各校区及高新/先研院/太湖路班车时刻、节假日年表与换乘建议。', category: '生活', tab: 'services', tier: 'builtin' },
-  { id: 'materials-reviews', name: '也西书架与评课社区', summary: '公开课程资料检索与 USTC 评课社区公开评分和点评查询。', category: '学习', tab: 'services', tier: 'builtin' }
-]);
+export const BUILTIN_PLUGINS = Object.freeze(REGISTRY_BUILTIN_PLUGINS.map(publicBuiltinSummary));
 
 function safeHttps(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return null;

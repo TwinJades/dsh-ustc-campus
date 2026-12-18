@@ -85,9 +85,36 @@ const manuals = [
   }
 ];
 
-export function registerCampusSkills(ctx) {
+export function registerCampusSkills(ctx, campus = ctx?.ustcCampus) {
   const ref = `v${readPackageInfo().version}`;
-  for (const skill of [guidelines, sites]) ctx.skills.register({ ...skill, source: 'bundled' });
+  const guideDisposers = [];
+
+  function syncGuides(enabled) {
+    if (enabled) {
+      if (guideDisposers.length > 0) return;
+      for (const skill of [guidelines, sites]) {
+        const dispose = ctx.skills.register({ ...skill, source: 'bundled' });
+        if (typeof dispose === 'function') guideDisposers.push(dispose);
+      }
+      return;
+    }
+    while (guideDisposers.length) {
+      const dispose = guideDisposers.pop();
+      try { dispose(); } catch { /* isolate skill unregister error */ }
+    }
+  }
+
+  syncGuides(campus?.isPluginEnabled?.('campus-guides') !== false);
+  const unsubscribe = campus?.onPluginStateChange?.((snap) => {
+    syncGuides(!snap?.disabledBuiltins?.includes('campus-guides'));
+  });
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try { unsubscribe?.(); } catch { /* isolate */ }
+      syncGuides(false);
+    });
+  }
+
   for (const { name, description, file, guidance } of manuals) {
     const path = `${ref}/docs/${file}`;
     ctx.skills.register({

@@ -932,7 +932,7 @@ export function AgendaView({
               <summary>同步时间</summary>
               {Object.entries({school:'课表',exams:'考试',youth:'二课',assignments:'BB 作业',west:'西区图书馆',hs:'高新图书馆'}).map(([key,label]) => {
                 const source = agenda.freshness[key];
-                if (!source) return null;
+                if (!source || source.disabled) return null;
                 return <div key={key}>{label}：{source.at ? shIsoDate(source.at) + ' ' + shClock(source.at) : '尚未完整同步'}{source.at && source.stale ? '（旧缓存）' : ''}</div>;
               })}
             </details>

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { campusApi } from './api.mjs';
+import { campusApi, triggerAgendaRefresh } from './api.mjs';
 import { getCampusUiRegistry } from './ext-ui.mjs';
 import {
   CopyIcon,
@@ -15,6 +15,7 @@ import {
   MdDialog,
   MdSegmentedButton,
   MdStatusBanner,
+  MdSwitch,
   SafeLink
 } from './ui.jsx';
 
@@ -52,9 +53,14 @@ function PluginCard({
   connectedInfo,
   installedInfo,
   canManage,
+  canToggle = false,
+  enabled = true,
+  canOpenTab = true,
+  toggling = false,
   busy,
   tabId,
   onSelectTab,
+  onToggle,
   onRequestInstall,
   onRequestRemove,
   onShowSnackbar
@@ -68,9 +74,10 @@ function PluginCard({
   const isInstalled = Boolean(installedInfo);
   const isFailed = connectedInfo?.status === 'failed';
   const versionText = installedInfo?.version || item.version;
+  const isDisabled = canToggle && !enabled;
 
   return (
-    <article className="uc-surface-card uc-plugin-card">
+    <article className={`uc-surface-card uc-plugin-card ${isDisabled ? 'uc-plugin-card--disabled' : ''}`.trim()}>
       <header className="uc-plugin-card-head">
         <div className="uc-plugin-title-group">
           <h3 className="uc-plugin-title">{item.name}</h3>
@@ -79,6 +86,8 @@ function PluginCard({
             {item.category ? <MdBadge tone="neutral">{item.category}</MdBadge> : null}
             {installedInfo?.blockedReason ? (
               <MdBadge tone="error">已安全下架 · 建议卸载</MdBadge>
+            ) : isDisabled ? (
+              <MdBadge tone="neutral">已关闭</MdBadge>
             ) : isConnected ? (
               <MdBadge tone={isFailed ? 'error' : 'success'}>
                 {isFailed ? '接入异常' : '已接入'}
@@ -88,10 +97,22 @@ function PluginCard({
             ) : null}
           </div>
         </div>
-        {item.stars != null ? (
-          <span className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-label-medium-size)' }}>
-            ★ {item.stars}
-          </span>
+        {(item.stars != null || canToggle) ? (
+          <div className="uc-plugin-card-controls">
+            {item.stars != null ? (
+              <span className="uc-muted uc-tabular" style={{ fontSize: 'var(--md-sys-typescale-label-medium-size)' }}>
+                ★ {item.stars}
+              </span>
+            ) : null}
+            {canToggle ? (
+              <MdSwitch
+                checked={enabled}
+                disabled={busy || toggling}
+                label={`${enabled ? '关闭' : '开启'} ${item.name}`}
+                onChange={(nextChecked) => onToggle?.(nextChecked)}
+              />
+            ) : null}
+          </div>
         ) : null}
       </header>
 
@@ -105,7 +126,7 @@ function PluginCard({
       </div>
 
       <footer className="uc-plugin-actions">
-        {tabId && (item.tier === 'builtin' || isConnected) && typeof onSelectTab === 'function' ? (
+        {tabId && canOpenTab && !isDisabled && (item.tier === 'builtin' || isConnected) && typeof onSelectTab === 'function' ? (
           <MdButton variant="filled" size="sm" onClick={() => onSelectTab(tabId)}>
             打开页面
           </MdButton>
@@ -180,7 +201,7 @@ function PluginCard({
   );
 }
 
-export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
+export function PluginsView({ active, pluginState, onPluginStateChange, onSelectTab, onShowSnackbar }) {
   const registry = useMemo(() => getCampusUiRegistry(), []);
   const uiSnapshot = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
 
@@ -190,19 +211,66 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
   const [query, setQuery] = useState('');
   const [dialogState, setDialogState] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const [togglingId, setTogglingId] = useState(null);
   const [dialogError, setDialogError] = useState(null);
+
+  const effectivePluginState = market?.pluginState ?? pluginState;
+  const disabledBuiltins = useMemo(
+    () => new Set(Array.isArray(effectivePluginState?.disabledBuiltins) ? effectivePluginState.disabledBuiltins : []),
+    [effectivePluginState?.disabledBuiltins]
+  );
+  const disabledExternals = useMemo(
+    () => new Set(Array.isArray(effectivePluginState?.disabledExternals) ? effectivePluginState.disabledExternals : []),
+    [effectivePluginState?.disabledExternals]
+  );
 
   const loadMarket = useCallback(async (force = false) => {
     setLoading(true);
     try {
       const data = await campusApi('plugin-market', { force });
       setMarket(data);
+      if (data?.pluginState) onPluginStateChange?.(data.pluginState);
     } catch (error) {
       onShowSnackbar?.({ message: error?.message || '读取插件列表失败' });
     } finally {
       setLoading(false);
     }
-  }, [onShowSnackbar]);
+  }, [onPluginStateChange, onShowSnackbar]);
+
+  const handleToggle = useCallback(async (kind, item, nextEnabled) => {
+    if (togglingId) return;
+    setTogglingId(item.id);
+    try {
+      const payload = await campusApi('plugin-toggle', { kind, id: item.id, enabled: nextEnabled });
+      if (payload?.ok) {
+        if (payload.pluginState) onPluginStateChange?.(payload.pluginState);
+        setMarket((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            ...(payload.pluginState ? { pluginState: payload.pluginState } : {}),
+            ...(payload.restartRequired ? { pendingRestart: true } : {}),
+            builtin: (prev.builtin ?? []).map(entry => (
+              kind === 'builtin' && entry.id === item.id ? { ...entry, enabled: nextEnabled } : entry
+            )),
+            installed: (prev.installed ?? []).map(entry => (
+              kind === 'external' && entry.id === item.id ? { ...entry, enabled: nextEnabled } : entry
+            ))
+          };
+        });
+        if (kind === 'external' || ['agenda', 'academics', 'blackboard', 'youth', 'library'].includes(item.id)) {
+          triggerAgendaRefresh();
+        }
+        onShowSnackbar?.({ message: payload.message || (nextEnabled ? '已开启' : '已关闭') });
+      } else {
+        onShowSnackbar?.({ message: payload?.message || '切换插件状态失败' });
+      }
+    } catch (error) {
+      onShowSnackbar?.({ message: error?.message || '切换插件状态失败' });
+    } finally {
+      setTogglingId(null);
+    }
+  }, [togglingId, onPluginStateChange, onShowSnackbar]);
 
   useEffect(() => {
     if (active && !market) void loadMarket(false);
@@ -438,21 +506,29 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
               </div>
             ) : (
               <div className="uc-plugins-grid">
-                {installedFiltered.map(item => (
-                  <PluginCard
-                    key={item.id}
-                    item={item}
-                    connectedInfo={connectedById.get(item.id)}
-                    installedInfo={installedById.get(item.id)}
-                    canManage={canManage}
-                    busy={busyPluginId === item.id}
-                    tabId={uiTabByPluginId.get(item.id)}
-                    onSelectTab={onSelectTab}
-                    onRequestInstall={openInstallDialog}
-                    onRequestRemove={openRemoveDialog}
-                    onShowSnackbar={onShowSnackbar}
-                  />
-                ))}
+                {installedFiltered.map(item => {
+                  const instInfo = installedById.get(item.id);
+                  const isExtEnabled = (instInfo ? instInfo.enabled !== false : true) && !disabledExternals.has(item.id);
+                  return (
+                    <PluginCard
+                      key={item.id}
+                      item={item}
+                      connectedInfo={connectedById.get(item.id)}
+                      installedInfo={instInfo}
+                      canManage={canManage}
+                      canToggle
+                      enabled={isExtEnabled}
+                      toggling={togglingId === item.id}
+                      onToggle={(next) => void handleToggle('external', item, next)}
+                      busy={busyPluginId === item.id}
+                      tabId={uiTabByPluginId.get(item.id)}
+                      onSelectTab={onSelectTab}
+                      onRequestInstall={openInstallDialog}
+                      onRequestRemove={openRemoveDialog}
+                      onShowSnackbar={onShowSnackbar}
+                    />
+                  );
+                })}
               </div>
             )}
           </section>
@@ -470,21 +546,30 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                 </div>
               ) : (
                 <div className="uc-plugins-grid">
-                  {verifiedItems.map(item => (
-                    <PluginCard
-                      key={item.id}
-                      item={item}
-                      connectedInfo={connectedById.get(item.id)}
-                      installedInfo={installedById.get(item.id)}
-                      canManage={canManage}
-                      busy={busyPluginId === item.id}
-                      tabId={uiTabByPluginId.get(item.id)}
-                      onSelectTab={onSelectTab}
-                      onRequestInstall={openInstallDialog}
-                      onRequestRemove={openRemoveDialog}
-                      onShowSnackbar={onShowSnackbar}
-                    />
-                  ))}
+                  {verifiedItems.map(item => {
+                    const instInfo = installedById.get(item.id);
+                    const connInfo = connectedById.get(item.id);
+                    const showSwitch = Boolean(instInfo || connInfo);
+                    return (
+                      <PluginCard
+                        key={item.id}
+                        item={item}
+                        connectedInfo={connInfo}
+                        installedInfo={instInfo}
+                        canManage={canManage}
+                        canToggle={showSwitch}
+                        enabled={(instInfo ? instInfo.enabled !== false : true) && !disabledExternals.has(item.id)}
+                        toggling={togglingId === item.id}
+                        onToggle={(next) => void handleToggle('external', item, next)}
+                        busy={busyPluginId === item.id}
+                        tabId={uiTabByPluginId.get(item.id)}
+                        onSelectTab={onSelectTab}
+                        onRequestInstall={openInstallDialog}
+                        onRequestRemove={openRemoveDialog}
+                        onShowSnackbar={onShowSnackbar}
+                      />
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -499,21 +584,30 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
                 </div>
               ) : (
                 <div className="uc-plugins-grid">
-                  {communityItems.map(item => (
-                    <PluginCard
-                      key={item.id}
-                      item={item}
-                      connectedInfo={connectedById.get(item.id)}
-                      installedInfo={installedById.get(item.id)}
-                      canManage={canManage}
-                      busy={busyPluginId === item.id}
-                      tabId={uiTabByPluginId.get(item.id)}
-                      onSelectTab={onSelectTab}
-                      onRequestInstall={openInstallDialog}
-                      onRequestRemove={openRemoveDialog}
-                      onShowSnackbar={onShowSnackbar}
-                    />
-                  ))}
+                  {communityItems.map(item => {
+                    const instInfo = installedById.get(item.id);
+                    const connInfo = connectedById.get(item.id);
+                    const showSwitch = Boolean(instInfo || connInfo);
+                    return (
+                      <PluginCard
+                        key={item.id}
+                        item={item}
+                        connectedInfo={connInfo}
+                        installedInfo={instInfo}
+                        canManage={canManage}
+                        canToggle={showSwitch}
+                        enabled={(instInfo ? instInfo.enabled !== false : true) && !disabledExternals.has(item.id)}
+                        toggling={togglingId === item.id}
+                        onToggle={(next) => void handleToggle('external', item, next)}
+                        busy={busyPluginId === item.id}
+                        tabId={uiTabByPluginId.get(item.id)}
+                        onSelectTab={onSelectTab}
+                        onRequestInstall={openInstallDialog}
+                        onRequestRemove={openRemoveDialog}
+                        onShowSnackbar={onShowSnackbar}
+                      />
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -531,21 +625,30 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
               </div>
             ) : (
               <div className="uc-plugins-grid">
-                {discoveredItems.map(item => (
-                  <PluginCard
-                    key={item.repoUrl || item.id}
-                    item={item}
-                    connectedInfo={connectedById.get(item.id)}
-                    installedInfo={installedById.get(item.id)}
-                    canManage={canManage}
-                    busy={busyPluginId === item.id}
-                    tabId={uiTabByPluginId.get(item.id)}
-                    onSelectTab={onSelectTab}
-                    onRequestInstall={openInstallDialog}
-                    onRequestRemove={openRemoveDialog}
-                    onShowSnackbar={onShowSnackbar}
-                  />
-                ))}
+                {discoveredItems.map(item => {
+                  const instInfo = installedById.get(item.id);
+                  const connInfo = connectedById.get(item.id);
+                  const showSwitch = Boolean(instInfo || connInfo);
+                  return (
+                    <PluginCard
+                      key={item.repoUrl || item.id}
+                      item={item}
+                      connectedInfo={connInfo}
+                      installedInfo={instInfo}
+                      canManage={canManage}
+                      canToggle={showSwitch}
+                      enabled={(instInfo ? instInfo.enabled !== false : true) && !disabledExternals.has(item.id)}
+                      toggling={togglingId === item.id}
+                      onToggle={(next) => void handleToggle('external', item, next)}
+                      busy={busyPluginId === item.id}
+                      tabId={uiTabByPluginId.get(item.id)}
+                      onSelectTab={onSelectTab}
+                      onRequestInstall={openInstallDialog}
+                      onRequestRemove={openRemoveDialog}
+                      onShowSnackbar={onShowSnackbar}
+                    />
+                  );
+                })}
               </div>
             )}
           </section>
@@ -557,15 +660,26 @@ export function PluginsView({ active, onSelectTab, onShowSnackbar }) {
               <h2 className="uc-section-title">内置模块（{builtinItems.length}）</h2>
             </div>
             <div className="uc-plugins-grid">
-              {builtinItems.map(item => (
-                <PluginCard
-                  key={item.id}
-                  item={item}
-                  tabId={item.tab}
-                  onSelectTab={onSelectTab}
-                  onShowSnackbar={onShowSnackbar}
-                />
-              ))}
+              {builtinItems.map(item => {
+                const isBuiltinOn = !disabledBuiltins.has(item.id);
+                const targetTabOpen = !item.tab
+                  || item.tab === 'services'
+                  || !disabledBuiltins.has(item.tab);
+                return (
+                  <PluginCard
+                    key={item.id}
+                    item={item}
+                    canToggle
+                    enabled={isBuiltinOn}
+                    canOpenTab={targetTabOpen}
+                    toggling={togglingId === item.id}
+                    onToggle={(next) => void handleToggle('builtin', item, next)}
+                    tabId={item.tab}
+                    onSelectTab={onSelectTab}
+                    onShowSnackbar={onShowSnackbar}
+                  />
+                );
+              })}
             </div>
           </section>
         ) : null}

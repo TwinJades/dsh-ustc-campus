@@ -6,6 +6,16 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.5 — 2026-12-18
+
+- **9 个内置模块真正插件化，支持开关滑条按需启停**：
+  - 新增统一内置插件声明表 [builtin-plugins.mjs](src/builtin-plugins.mjs) 与原子持久化存储 [plugin-state.mjs](src/plugin-state.mjs)（`ustc-campus/plugin-state.json`），将原有 8 个内置模块与新拆出的第 9 个内置模块 **`campus-guides`（校园办事指南与网站导航）** 全部纳入独立声明、边界校验与开关管控。
+  - 校务页原 10 个硬编码「常用网站直达」入口按归属拆绑：教务课表归属 `academics`、Blackboard 归属 `blackboard`、青春科大归属 `youth`、西区/高新图书馆归属 `library`、评课社区/也西书架归属 `materials-reviews`；其余「我的科大」「学工系统」「教务指南」与 `ustc-guidelines`、`ustc-sites` 对话技能一并收归 `campus-guides`。
+- **内置模块与外部扩展双向开关（全链路真隔离）**：
+  - 在「插件」页中为**所有 9 个内置模块**及**所有已安装/已接入的外部扩展插件**均新增 MD3 滑动开关（[`MdSwitch`](src/client/ui.jsx) 基于原生 `<input type="checkbox" role="switch" switch>` 构建）；关闭后页面卡片进入停用状态并收起「打开页面」按钮。
+  - 关闭任意模块后立即全链路生效：`CampusApp` 与 `ServicesView` 实时隐藏其对应导航页签、班车/成绩考试/学业卡片及归属直达网址（`plugins` 导航页永久保留，防止误关后无法恢复）；`account-data.mjs` 跳过其后台校务请求且不产生误报；`host.mjs`、`mcp-host.mjs`、`mcp.mjs`、`tools.mjs`、`skills.mjs` 同步拦截对应后端操作、对话工具与指南技能；`ext-host.mjs` 同步停用外部扩展注入的日程/资讯数据源。
+  - 外部扩展自动探测宿主 `pluginManager` 开关接口（`setBundleEnabled` / `enableBundle`+`disableBundle`），在原版 DSH 暂未开放该接口时平滑切换为工作台内软开关并明确提示。
+
 ## v1.0.0-beta.4 — 2026-12-18
 
 - **修复热更新（HMR）触发 `css-what` `AttributeAction.Element` 导入崩溃（#11）**：新增懒加载 HTML 解析门面 [html.mjs](src/html.mjs)，移除 10 个核心模块顶层对 `cheerio` 的静态导入；并在检测到 DSH HMR 清理 CJS 缓存导致的局部循环依赖错误时自动清理并重加载本地解析缓存。

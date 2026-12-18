@@ -32,7 +32,8 @@ export function createExtensionHost({
   trainingPlan,
   youth,
   bb,
-  transit
+  transit,
+  isExternalEnabled = () => true
 }) {
   const sourceLabelProviders = new Map();
   const agendaSourceMap = new Map();
@@ -90,6 +91,7 @@ export function createExtensionHost({
     }
     const entry = {
       id,
+      pluginId: typeof spec.pluginId === 'string' && spec.pluginId.trim() ? spec.pluginId.trim() : null,
       label,
       requiresSchoolAccount: spec.requiresSchoolAccount === true,
       maxAge: Number.isFinite(spec.maxAge) && spec.maxAge >= 60_000 ? spec.maxAge : 30 * 60_000,
@@ -112,6 +114,7 @@ export function createExtensionHost({
     }
     const entry = {
       id,
+      pluginId: typeof spec.pluginId === 'string' && spec.pluginId.trim() ? spec.pluginId.trim() : null,
       label,
       category: sanitizeText(spec.category, 32) || 'campus',
       kind: ['event', 'notice', 'news'].includes(spec.kind) ? spec.kind : 'notice',
@@ -132,13 +135,19 @@ export function createExtensionHost({
         localAgenda: ext.localAgenda,
         agendaSources: {
           register(spec) {
-            const dispose = registerAgendaSource(spec);
+            const normalized = spec && typeof spec === 'object' && !Array.isArray(spec)
+              ? { ...spec, pluginId: manifest.id }
+              : spec;
+            const dispose = registerAgendaSource(normalized);
             return pluginCtx.contribute('agendaSource', spec?.id ?? 'source', dispose);
           }
         },
         feedSources: {
           register(spec) {
-            const dispose = registerFeedSource(spec);
+            const normalized = spec && typeof spec === 'object' && !Array.isArray(spec)
+              ? { ...spec, pluginId: manifest.id }
+              : spec;
+            const dispose = registerFeedSource(normalized);
             return pluginCtx.contribute('feedSource', spec?.id ?? 'source', dispose);
           }
         },
@@ -198,12 +207,12 @@ export function createExtensionHost({
 
     agendaSources: {
       register: registerAgendaSource,
-      list: () => Array.from(agendaSourceMap.values())
+      list: () => Array.from(agendaSourceMap.values()).filter(entry => !entry.pluginId || isExternalEnabled(entry.pluginId))
     },
 
     feedSources: {
       register: registerFeedSource,
-      list: () => Array.from(feedSourceMap.values())
+      list: () => Array.from(feedSourceMap.values()).filter(entry => !entry.pluginId || isExternalEnabled(entry.pluginId))
     },
 
     // Strictly non-sensitive account lifecycle signals; never exposes credentials or cookies.

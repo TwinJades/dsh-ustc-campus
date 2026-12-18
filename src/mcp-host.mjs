@@ -22,6 +22,7 @@ import { DAY, localMidnight, shDate } from './calendar.mjs';
 import { safeHttpUrl, sanitizeText } from './public-fetch.mjs';
 import { queries } from './planning.mjs';
 import { BbError } from './bb.mjs';
+import { getBuiltinPlugin, ownerPluginOfMcpOp } from './builtin-plugins.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
 import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
@@ -890,6 +891,27 @@ export function createHostHandlers(ctx) {
       }
       return { ok: true };
     };
+  }
+  handlers['plugin-state'] = () => (
+    typeof ctx?.ustcCampus?.pluginState === 'function'
+      ? ctx.ustcCampus.pluginState()
+      : { disabledBuiltins: [], disabledExternals: [] }
+  );
+  const checkEnabled = typeof ctx?.ustcCampus?.isPluginEnabled === 'function'
+    ? ctx.ustcCampus.isPluginEnabled
+    : null;
+  if (checkEnabled) {
+    for (const [op, fn] of Object.entries(handlers)) {
+      const ownerId = ownerPluginOfMcpOp(op);
+      if (!ownerId) continue;
+      handlers[op] = (args) => {
+        if (!checkEnabled(ownerId)) {
+          const pluginName = getBuiltinPlugin(ownerId)?.name || ownerId;
+          throw publicError(`内置模块「${pluginName}」已在「插件」页关闭，请先开启后再试。`);
+        }
+        return fn(args);
+      };
+    }
   }
   return handlers;
 }

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 
 import { createPluginInstaller } from '../src/plugin-installer.mjs';
+import { createPluginState } from '../src/plugin-state.mjs';
 import { CampusInputError } from '../src/faults.mjs';
 
 function makeTar(entries) {
@@ -468,4 +469,77 @@ test('install verifies SHA-256 pinning, blocks tampered verified packages withou
   assert.equal(okRes.ok, true);
   assert.equal(okRes.state, 'installed_hot');
   assert.deepEqual(specs[0].options, { enabled: true, expected: { name: 'pinned-ext', version: '1.2.0' } });
+});
+
+test('pluginInstaller.toggle manages built-in and external plugins across soft and host toggle modes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-toggle-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pluginState = createPluginState({ dir });
+  const market = mockMarket();
+  const marketData = await market.load();
+  const bundles = [
+    { name: 'dsh-ustc-notifai', version: '1.0.0-beta.1', enabled: true, removable: true }
+  ];
+
+  // 1. Soft toggle mode when host manager lacks setBundleEnabled/enableBundle/disableBundle
+  const softInstaller = createPluginInstaller({
+    dir,
+    pluginMarket: market,
+    pluginState,
+    listConnectedPlugins: () => [{ id: 'dsh-ustc-notifai', name: 'NotifAI 全校公开通知' }],
+    manager: {
+      listBundles: async () => bundles,
+      installBundle: async () => ({ application: 'applied' }),
+      removeBundle: async (id) => {
+        const idx = bundles.findIndex(b => b.name === id);
+        if (idx !== -1) bundles.splice(idx, 1);
+        return { application: 'applied' };
+      }
+    }
+  });
+
+  const bOff = await softInstaller.toggle({ kind: 'builtin', id: 'transit', enabled: false });
+  assert.equal(bOff.ok, true);
+  assert.equal(bOff.mode, 'builtin');
+  assert.deepEqual(bOff.pluginState.disabledBuiltins, ['transit']);
+
+  const eSoftOff = await softInstaller.toggle({ kind: 'external', id: 'dsh-ustc-notifai', enabled: false });
+  assert.equal(eSoftOff.ok, true);
+  assert.equal(eSoftOff.mode, 'soft');
+  assert.equal(eSoftOff.restartRequired, false);
+  assert.deepEqual(eSoftOff.pluginState.disabledExternals, ['dsh-ustc-notifai']);
+
+  const enrichedSoft = await softInstaller.enrichMarket(marketData);
+  assert.equal(enrichedSoft.toggleMode, 'soft');
+  assert.equal(enrichedSoft.installed[0].enabled, false);
+  assert.equal(enrichedSoft.installed[0].toggleMode, 'soft');
+
+  // Removing a disabled external plugin clears disabledExternals
+  const rmRes = await softInstaller.remove({ id: 'dsh-ustc-notifai', confirmed: true });
+  assert.equal(rmRes.ok, true);
+  assert.deepEqual(pluginState.snapshot().disabledExternals, []);
+
+  // 2. Host toggle mode when manager exposes setBundleEnabled
+  const hostCalls = [];
+  const hostInstaller = createPluginInstaller({
+    dir,
+    pluginMarket: market,
+    pluginState,
+    manager: {
+      listBundles: async () => [{ name: 'dsh-ustc-notifai', version: '1.0.0-beta.1', enabled: true, removable: true }],
+      installBundle: async () => ({ application: 'applied' }),
+      removeBundle: async () => ({ application: 'applied' }),
+      setBundleEnabled: async (id, enabled) => {
+        hostCalls.push({ id, enabled });
+        return { application: enabled ? 'applied' : 'restart-required' };
+      }
+    }
+  });
+
+  const eHostOff = await hostInstaller.toggle({ kind: 'external', id: 'dsh-ustc-notifai', enabled: false });
+  assert.equal(eHostOff.ok, true);
+  assert.equal(eHostOff.mode, 'host');
+  assert.equal(eHostOff.restartRequired, true);
+  assert.deepEqual(hostCalls, [{ id: 'dsh-ustc-notifai', enabled: false }]);
 });

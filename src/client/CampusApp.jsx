@@ -24,6 +24,7 @@ import { AgendaView } from './AgendaView.jsx';
 import { AppearanceSettings } from './AppearanceSettings.jsx';
 import { BbUploadDialog, LibraryBookingDialog } from './DeepLinkDialogs.jsx';
 import { getCampusUiRegistry, PluginErrorBoundary } from './ext-ui.mjs';
+import { builtinQuickLinksFor } from '../builtin-plugins.mjs';
 import { FeedProfileDialog } from './FeedProfileDialog.jsx';
 import { FeedView } from './FeedView.jsx';
 import {
@@ -45,6 +46,7 @@ import {
   MdSegmentedButton,
   MdSnackbar,
   MdStatusBanner,
+  MdSwitch,
   SafeLink
 } from './ui.jsx';
 import { WorkbenchNav } from './WorkbenchNav.jsx';
@@ -59,10 +61,50 @@ const BUILTIN_NAV_ITEMS = {
 export function CampusApp({ openFaultDiagnosis, openSignup }) {
   const registry = useMemo(() => getCampusUiRegistry(), []);
   const uiSnapshot = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+  const [pluginState, setPluginState] = useState({ disabledBuiltins: [], disabledExternals: [] });
+
+  useEffect(() => {
+    let active = true;
+    void campusApi('plugin-state').then((state) => {
+      if (active && state && typeof state === 'object') {
+        setPluginState({
+          disabledBuiltins: Array.isArray(state.disabledBuiltins) ? state.disabledBuiltins : [],
+          disabledExternals: Array.isArray(state.disabledExternals) ? state.disabledExternals : []
+        });
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  const disabledBuiltins = useMemo(() => new Set(pluginState.disabledBuiltins), [pluginState.disabledBuiltins]);
+  const disabledExternals = useMemo(() => new Set(pluginState.disabledExternals), [pluginState.disabledExternals]);
+  const enabledUiTabs = useMemo(
+    () => uiSnapshot.tabs.filter(tab => !disabledExternals.has(tab.pluginId || tab.id)),
+    [uiSnapshot.tabs, disabledExternals]
+  );
+  const enabledServiceCards = useMemo(
+    () => uiSnapshot.serviceCards.filter(card => !disabledExternals.has(card.pluginId || card.id)),
+    [uiSnapshot.serviceCards, disabledExternals]
+  );
+  const enabledQuickLinks = useMemo(
+    () => uiSnapshot.quickLinks.filter(link => !disabledExternals.has(link.pluginId || link.id)),
+    [uiSnapshot.quickLinks, disabledExternals]
+  );
+  const hasServicesContent = useMemo(() => (
+    !disabledBuiltins.has('transit')
+    || !disabledBuiltins.has('academics')
+    || builtinQuickLinksFor(disabledBuiltins).length > 0
+    || enabledServiceCards.length > 0
+    || enabledQuickLinks.length > 0
+  ), [disabledBuiltins, enabledServiceCards.length, enabledQuickLinks.length]);
 
   const navItems = useMemo(() => {
-    const items = { ...BUILTIN_NAV_ITEMS };
-    for (const tab of uiSnapshot.tabs) {
+    const items = {};
+    if (!disabledBuiltins.has('agenda')) items.agenda = BUILTIN_NAV_ITEMS.agenda;
+    if (!disabledBuiltins.has('feed')) items.feed = BUILTIN_NAV_ITEMS.feed;
+    if (hasServicesContent) items.services = BUILTIN_NAV_ITEMS.services;
+    items.plugins = BUILTIN_NAV_ITEMS.plugins;
+    for (const tab of enabledUiTabs) {
       if (!items[tab.id]) {
         items[tab.id] = {
           label: tab.label,
@@ -74,16 +116,16 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
       }
     }
     return items;
-  }, [uiSnapshot.tabs]);
+  }, [disabledBuiltins, hasServicesContent, enabledUiTabs]);
 
   const [savedNavOrder, setSavedNavOrder] = useState(getNavOrder);
   const navOrder = useMemo(
     () => resolveVisibleNavOrder(savedNavOrder, Object.keys(navItems)),
     [savedNavOrder, navItems]
   );
-  const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'agenda');
-  const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'agenda']));
-  const effectiveActiveTab = navItems[activeTab] ? activeTab : (navOrder[0] ?? 'agenda');
+  const [activeTab, setActiveTab] = useState(() => navOrder[0] ?? 'plugins');
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([navOrder[0] ?? 'plugins']));
+  const effectiveActiveTab = navItems[activeTab] ? activeTab : (navOrder[0] ?? 'plugins');
   useEffect(() => {
     if (effectiveActiveTab !== activeTab) {
       setActiveTab(effectiveActiveTab);
@@ -255,13 +297,13 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
       return;
     }
     if (target.extPluginId) {
-      const matchedTab = uiSnapshot.tabs.find(t => t.pluginId === target.extPluginId || t.id === target.extPluginId);
+      const matchedTab = enabledUiTabs.find(t => t.pluginId === target.extPluginId || t.id === target.extPluginId);
       if (matchedTab) selectTab(matchedTab.id);
       registry.dispatchDeepLink(target.extPluginId, target.extPath ?? '', target.extQuery ?? {});
       return;
     }
     if (target.youthId) {
-      selectTab('feed');
+      if (!disabledBuiltins.has('feed')) selectTab('feed');
       setYouthTarget({ id: target.youthId });
       return;
     }
@@ -273,9 +315,9 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
       setLibDialogState({ open: true, planId: target.planId });
       return;
     }
-    selectTab('agenda');
+    if (!disabledBuiltins.has('agenda')) selectTab('agenda');
     setFocusTarget({ ...target, _nonce: Date.now() });
-  }, [openSchoolDialog, registry, selectTab, uiSnapshot.tabs]);
+  }, [openSchoolDialog, registry, selectTab, enabledUiTabs, disabledBuiltins]);
 
   useEffect(() => {
     const unsub = subscribeCampusResult(handleOpenResult);
@@ -315,6 +357,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
     MdIconButton,
     MdSegmentedButton,
     MdStatusBanner,
+    MdSwitch,
     SafeLink
   }), []);
   const extensionCampus = useMemo(() => ({
@@ -337,7 +380,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
     setSavedNavOrder(saveNavOrder([...visibleOrder, ...preserved]));
   }, [savedNavOrder]);
 
-  const currentNav = navItems[effectiveActiveTab] ?? navItems.agenda;
+  const currentNav = navItems[effectiveActiveTab] ?? navItems.plugins ?? BUILTIN_NAV_ITEMS.plugins;
 
   return (
     <div className="uc-workbench" data-uc-theme={resolvedTheme} data-uc-palette={palette}>
@@ -369,7 +412,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
         </header>
 
         <main key={accountVersion} className="uc-scroll-area">
-          {visitedTabs.has('agenda') ? (
+          {!disabledBuiltins.has('agenda') && visitedTabs.has('agenda') ? (
             <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'agenda'}>
               <AgendaView
                 active={effectiveActiveTab === 'agenda'}
@@ -386,7 +429,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
             </div>
           ) : null}
 
-          {visitedTabs.has('feed') ? (
+          {!disabledBuiltins.has('feed') && visitedTabs.has('feed') ? (
             <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'feed'}>
               <FeedView openSignup={openSignup}
                 youthTarget={youthTarget} onYouthTargetHandled={clearYouthTarget}
@@ -399,7 +442,7 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
             </div>
           ) : null}
 
-          {visitedTabs.has('services') ? (
+          {hasServicesContent && visitedTabs.has('services') ? (
             <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'services'}>
               <ServicesView
                 active={effectiveActiveTab === 'services'}
@@ -411,6 +454,8 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
                 onReportFault={handleReportFault}
                 kit={extensionKit}
                 campus={extensionCampus}
+                disabledBuiltins={disabledBuiltins}
+                disabledExternals={disabledExternals}
               />
             </div>
           ) : null}
@@ -419,13 +464,15 @@ export function CampusApp({ openFaultDiagnosis, openSignup }) {
             <div className="uc-tab-pane" hidden={effectiveActiveTab !== 'plugins'}>
               <PluginsView
                 active={effectiveActiveTab === 'plugins'}
+                pluginState={pluginState}
+                onPluginStateChange={setPluginState}
                 onSelectTab={selectTab}
                 onShowSnackbar={showSnackbar}
               />
             </div>
           ) : null}
 
-          {uiSnapshot.tabs.map((tab) => (
+          {enabledUiTabs.map((tab) => (
             visitedTabs.has(tab.id) ? (
               <div key={tab.id} className="uc-tab-pane" hidden={effectiveActiveTab !== tab.id}>
                 <PluginErrorBoundary pluginName={tab.label}>

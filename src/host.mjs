@@ -30,6 +30,8 @@ import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
 import { createExtensionHost } from './ext-host.mjs';
 import { createPluginMarket } from './plugin-market.mjs';
 import { createPluginInstaller } from './plugin-installer.mjs';
+import { createPluginState } from './plugin-state.mjs';
+import { getBuiltinPlugin, ownerPluginOfHostOp } from './builtin-plugins.mjs';
 import { createUpdater, readPackageInfo } from './updater.mjs';
 import { CampusInputError, classifyError, makeFault } from './faults.mjs';
 
@@ -121,9 +123,11 @@ export function apply(ctx, config) {
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
   const extRuntime = createExtensionRuntime();
+  const pluginState = createPluginState({ dir });
   let extHost;
   const personal = createAccountData({ dir, observeCheck, school, youth, bb, libraryBooking, hsLibrary,
     currentEpoch: account.currentEpoch,
+    isPluginEnabled: pluginState.isBuiltinEnabled,
     externalAgendaSources: () => extHost?.agendaSources.list() ?? [],
     onYouthRegistrations: campus.syncYouthRegistrationSnapshot,
     createExams: cache => createExams({ observeCheck, currentEpoch: account.currentEpoch, withSchoolContext: school.withSchoolRequest, cache }) });
@@ -133,6 +137,7 @@ export function apply(ctx, config) {
     ctx,
     dir,
     pluginMarket,
+    pluginState,
     listConnectedPlugins: () => extRuntime.listPlugins(),
     enabled: config?.selfUpdate !== false
   });
@@ -148,6 +153,8 @@ export function apply(ctx, config) {
     ['onboarding-get', onboarding.get], ['onboarding-set', onboarding.set],
     ['feedback-preferences', feedback.preferences], ['feedback-set', feedback.setPreference],
     ['ext-plugins', () => ({ apiVersion: CAMPUS_API_VERSION, plugins: extRuntime.listPlugins() })],
+    ['plugin-state', () => pluginState.snapshot()],
+    ['plugin-toggle', (data) => pluginInstaller.toggle(data)],
     ['plugin-market', async (data) => pluginInstaller.enrichMarket(await pluginMarket.load({ force: data?.force === true }))],
     ['plugin-install', (data) => pluginInstaller.install(data)],
     ['plugin-remove', (data) => pluginInstaller.remove(data)],
@@ -199,7 +206,8 @@ export function apply(ctx, config) {
     trainingPlan,
     youth,
     bb,
-    transit
+    transit,
+    isExternalEnabled: pluginState.isExternalEnabled
   });
 
   function verifiedYouth(result) {
@@ -248,9 +256,18 @@ export function apply(ctx, config) {
     return !school.ownsCachedData() && school.status().state === 'signed_out';
   }
 
+  function assertBuiltinOpEnabled(op) {
+    const ownerId = ownerPluginOfHostOp(op);
+    if (ownerId && !pluginState.isBuiltinEnabled(ownerId)) {
+      const name = getBuiltinPlugin(ownerId)?.name || ownerId;
+      throw new CampusInputError(`内置模块「${name}」已在「插件」页关闭，请先开启后再试。`);
+    }
+  }
+
   async function dispatchOwner(op,data) {
     const localOp = localOps.get(op);
     if (localOp) return localOp(data);
+    assertBuiltinOpEnabled(op);
     if(op==='agenda-local') return campus.agenda({ ...data, includeDemo: false });
     if(op==='demo-agenda') {
       if (!canUseDemo()) throw new CampusInputError('示例日程只在未登录学校账号时使用。');
@@ -371,7 +388,10 @@ export function apply(ctx, config) {
     agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
     feedProfile: readFeedProfile,
-    refresh: refreshFeed
+    refresh: refreshFeed,
+    isPluginEnabled: pluginState.isBuiltinEnabled,
+    pluginState: pluginState.snapshot,
+    onPluginStateChange: pluginState.onChange
   });
   ctx.provide('ustcCampusExt', extHost);
   const { withSchoolPage, withSchoolRequest, ...publicSchool } = school;
@@ -431,6 +451,7 @@ export function apply(ctx, config) {
           const data=await readMaterials(request,type);
           if (epoch !== account.currentEpoch()) throw new CampusInputError('学校账号已切换，未提交。');
           operation = data.work ? 'youth-work-submit' : 'bb-upload';
+          assertBuiltinOpEnabled(operation);
           const value = data.work
             ? workResult(await readForAccount(() => youthWorks.submit(data, account.signal)))
             : await submitBb(signal=>bbActions.upload(data,signal));
