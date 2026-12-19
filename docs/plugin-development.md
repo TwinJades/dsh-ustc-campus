@@ -1,6 +1,6 @@
 # 插件扩展与前端协作指南
 
-`dsh-ustc-campus`（自 `1.0.0-beta.1` 起）采用**高内聚、低耦合**的开放插件内核，参考 [yetone/magpie](https://github.com/yetone/magpie) 的扩展运行时设计：你可以开发一个**独立的 DSH 同级插件**，通过标准接口向「科大校园工作台」贡献新页签、校务卡片、外部日程/待办源、自定义资讯源、本地日程联动与完整推荐画像，无需修改主仓库或宿主源码。
+**项目目标是打造面向中国科大学生的 USTC Automatic Personal AI Agent（自动个人 AI Agent）**。`dsh-ustc-campus`（自 `1.0.0-beta.1` 起）采用**高内聚、低耦合**的开放插件内核，参考 [yetone/magpie](https://github.com/yetone/magpie) 的扩展运行时设计：你可以开发一个**独立的 DSH 同级插件**，通过标准接口向「科大校园工作台」贡献新页签、校务卡片、外部日程/待办源、自定义资讯源、本地日程联动与完整推荐画像，无需修改主仓库或宿主源码。
 
 - **插件市场目录**：[`TwinJades/dsh-ustc-campus-plugins`](https://github.com/TwinJades/dsh-ustc-campus-plugins)（欢迎提 PR 自荐或提交社区插件）
 - **独立示范外部插件**：[`Enthusjast/dsh-ustc-notifai`](https://github.com/Enthusjast/dsh-ustc-notifai)（从主仓库解耦拆出的第一个完整插件，已移交 NotifAI 团队维护）
@@ -34,7 +34,8 @@
 | **自定义资讯源** | **开放** | `ustcCampusExt.feedSources.register(...)` 支持编写自定义抓取与解析逻辑，自动融入「资讯」页筛选、收藏与排序。 |
 | **账号非敏感生命周期** | **开放** | `ustcCampusExt.account` 广播登录核实、会话恢复、退出/换号清场（`onInvalidated`）、热更新前释放（`onBeforeReplace`），用于及时清理外部插件自身的个人缓存。 |
 | **只读校务数据门面** | **开放** | `ustcCampusExt.schoolData` 提供课表、成绩、考试、培养方案、二课、Blackboard、班车等只读查询接口。 |
-| **核心登录与会话层（`school.mjs`）** | **不开放（核心黑盒）** | 学号凭据库、浏览器 Profile、Cookie、二次验证（MFA）以及 `withSchoolRequest` / `withSchoolPage` **绝不向外部插件暴露**，防止恶意插件越权操作高风险校务写接口。 |
+| **校方登录态受控请求** | **按能力开放（API 1.1）** | 仅当插件清单声明 `capabilities: ['school-authenticated-request']` 时，setup 收到 `pluginCtx.schoolRequest.request({ url, method?, form?, json?, accept? })`。宿主内部复用学校会话，只允许 HTTPS `*.ustc.edu.cn`，返回受限的 `{ ok, status, location, contentType, body, error }`；不暴露 Cookie、Set-Cookie、凭据、原始请求上下文或 `withSchoolRequest`，不改变登录流程。 |
+| **核心登录与会话层（`school.mjs`）** | **不开放（核心黑盒）** | 学号凭据库、浏览器 Profile、Cookie、二次验证（MFA）以及 `withSchoolRequest` / `withSchoolPage` **绝不向外部插件暴露**，防止恶意插件篡改登录流程或直接操作高风险校务写接口；登录态只能通过 `schoolData`、声明 `school-authenticated-request` 的 `schoolRequest` 等宿主受控能力使用。 |
 | **日程页“更多选项”菜单与右侧叠卡** | **不开放** | 保持日程页简洁一致，不提供局部菜单与叠卡插槽。 |
 
 ---
@@ -82,6 +83,15 @@ export function apply(ctx) {
         pluginCtx.onDispose(ext.account.onInvalidated(() => {
           // clear user-scoped cache
         }));
+
+        // 3. 需要带学校登录态访问校内接口时，在清单声明
+        //    capabilities: ['school-authenticated-request']，然后：
+        // const res = await pluginCtx.schoolRequest.request({
+        //   url: 'https://example.ustc.edu.cn/path',
+        //   method: 'GET',
+        //   accept: 'text/html'
+        // });
+        // res: { ok, status, location, contentType, body, error }
       }
     );
     return () => reg.dispose();

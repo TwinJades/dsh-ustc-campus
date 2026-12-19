@@ -28,6 +28,7 @@ import { createTrainingPlan } from './training-plan.mjs';
 import { createPlanner } from './planning.mjs';
 import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
 import { createExtensionHost } from './ext-host.mjs';
+import { createSchoolRequest } from './school-request.mjs';
 import { createPluginMarket } from './plugin-market.mjs';
 import { createPluginInstaller } from './plugin-installer.mjs';
 import { createPluginState } from './plugin-state.mjs';
@@ -115,6 +116,7 @@ export function apply(ctx, config) {
   // Session counters are local to this Host. Never expose the school owner key.
   const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
+  const schoolRequest = createSchoolRequest({ withSchoolRequest: school.withSchoolRequest });
   const bb = createBb({ withSchoolContext: school.withSchoolRequest, withSchoolPage: school.withSchoolPage });
   const bbActions=createBbActions({bb});
   const youth = createYouth({withSchoolContext:school.withSchoolRequest});
@@ -207,6 +209,7 @@ export function apply(ctx, config) {
     youth,
     bb,
     transit,
+    schoolRequest,
     isExternalEnabled: pluginState.isExternalEnabled
   });
 

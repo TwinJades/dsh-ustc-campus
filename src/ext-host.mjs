@@ -1,6 +1,7 @@
 import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
 import { CampusInputError } from './faults.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { SCHOOL_REQUEST_CAPABILITY } from './school-request.mjs';
 
 const SOURCE_ID_RE = /^[a-z0-9][a-z0-9_:-]{1,63}$/;
 
@@ -15,10 +16,11 @@ function safeRun(listeners, ...args) {
 }
 
 /**
- * Host-side public extension facade (`ustcCampusExt`, API v1.0).
+ * Host-side public extension facade (`ustcCampusExt`, API v1.1).
  * Keeps `school.mjs` (credentials, cookies, browser pages) strictly private
  * while exposing full local profile, local agenda R/W, external agenda/feed
- * sources, non-sensitive account lifecycle events, and read-only school data.
+ * sources, non-sensitive account lifecycle events, read-only school data, and
+ * capability-gated authenticated requests to official school hosts.
  */
 export function createExtensionHost({
   runtime = createExtensionRuntime(),
@@ -33,6 +35,7 @@ export function createExtensionHost({
   youth,
   bb,
   transit,
+  schoolRequest,
   isExternalEnabled = () => true
 }) {
   const sourceLabelProviders = new Map();
@@ -128,6 +131,9 @@ export function createExtensionHost({
   }
 
   function registerPlugin(manifest, setup) {
+    const declaredCapabilities = Array.isArray(manifest?.capabilities)
+      ? manifest.capabilities.filter(capability => typeof capability === 'string')
+      : [];
     const result = runtime.registerPlugin(manifest, (pluginCtx) => {
       const api = {
         ...pluginCtx,
@@ -154,6 +160,11 @@ export function createExtensionHost({
         account: ext.account,
         schoolData: ext.schoolData
       };
+      if (declaredCapabilities.includes(SCHOOL_REQUEST_CAPABILITY) && schoolRequest) {
+        api.schoolRequest = Object.freeze({
+          request: input => schoolRequest.request(input)
+        });
+      }
       if (typeof setup === 'function') {
         return setup(api);
       }

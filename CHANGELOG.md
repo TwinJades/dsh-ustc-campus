@@ -6,6 +6,11 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0-beta.6 — 2026-12-19
+
+- **开放插件受控校方请求能力（Campus Plugin API 1.1）**：新增 [school-request.mjs](src/school-request.mjs)，插件清单声明 `school-authenticated-request` 后可在 setup 拿到 `schoolRequest.request(...)`，由宿主内部复用学校会话访问 HTTPS `*.ustc.edu.cn`，返回受限的 `{ ok, status, location, contentType, body, error }`；仍然不暴露 `school.mjs`、Cookie、凭据、MFA、`withSchoolRequest` 或 `withSchoolPage`，也不允许插件篡改登录流程。
+- **请求边界与脱敏**：仅允许 GET/HEAD/POST/PUT/PATCH/DELETE、仅允许表单或 JSON 请求体、默认不自动跟随重定向、限制请求/响应大小与超时，响应不返回 Set-Cookie 或原始响应头；外部插件旧 API `^1` 保持兼容。
+
 ## v1.0.0-beta.5 — 2026-12-18
 
 - **9 个内置模块真正插件化，支持开关滑条按需启停**：

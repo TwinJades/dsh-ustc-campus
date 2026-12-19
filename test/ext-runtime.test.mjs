@@ -5,13 +5,15 @@ import { apiSatisfies, CAMPUS_API_VERSION, createExtensionRuntime } from '../src
 import { extensionResultLink, parseLocalResultLink } from '../src/result-links.mjs';
 
 test('apiSatisfies enforces major compatibility and minimum minor version', () => {
-  assert.equal(CAMPUS_API_VERSION, '1.0');
-  assert.equal(apiSatisfies('^1', '1.0'), true);
-  assert.equal(apiSatisfies('^1.0', '1.0'), true);
-  assert.equal(apiSatisfies('1.0', '1.0'), true);
-  assert.equal(apiSatisfies('^1.2', '1.0'), false);
-  assert.equal(apiSatisfies('^2', '1.0'), false);
-  assert.equal(apiSatisfies('invalid', '1.0'), false);
+  assert.equal(CAMPUS_API_VERSION, '1.1');
+  assert.equal(apiSatisfies('^1', '1.1'), true);
+  assert.equal(apiSatisfies('^1.0', '1.1'), true);
+  assert.equal(apiSatisfies('1.0', '1.1'), true);
+  assert.equal(apiSatisfies('^1.1', '1.1'), true);
+  assert.equal(apiSatisfies('^1.1', '1.0'), false);
+  assert.equal(apiSatisfies('^1.2', '1.1'), false);
+  assert.equal(apiSatisfies('^2', '1.1'), false);
+  assert.equal(apiSatisfies('invalid', '1.1'), false);
 });
 
 test('createExtensionRuntime rejects reserved ids, incompatible APIs, rolls back failed setups LIFO, and isolates disposer errors', () => {

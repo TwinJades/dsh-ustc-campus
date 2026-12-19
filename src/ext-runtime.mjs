@@ -1,6 +1,6 @@
 import { sanitizeText } from './public-fetch.mjs';
 
-export const CAMPUS_API_VERSION = '1.0';
+export const CAMPUS_API_VERSION = '1.1';
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const RESERVED_IDS = new Set([

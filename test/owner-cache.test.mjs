@@ -206,7 +206,7 @@ test('ustcCampusExt bridges external plugins, profile labels, localAgenda, agend
     const { post, services } = opened;
     const ext = services.ustcCampusExt;
     assert.ok(ext, 'Host must provide ustcCampusExt');
-    assert.equal(ext.apiVersion, '1.0');
+    assert.equal(ext.apiVersion, '1.1');
     assert.equal(ext.schoolData.withSchoolRequest, undefined, 'sensitive school request must not be exposed');
     assert.equal(ext.schoolData.withSchoolPage, undefined, 'sensitive school page must not be exposed');
     assert.equal(ext.account.withSchoolRequest, undefined);
