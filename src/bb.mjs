@@ -596,7 +596,7 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
       if (actionMatches && idsMatch) {
         const panel = $('#contentPanel');
         const panelText = cleanText((panel.length ? panel : $.root()).text(), 100_000);
-        const match = /截止日期\s*(.{0,90})/.exec(panelText);
+        const match = /(?:截止日期|Due Date)\s*[:：]?\s*(.{0,90})/i.exec(panelText);
         const dueRaw = match ? match[1].split('满分')[0].trim() : '';
         const attemptIds = formValues($, form, 'attempt_id');
         const hasAttemptId = attemptIds.some((value) => value.trim() !== '');
@@ -777,7 +777,7 @@ async function readAssignmentAgenda(context, scope = null) {
       const review = parseReview(page.text, { assignment: entry.assignment });
       return {
         ...entry,
-        dueAt: entry.dueAt ?? review.dueAt,
+        dueAt: review.dueAt ?? entry.dueAt,
         status: review.submissionState,
         submitted: confirmedSubmission(review),
         submittedAt: review.attemptTimeText ?? null,
@@ -873,8 +873,10 @@ function formContract(html, assignment) {
   return target.href;
 }
 
-function parseSnapshot(html, assignment) {
-  const review = parseReview(html, { assignment });
+function parseSnapshot(html, assignment, checkPreview) {
+  const review = parseReview(html, { assignment, includeAttachmentNames: Boolean(checkPreview) });
+  if (checkPreview) requireValue(checkPreview({ ...assignment, ...review,
+    reviewUrl: reviewUrl(assignment, assignment.courseId, assignment.contentId) }), '作业信息已变化，请重新发起并确认。');
   if (review.pageKind === 'submission_history') {
     requireValue(!review.continueControlPresent, '发现继续作答/草稿入口，当前工具不自动续写。');
     const $ = load(html);
@@ -1001,7 +1003,7 @@ function makeRouteRequest(request) {
   };
 }
 
-async function sendForm(context, plan, current, signal, onPost) {
+async function sendForm(context, plan, current, signal, onPost, beforePost) {
   const {html, target} = current;
   requireValue(!signal?.aborted, '操作已取消，没有提交。', 'cancelled');
   let formHtml = html;
@@ -1039,6 +1041,8 @@ async function sendForm(context, plan, current, signal, onPost) {
           route.request().headers?.()?.['content-type'] ?? '',
           plan
         );
+        requireValue(!signal?.aborted, '操作已取消，没有提交。', 'cancelled');
+        if (beforePost) await beforePost();
         requireValue(!signal?.aborted, '操作已取消，没有提交。', 'cancelled');
         onPost();
         state.posted = true;
@@ -1119,10 +1123,10 @@ export function createBb({ withSchoolContext, withSchoolPage } = {}) {
     return matches[0];
   };
 
-  const readSnapshot = async (context, assignment) => {
+  const readSnapshot = async (context, assignment, checkPreview) => {
     const target = reviewUrl(assignment, assignment.courseId, assignment.contentId);
     const page = await fetchPage(context, target, { timeout: HISTORY_TIMEOUT_MS });
-    return { ...parseSnapshot(page.text, assignment), html: page.text, target };
+    return { ...parseSnapshot(page.text, assignment, checkPreview), html: page.text, target };
   };
 
   const api = {
@@ -1190,7 +1194,7 @@ export function createBb({ withSchoolContext, withSchoolPage } = {}) {
       }, true);
     },
 
-    async submitAssignment({courseId,contentId,files,comment='',resubmit=false,allowLate=false}, signal) {
+    async submitAssignment({courseId,contentId,files,comment='',resubmit=false,allowLate=false}, signal, options = {}) {
       boundedText(comment,MAX_COMMENT_CHARS,'附言');
       requireValue(typeof resubmit === 'boolean' && typeof allowLate === 'boolean','提交选项必须为布尔值。');
       const key = courseId + ':' + contentId;
@@ -1201,7 +1205,7 @@ export function createBb({ withSchoolContext, withSchoolPage } = {}) {
         const materials = validateLocalMaterials(files);
         const {owner,assignment,current} = await run(async context => {
           const assignment = await locate(context,courseId,contentId);
-          return {owner:context, assignment, current:await readSnapshot(context,assignment)};
+          return {owner:context, assignment, current:await readSnapshot(context,assignment,options.checkPreview)};
         },true,withSchoolPage);
         const target = {courseId,contentId,title:assignment.title,reviewUrl:current.target};
         requireValue((current.kind === 'history') === resubmit,
@@ -1209,10 +1213,11 @@ export function createBb({ withSchoolContext, withSchoolPage } = {}) {
         requireValue(allowLate || !current.dueAt || Date.now() <= Date.parse(current.dueAt),
           '已过截止时间，迟交请指定 allowLate。','late');
         let posted = false;
+        const beforePost = typeof options?.beforePost === 'function' ? options.beforePost : null;
         try {
           const response = await run(context => {
             requireValue(context === owner && typeof context.newPage === 'function','账号会话已变化，未提交。');
-            return sendForm(context,{assignment,files:materials,comment},current,signal,()=>{ posted=true; });
+            return sendForm(context,{assignment,files:materials,comment},current,signal,()=>{ posted=true; },beforePost);
           }, false, withSchoolPage);
           if (response.httpStatus >= 200 && response.httpStatus < 300) {
             return {state:'submitted',assignment:target,message:'已向 Blackboard 提交。'};

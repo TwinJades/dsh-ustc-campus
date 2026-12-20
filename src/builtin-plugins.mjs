@@ -1,5 +1,5 @@
 /**
- * Declarative registry for all 9 built-in plugins in `dsh-ustc-campus`.
+ * Declarative registry for all 10 built-in plugins in `dsh-ustc-campus`.
  * Pure ESM with zero `node:*` imports so both backend Host/MCP/tools and the
  * frontend esbuild bundle can share one authoritative metadata table.
  */
@@ -77,9 +77,9 @@ const BASE_BUILTIN_PLUGINS = [
     quickLinks: [
       { id: 'bb', title: 'Blackboard', url: 'https://www.bb.ustc.edu.cn/', iconKey: 'bb' }
     ],
-    hostOps: ['bb-todo', 'bb-login', 'bb-requests', 'bb-upload'],
+    hostOps: ['bb-todo', 'bb-login', 'bb-requests', 'bb-upload', 'bb-decide'],
     mcpOps: ['bb-courses', 'bb-assignments', 'bb-inspect', 'bb-request', 'bb-submit'],
-    nativeTools: [],
+    nativeTools: ['campus_submit_bb_assignment'],
     skills: [],
     accountSources: ['assignments']
   },
@@ -167,18 +167,33 @@ const BASE_BUILTIN_PLUGINS = [
     accountSources: []
   },
   {
-    id: 'materials-reviews',
-    name: '也西书架与评课社区',
-    summary: '公开课程资料检索与 USTC 评课社区公开评分和点评查询。',
+    id: 'materials',
+    name: '也西书架',
+    summary: '检索也西书架公开课程资料索引。',
     category: '学习',
     tab: 'services',
     tier: 'builtin',
     quickLinks: [
-      { id: 'icourse', title: '评课社区', url: 'https://icourse.club/', iconKey: 'icourse' },
       { id: 'materials', title: '也西书架', url: 'https://twinjades.github.io/USTC_Study_Materials_Navigation/', iconKey: 'materials' }
     ],
     hostOps: [],
     mcpOps: [],
+    nativeTools: [],
+    skills: [],
+    accountSources: []
+  },
+  {
+    id: 'reviews',
+    name: '评课社区',
+    summary: '查询 USTC 评课社区公开课程评分与点评。',
+    category: '学习',
+    tab: 'services',
+    tier: 'builtin',
+    quickLinks: [
+      { id: 'icourse', title: '评课社区', url: 'https://icourse.club/', iconKey: 'icourse' }
+    ],
+    hostOps: [],
+    mcpOps: ['course_reviews'],
     nativeTools: [],
     skills: [],
     accountSources: []

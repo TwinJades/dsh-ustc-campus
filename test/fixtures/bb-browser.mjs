@@ -214,6 +214,7 @@ function makeRoute(request, sim, responsePromise) {
       handled = true;
       if (request.method() !== 'POST') return;
       sim.posts += 1;
+      if (sim.disconnect) throw new Error('synthetic connection lost');
       sim.history = true;
       const value = {
         url: () => absolute(POST_URL),

@@ -8,6 +8,7 @@ const RESULT_TONES = { submitted: 'success', uncertain: 'warning', stopped_befor
 
 export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   const [items, setItems] = useState([]);
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState(null);
   const [result, setResult] = useState(null);
@@ -17,7 +18,7 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   const loadRequest = useCallback(async (signal) => {
     setLoading(true);
     try {
-      const all = await campusApi('bb-requests', {}, signal);
+      const all = await campusApi('bb-requests', { id: bbId }, signal);
       if (signal?.aborted) return;
       setItems(all.filter((x) => x.id === bbId));
     } catch (err) {
@@ -50,22 +51,28 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
       return;
     }
     const body = new FormData(form);
+    await finish(() => campusUploadBb(body));
+  };
+
+  const finish = async (send, rejecting = false) => {
+    if (busy || result) return;
     setBusy(true);
     setFailure(null);
+    const unknown = { state:'uncertain', message:'未收到提交结果，请先在 Blackboard 核对，不要重复提交。' };
     try {
-      const submitted = await campusUploadBb(body);
-      setResult(submitted);
+      const submitted = await send();
+      setResult(submitted ?? unknown);
       if (submitted?.state === 'submitted') triggerAgendaRefresh();
     } catch (err) {
       setFailure({ message: err.message, fault: faultOf(err) });
+      setResult(rejecting ? { state:'stopped_before_write', message:'未提交，请关闭后重新核对请求状态。' } : unknown);
     } finally {
       setBusy(false);
     }
   };
-
-  // Only a request that never reached Blackboard may be sent again from here;
-  // an uncertain outcome must not be retried, and a submitted one needs no form.
-  const showForm = !result || result.state === 'stopped_before_write';
+  const decide = (item, decision) => finish(() => campusApi('bb-decide', {
+    id: item.id, challenge: item.challenge, decision
+  }), decision === 'reject');
 
   return (
     <MdDialog
@@ -102,7 +109,24 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
           {item.busy ? <MdStatusBanner tone="info">这份作业正在提交，请勿重复操作。</MdStatusBanner> : null}
           {result ? <div role="status"><MdStatusBanner tone={RESULT_TONES[result.state] ?? 'info'}>{result.message}</MdStatusBanner></div> : null}
 
-          {!item.busy && showForm ? (
+          {!result && !item.busy ? <>
+            <div>{item.directPreview?.account ?? item.assignment.account} · 课程 {item.assignment.courseId} · 作业 {item.assignment.contentId}</div>
+            <div>截止：{item.directPreview?.dueAt || item.assignment.dueAt || '未注明，请核对官方页面'}</div>
+            <div>{(item.directPreview ?? item.assignment).resubmitEffect?.message}</div>
+          </> : null}
+          {!result && !item.busy && item.directPreview ? <>
+            <div style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere'}}>附言：<bdi>{item.directPreview.comment || '无'}</bdi></div>
+            <ul>{item.directPreview.attachments.map(file => <li key={file.filename}>
+              <bdi>{file.filename}</bdi>（{file.sizeBytes} 字节）
+            </li>)}</ul>
+            <div>允许迟交：{item.directPreview.allowLate ? '是' : '否'}</div>
+            {item.directPreview.warnings.map(w => <MdStatusBanner key={w} tone="warning">{w}</MdStatusBanner>)}
+            <div style={{display:'flex', gap:8, justifyContent:'flex-end'}}>
+              <MdButton type="button" disabled={busy} onClick={() => decide(item, 'reject')}>拒绝提交</MdButton>
+              <MdButton type="button" variant="filled" disabled={busy} onClick={() => decide(item, 'approve')}>确认上传并提交</MdButton>
+            </div>
+          </> : null}
+          {!item.busy && !result && !item.directPreview ? (
             <form
               method="post"
               action="/api/ustc-campus"
@@ -114,8 +138,12 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
               <input type="hidden" name="id" value={item.id} />
               <label className="uc-field">
                 <span className="uc-field-label">作业附件（必选，最多 10 个，总计 50 MiB）</span>
-                <input type="file" name="files" required multiple className="uc-input" style={{ padding: 6 }} onChange={() => setFailure(null)} />
+                <input type="file" name="files" required multiple className="uc-input" style={{ padding: 6 }} onChange={event => {
+                  setFailure(null);
+                  setSelectedFiles(Array.from(event.target.files, file => ({name:file.name, size:file.size})));
+                }} />
               </label>
+              {selectedFiles.map((file, index) => <span key={index}><bdi>{file.name}</bdi>（{file.size} 字节）</span>)}
               <label className="uc-field">
                 <span className="uc-field-label">附言（可选）</span>
                 <textarea name="comment" maxLength={10000} className="uc-textarea" />
@@ -131,7 +159,7 @@ export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
                 </label>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <MdButton type="submit" variant="filled" disabled={busy}>提交到 Blackboard</MdButton>
+                <MdButton type="submit" variant="filled" disabled={busy}>确认提交到 Blackboard</MdButton>
               </div>
             </form>
           ) : null}

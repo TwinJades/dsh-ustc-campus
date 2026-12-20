@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -22,8 +22,8 @@ import { createHostHandlers } from '../src/mcp-host.mjs';
 import { registerCampusSkills } from '../src/skills.mjs';
 import { CampusInputError } from '../src/faults.mjs';
 
-test('BUILTIN_PLUGINS declares all 9 plugins and partitions quick-link ownership', () => {
-  assert.equal(BUILTIN_PLUGINS.length, 9);
+test('BUILTIN_PLUGINS declares all 10 plugins and partitions quick-link ownership', () => {
+  assert.equal(BUILTIN_PLUGINS.length, 10);
   assert.ok(isBuiltinPluginId('campus-guides'));
   assert.deepEqual(BUILTIN_PLUGIN_IDS, [
     'agenda',
@@ -33,7 +33,8 @@ test('BUILTIN_PLUGINS declares all 9 plugins and partitions quick-link ownership
     'youth',
     'library',
     'transit',
-    'materials-reviews',
+    'materials',
+    'reviews',
     'campus-guides'
   ]);
 
@@ -43,8 +44,18 @@ test('BUILTIN_PLUGINS declares all 9 plugins and partitions quick-link ownership
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'blackboard').map(l => l.id), ['bb']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'youth').map(l => l.id), ['youth']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'library').map(l => l.id), ['west-lib', 'hs-lib']);
-  assert.deepEqual(allLinks.filter(l => l.pluginId === 'materials-reviews').map(l => l.id), ['icourse', 'materials']);
+  assert.deepEqual(allLinks.filter(l => l.pluginId === 'materials').map(l => l.id), ['materials']);
+  assert.deepEqual(allLinks.filter(l => l.pluginId === 'reviews').map(l => l.id), ['icourse']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'campus-guides').map(l => l.id), ['wdkd', 'xg', 'teach']);
+
+  const withoutMaterials = builtinQuickLinksFor(new Set(['materials']));
+  assert.equal(withoutMaterials.length, 9);
+  assert.equal(withoutMaterials.some(l => l.id === 'materials'), false);
+  assert.ok(withoutMaterials.some(l => l.id === 'icourse'));
+  const withoutReviews = builtinQuickLinksFor(new Set(['reviews']));
+  assert.equal(withoutReviews.length, 9);
+  assert.equal(withoutReviews.some(l => l.id === 'icourse'), false);
+  assert.ok(withoutReviews.some(l => l.id === 'materials'));
 
   const withoutGuides = builtinQuickLinksFor(new Set(['campus-guides']));
   assert.equal(withoutGuides.length, 7);
@@ -53,6 +64,7 @@ test('BUILTIN_PLUGINS declares all 9 plugins and partitions quick-link ownership
   assert.equal(ownerPluginOfHostOp('campus-shuttle'), 'transit');
   assert.equal(ownerPluginOfHostOp('school-status'), null);
   assert.equal(ownerPluginOfMcpOp('hs-library-availability'), 'library');
+  assert.equal(ownerPluginOfMcpOp('course_reviews'), 'reviews');
   assert.equal(ownerPluginOfNativeTool('campus_submit_youth_work'), 'youth');
   assert.equal(ownerPluginOfSkill('ustc-guidelines'), 'campus-guides');
   assert.equal(ownerPluginOfSkill('ustc-sites'), 'campus-guides');
@@ -92,6 +104,106 @@ test('createPluginState persists toggles atomically, validates ids, and clears o
   });
 
   unsub();
+});
+
+test('legacy materials-reviews state expands to materials and reviews, preserves other flags, and rewrites disk', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-plugin-migrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'plugin-state.json');
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    disabledBuiltins: ['materials-reviews', 'materials', 'transit', 'materials-reviews', 'unknown-id'],
+    disabledExternals: ['dsh-ustc-notifai', 'not a valid id']
+  }));
+
+  const state = createPluginState({ dir });
+  assert.deepEqual(state.snapshot(), {
+    disabledBuiltins: ['materials', 'reviews', 'transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  assert.equal(state.isBuiltinEnabled('materials'), false);
+  assert.equal(state.isBuiltinEnabled('reviews'), false);
+  assert.equal(state.isBuiltinEnabled('feed'), true);
+
+  const migrated = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(migrated, {
+    version: 1,
+    disabledBuiltins: ['materials', 'reviews', 'transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  assert.deepEqual(readdirSync(dir), ['plugin-state.json']);
+
+  const reloaded = createPluginState({ dir });
+  assert.deepEqual(reloaded.snapshot(), state.snapshot());
+});
+
+test('state without the legacy pair is not rewritten and leaves both split modules enabled', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-plugin-nolegacy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'plugin-state.json');
+  const original = JSON.stringify({
+    version: 1,
+    disabledBuiltins: ['transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  writeFileSync(file, original);
+
+  const state = createPluginState({ dir });
+  assert.deepEqual(state.snapshot(), {
+    disabledBuiltins: ['transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  assert.equal(state.isBuiltinEnabled('materials'), true);
+  assert.equal(state.isBuiltinEnabled('reviews'), true);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.deepEqual(readdirSync(dir), ['plugin-state.json']);
+});
+
+test('legacy migration write failure keeps the original, reports, stays disabled in memory, and retries', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'campus-plugin-migrate-fail-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'plugin-state.json');
+  const original = JSON.stringify({
+    version: 1,
+    disabledBuiltins: ['materials-reviews', 'transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  writeFileSync(file, original);
+
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => { errors.push(args.join(' ')); });
+
+  const failedWrite = createPluginState({
+    dir,
+    fsOps: { writeFileSync() { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); } }
+  });
+  assert.deepEqual(failedWrite.snapshot(), {
+    disabledBuiltins: ['materials', 'reviews', 'transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  assert.equal(failedWrite.isBuiltinEnabled('materials'), false);
+  assert.equal(failedWrite.isBuiltinEnabled('reviews'), false);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.ok(errors.some(line => line.includes('迁移写盘失败')));
+
+  const failedRename = createPluginState({
+    dir,
+    fsOps: { renameSync() { throw Object.assign(new Error('rename denied'), { code: 'EPERM' }); } }
+  });
+  assert.deepEqual(failedRename.snapshot(), failedWrite.snapshot());
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.deepEqual(readdirSync(dir), ['plugin-state.json'], 'failed migration must not leave temp files');
+  assert.equal(errors.filter(line => line.includes('迁移写盘失败')).length, 2);
+
+  const retried = createPluginState({ dir });
+  assert.deepEqual(retried.snapshot(), failedWrite.snapshot());
+  const migrated = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(migrated, {
+    version: 1,
+    disabledBuiltins: ['materials', 'reviews', 'transit'],
+    disabledExternals: ['dsh-ustc-notifai']
+  });
+  assert.deepEqual(readdirSync(dir), ['plugin-state.json']);
 });
 
 test('createExtensionHost hides agendaSources and feedSources belonging to disabled external plugins', () => {
@@ -237,6 +349,28 @@ test('mcp-host, native tools, and skills gate disabled built-in plugins cleanly'
   for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
   assert.equal(registeredSkills.has('ustc-guidelines'), true);
   assert.equal(registeredSkills.has('ustc-sites'), true);
+  assert.match(registeredSkills.get('ustc-sites').content, /评课社区 https:\/\/icourse\.club\//);
+  assert.match(registeredSkills.get('ustc-sites').content, /也西书架 https:\/\/twinjades\.github\.io\/USTC_Study_Materials_Navigation\//);
+
+  disabled.add('reviews');
+  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
+  assert.equal(registeredSkills.has('ustc-guidelines'), true);
+  assert.equal(registeredSkills.has('ustc-sites'), true);
+  assert.equal(registeredSkills.get('ustc-sites').content.includes('评课社区'), false);
+  assert.match(registeredSkills.get('ustc-sites').content, /也西书架 https:\/\/twinjades\.github\.io\/USTC_Study_Materials_Navigation\//);
+
+  disabled.add('materials');
+  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
+  assert.equal(registeredSkills.has('ustc-sites'), true);
+  assert.equal(registeredSkills.get('ustc-sites').content.includes('评课社区'), false);
+  assert.equal(registeredSkills.get('ustc-sites').content.includes('也西书架'), false);
+  assert.match(registeredSkills.get('ustc-sites').content, /我的科大 https:\/\/wdkd\.feixu\.site\//);
+
+  disabled.delete('reviews');
+  disabled.delete('materials');
+  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
+  assert.match(registeredSkills.get('ustc-sites').content, /评课社区/);
+  assert.match(registeredSkills.get('ustc-sites').content, /也西书架/);
 
   disabled.add('campus-guides');
   for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });

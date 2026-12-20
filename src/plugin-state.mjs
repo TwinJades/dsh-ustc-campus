@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isBuiltinPluginId } from './builtin-plugins.mjs';
 import { CampusInputError } from './faults.mjs';
 
 const STATE_FILE = 'plugin-state.json';
+const LEGACY_BUILTIN_SPLIT = Object.freeze({
+  'materials-reviews': Object.freeze(['materials', 'reviews'])
+});
 const SAFE_EXTERNAL_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const PROTECTED_EXTERNAL_IDS = new Set([
   'dsh-ustc-campus',
@@ -32,19 +35,34 @@ function sortedArray(set) {
 /**
  * Persistent atomic state store for built-in and external plugin enable/disable switches.
  */
-export function createPluginState({ dir = null } = {}) {
+export function createPluginState({ dir = null, fsOps = null } = {}) {
   const filePath = dir ? join(dir, STATE_FILE) : null;
   const disabledBuiltins = new Set();
   const disabledExternals = new Set();
   const listeners = new Set();
+  const exists = fsOps?.existsSync ?? existsSync;
+  const makeDir = fsOps?.mkdirSync ?? mkdirSync;
+  const readText = fsOps?.readFileSync ?? readFileSync;
+  const writeText = fsOps?.writeFileSync ?? writeFileSync;
+  const rename = fsOps?.renameSync ?? renameSync;
+  const unlink = fsOps?.unlinkSync ?? unlinkSync;
 
   function load() {
-    if (!filePath || !existsSync(filePath)) return;
+    if (!filePath || !exists(filePath)) return;
+    let expandedLegacy = false;
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      const parsed = JSON.parse(readText(filePath, 'utf8'));
       if (!parsed || typeof parsed !== 'object') return;
       if (Array.isArray(parsed.disabledBuiltins)) {
         for (const id of parsed.disabledBuiltins) {
+          if (typeof id !== 'string') continue;
+          if (Object.hasOwn(LEGACY_BUILTIN_SPLIT, id)) {
+            expandedLegacy = true;
+            for (const expanded of LEGACY_BUILTIN_SPLIT[id]) {
+              if (isBuiltinPluginId(expanded)) disabledBuiltins.add(expanded);
+            }
+            continue;
+          }
           if (isBuiltinPluginId(id)) disabledBuiltins.add(id);
         }
       }
@@ -55,20 +73,38 @@ export function createPluginState({ dir = null } = {}) {
       }
     } catch {
       /* corrupt state degrades safely to all enabled */
+      return;
+    }
+    if (!expandedLegacy) return;
+    try {
+      persist();
+    } catch (error) {
+      // Keep the original file and the migrated in-memory flags; the next
+      // open retries the same idempotent write after the storage issue clears.
+      console.error(`内置模块开关状态迁移写盘失败：${error?.message ?? '未知错误'}`);
     }
   }
 
   function persist() {
     if (!filePath) return;
-    mkdirSync(dir, { recursive: true });
+    makeDir(dir, { recursive: true });
     const tmp = join(dir, `.${STATE_FILE}.${process.pid}.${randomUUID()}.tmp`);
     const payload = JSON.stringify({
       version: 1,
       disabledBuiltins: sortedArray(disabledBuiltins),
       disabledExternals: sortedArray(disabledExternals)
     });
-    writeFileSync(tmp, payload, 'utf8');
-    renameSync(tmp, filePath);
+    try {
+      writeText(tmp, payload, 'utf8');
+      rename(tmp, filePath);
+    } catch (error) {
+      try {
+        unlink(tmp);
+      } catch {
+        /* the original file and primary write failure are kept */
+      }
+      throw error;
+    }
   }
 
   function snapshot() {

@@ -6,6 +6,13 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0 — 2026-12-21
+
+- Blackboard 作业上传前由本人核对一次。提交后核对官方记录，结果不明时重复请求只复查，不重发。
+- 周历在较矮窗口也能看到作业截止时间，滚动时保留屏幕外的截止提醒。
+- 也西书架与评课社区可分别开关；升级会保留原来同时关闭的选择。
+- 综合日程分别标明各来源时效；切换学校账号后旧请求与确认失效。
+
 ## v1.0.0-beta.6 — 2026-12-19
 
 - **开放插件受控校方请求能力（Campus Plugin API 1.1）**：新增 [school-request.mjs](src/school-request.mjs)，插件清单声明 `school-authenticated-request` 后可在 setup 拿到 `schoolRequest.request(...)`，由宿主内部复用学校会话访问 HTTPS `*.ustc.edu.cn`，返回受限的 `{ ok, status, location, contentType, body, error }`；仍然不暴露 `school.mjs`、Cookie、凭据、MFA、`withSchoolRequest` 或 `withSchoolPage`，也不允许插件篡改登录流程。

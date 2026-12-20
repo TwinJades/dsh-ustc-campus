@@ -27,7 +27,7 @@ import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
 import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
-import { libraryPlanLink } from './result-links.mjs';
+import { bbMaterialsLink, libraryPlanLink } from './result-links.mjs';
 import {
   ITEM_KINDS,
   MAX_COUNT,
@@ -749,7 +749,8 @@ export function createHostHandlers(ctx) {
         const result=await bb.submitDirect({courseId,contentId,filePaths,comment,resubmit,allowLate});
         const assignment=bbAssignment(result?.assignment);
         return assignment && BB_SUBMIT_STATES.has(result.state)
-          ? {state:result.state,message:sanitizeText(result.message,300),assignment}
+          ? {state:result.state,message:sanitizeText(result.message,300),assignment,
+            ...(result.state === 'stopped_before_write' && bbMaterialsLink(result.reviewId) ? {reviewId:result.reviewId} : {})}
           : null;
       });
   }

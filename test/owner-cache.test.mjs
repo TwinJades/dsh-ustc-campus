@@ -6,6 +6,8 @@ import { setImmediate as settle } from 'node:timers/promises';
 import test from 'node:test';
 import { apply } from '../src/host.mjs';
 import { createAccountData } from '../src/account-data.mjs';
+import { createAccountLifecycle } from '../src/account-lifecycle.mjs';
+import { createLibraryApprovals } from '../src/library-approvals.mjs';
 import { createSnapshotCache } from '../src/snapshot-cache.mjs';
 import { createSchool, SCHOOL_STATUS_FILE } from '../src/school.mjs';
 
@@ -600,6 +602,118 @@ test('stale slices return during coalesced network reads; manual refresh joins; 
     assert.deepEqual((await manual).schoolEntries, []);
     assert.equal(existsSync(file), false);
   } finally { gate.resolve(); }
+});
+
+test('switching owner cancels late reads and drafts; the new owner sees only its snapshot and old planId writes nothing', async t => {
+  const { dir, file } = setup(t);
+  const now = Date.parse('2026-09-01T08:00:00+08:00');
+  let owner = 'account-a';
+  const aGate = Promise.withResolvers();
+  const bGate = Promise.withResolvers();
+  const aStarted = Promise.withResolvers();
+  const draftStarted = Promise.withResolvers();
+  const draftGate = Promise.withResolvers();
+  const loads = { a: 0, b: 0 };
+  const scheduleFor = title => ({
+    state: 'ok', complete: true, semesterName: '2026年秋季学期', warnings: [],
+    mappedDates: ['2026-09-01', '2026-09-01'],
+    entries: [{ id: 'course_1', kind: 'course', title, date: '2026-09-01',
+      start: Date.parse('2026-09-01T08:00:00+08:00'), end: Date.parse('2026-09-01T09:40:00+08:00') }]
+  });
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    feedAccountKey: () => owner, credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: () => {
+      if (owner === 'account-a') {
+        loads.a++;
+        aStarted.resolve();
+        return aGate.promise.then(() => scheduleFor('甲课'));
+      }
+      loads.b++;
+      return bGate.promise.then(() => scheduleFor('乙课'));
+    },
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: (snapshot?.entries ?? []).filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: async () => ({ state: 'empty', complete: true, entries: [] }) },
+    bb: null, libraryBooking: null, hsLibrary: null,
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', async () => ({ state: 'empty', complete: true, entries: [] }), options) }) });
+  t.after(() => personal.close());
+
+  const planId = '11111111-1111-4111-8111-111111111111';
+  let writes = 0;
+  let prompted = 0;
+  const prepared = [];
+  const libraryBooking = {
+    async prepare(data) {
+      draftStarted.resolve();
+      await draftGate.promise;
+      const plan = {
+        resource: { kindId: 1, devId: 1, devName: '合成研讨间', labName: '西区', minUser: 1, maxUser: 4 },
+        begin: data.begin, end: data.end, date: data.begin.slice(0, 10), timeZone: 'Asia/Shanghai',
+        purpose: data.title, participants: [], people: 1,
+        preparedAt: new Date(now).toISOString(), expiresAt: new Date(now + 15 * 60_000).toISOString(), requiresConfirmation: true
+      };
+      prepared.push(plan);
+      return { state: 'ready', campus: '西区图书馆', operation: 'reserve', planId,
+        digest: 'a'.repeat(64), plan, requestSent: false, accepted: null, requiresUserAction: false, untrustedContent: true };
+    },
+    async status({ planId: id }) {
+      if (id !== planId || !prepared.length) return { state: 'invalid', campus: '西区图书馆', planId: id, reason: 'plan_not_found' };
+      return { state: 'ready', campus: '西区图书馆', operation: 'reserve', planId: id,
+        digest: 'a'.repeat(64), plan: prepared[0], requestSent: false, accepted: null, untrustedContent: true };
+    },
+    async confirm() { writes++; throw new Error('stale plan must never write'); }
+  };
+  const account = createAccountLifecycle({
+    clearDrafts() { approvals.clear(); },
+    clearPersonalData() { personal.invalidate(); }
+  });
+  const approvals = createLibraryApprovals({ libraryBooking, account, refresh: () => { writes++; } });
+
+  const agendaA = personal.agenda({ from: '2026-09-01', through: '2026-09-01' });
+  const prepareA = approvals.prepare({ kindId: 1, devId: 1, begin: '2026-09-01 14:00', end: '2026-09-01 15:00', title: '讨论' });
+  await Promise.all([aStarted.promise, draftStarted.promise]);
+  let lateSignal;
+  const lateReadGate = Promise.withResolvers();
+  const lateRead = account.read(async signal => {
+    lateSignal = signal;
+    await lateReadGate.promise;
+    return 'late-owner-a';
+  });
+
+  owner = 'account-b';
+  account.invalidate();
+  assert.equal(lateSignal.aborted, true, 'switching cancels the old owner operation signal');
+  lateReadGate.resolve();
+  await assert.rejects(lateRead, /账号已切换/);
+  aGate.resolve();
+  draftGate.resolve();
+  const oldAgenda = await agendaA;
+  assert.deepEqual(oldAgenda.schoolEntries, [], 'late owner-a timetable is fenced out');
+  await assert.rejects(prepareA, /账号已切换/);
+  assert.equal((await approvals.status({ planId })).state, 'expired', 'late owner-a draft was cleared');
+
+  const agendaB = personal.agenda({ from: '2026-09-01', through: '2026-09-01' });
+  bGate.resolve();
+  const viewB = await agendaB;
+  assert.deepEqual(viewB.schoolEntries.map(row => row.title), ['乙课']);
+  const stored = readFileSync(file, 'utf8');
+  assert.match(stored, /乙课/);
+  assert.doesNotMatch(stored, /甲课/, 'owner-a snapshot must not survive the switch');
+  assert.equal(loads.a, 1);
+  assert.equal(loads.b, 1);
+
+  const oldConfirm = await approvals.confirm({ planId }, async () => { prompted++; return 'approved'; }, new AbortController().signal);
+  assert.equal(oldConfirm.state, 'expired');
+  assert.equal(prompted, 0, 'an old plan cannot open a new confirmation');
+  assert.equal(writes, 0, 'old planId must cause zero school writes');
+
+  const againB = await personal.agenda({ from: '2026-09-01', through: '2026-09-01' });
+  assert.deepEqual(againB.schoolEntries.map(row => row.title), ['乙课']);
+  assert.equal(loads.b, 1, 'the current owner reads only its own cached snapshot');
 });
 
 test('fresh timetable does not block recovery of stale exams and activities while its old refresh is pending', async t => {

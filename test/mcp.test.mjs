@@ -18,12 +18,16 @@ import {
   createHostHandlers,
   normalizeSchoolStatus
 } from '../src/mcp-host.mjs';
+import { createBb } from '../src/bb.mjs';
+import { createBbActions } from '../src/bb-actions.mjs';
+import { createFake } from './fixtures/bb-browser.mjs';
 import { parseCalendar } from '../src/calendar.mjs';
 import { openCampus } from '../src/state.mjs';
+import { createAccountData } from '../src/account-data.mjs';
 import { createCampusTransit } from '../src/campus-transit.mjs';
 import { createPlanner } from '../src/planning.mjs';
 import { GradesError } from '../src/grades.mjs';
-import { ExamsError } from '../src/exams.mjs';
+import { createExams, EXAM_SOURCE, ExamsError } from '../src/exams.mjs';
 import { parseLocalResultLink, youthActivityLink, YOUTH_SIGNUP_LINK } from '../src/result-links.mjs';
 
 const SERVER_SOURCE = 'https://jw.ustc.edu.cn/for-std/course-table';
@@ -232,7 +236,38 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   assert.equal(serialized.includes('evil.example'), false);
 });
 
-test('BB MCP 路径直交只回传结果与作业，手选准备单只回传校园页链接', async t => {
+test('BB MCP 仅交付桌面复查链接，拒绝零上传，断线后重复调用只读核对', async t => {
+  const dir = tempDir(t), file = join(dir, 'a.pdf');
+  writeFileSync(file, 'synthetic');
+  const {context, sim} = createFake();
+  const bb = createBb({ withSchoolContext: fn => fn({ request:context.request }), withSchoolPage: fn => fn(context) });
+  const actions = createBbActions({bb, dataDir:dir, owner:()=> 'owner-a'});
+  const client = await connect(t, await registrationFor(t, null, {bb:actions}));
+  const call = async () => parseText(await client.callTool({name:'bb_submit_assignment', arguments:{
+    courseId:'_1_1', contentId:'_2_1', filePaths:[file], comment:'private comment'
+  }}));
+  for (const decision of ['reject','approve']) {
+    const result = await call();
+    const [draft] = actions.list();
+    assert.equal(result.state,'stopped_before_write');
+    assert.equal(parseLocalResultLink(result.review.url).bbId,draft.id);
+    assert.ok(!JSON.stringify(result).includes(draft.challenge));
+    assert.doesNotMatch(JSON.stringify(result),/a\.pdf|private comment/);
+    assert.equal(sim.files?.length ?? 0,0);
+    assert.equal(sim.posts,0);
+    sim.disconnect = true;
+    const receipt = await actions.decide({id:draft.id,challenge:draft.challenge,decision});
+    assert.equal(receipt.state,decision==='reject'?'stopped_before_write':'uncertain');
+  }
+  sim.history = false;
+  const retry = await call();
+  assert.equal(retry.state,'uncertain');
+  assert.equal(retry.review.kind,'official_record_page');
+  assert.equal(sim.posts,1);
+  assert.deepEqual(actions.list(),[]);
+});
+
+test('BB MCP 仅回传结果与作业，手选准备单只回传校园页链接', async t => {
   const id = '38e82d1f-9b11-4da8-8a20-36ab17482a8f';
   const calls=[];
   const listCalls=[];
@@ -337,6 +372,79 @@ test('venue chat requests only prepare, and report official records separately f
   const records=parseText(await client.callTool({name:'library_my_reservations',arguments:{date}}));
   assert.deepEqual(records.items,[reservation]);
   assert.equal(records.date,date);
+});
+
+test('school_exams 读自动：有效会话零确认零校务写并给出来源，过期提示本人登录而非零场', async t => {
+  const courseTable = '/for-std/course-table';
+  const finalCourseTable = '/for-std/course-table/semester/202601/print-data/9876543';
+  const examInfo = '/for-std/exam-arrange/info/9876543';
+  const table = `<html><body><table id="exams"><thead><tr>
+    <th>课堂号</th><th>考试类型</th><th>课程名称</th><th>日期时间</th><th>考场</th><th>教学楼</th><th>考场所在校区</th><th>考试说明</th>
+    </tr></thead><tbody><tr>
+    <td>PHYS1004C.05</td><td>期中考试</td><td>合成考试</td><td>2026-09-01 09:00~11:00</td><td>2121</td><td>第二教学楼</td><td>东区</td><td></td>
+    </tr></tbody></table></body></html>`;
+  const response = (url, { status = 200, body = '', headers = {} } = {}) => ({
+    status: () => status, url: () => url, headers: () => headers, text: async () => body, dispose: async () => {}
+  });
+  let valid = true;
+  let writes = 0;
+  const gets = [];
+  const context = { request: {
+    async get(url) {
+      const target = new URL(String(url));
+      gets.push(target.pathname);
+      if (target.pathname === courseTable) {
+        return response('https://jw.ustc.edu.cn/for-std/course-table', {
+          status: 302, headers: { location: `https://jw.ustc.edu.cn${finalCourseTable}` }
+        });
+      }
+      if (target.pathname === finalCourseTable) {
+        return response(`https://jw.ustc.edu.cn${finalCourseTable}`, {
+          headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<html><body>course table</body></html>'
+        });
+      }
+      if (target.pathname === examInfo) {
+        return response(`https://jw.ustc.edu.cn${examInfo}`, {
+          headers: { 'content-type': 'text/html; charset=utf-8' }, body: table
+        });
+      }
+      return response(target.href, { status: 404, body: 'not found' });
+    },
+    async post() { writes++; throw new Error('exam read must never write'); }
+  } };
+  const exams = createExams({
+    withSchoolContext: async callback => {
+      if (!valid) throw Object.assign(new Error('请先登录学校账号'), { code: 'SCHOOL_NOT_CONNECTED' });
+      return callback(context);
+    }
+  });
+  const entry = await registrationFor(t, async () => null, { exams });
+  const client = await connect(t, entry);
+  const tool = (await client.listTools()).tools.find(candidate => candidate.name === 'school_exams');
+  assert.equal(tool.annotations?.readOnlyHint, true);
+  assert.equal(tool.inputSchema.properties?.confirm, undefined);
+
+  const range = { from: '2026-09-01', through: '2026-09-07' };
+  const ok = parseText(await client.callTool({ name: 'school_exams', arguments: range }));
+  assert.equal(ok.state, 'ok');
+  assert.equal(ok.complete, true);
+  assert.equal(ok.source, EXAM_SOURCE);
+  assert.deepEqual(ok.entries, [{ title: '合成考试', date: '2026-09-01', startTime: '09:00', endTime: '11:00',
+    location: '东区 第二教学楼 2121', examType: '期中考试' }]);
+  assert.equal(writes, 0, 'reading exams performs no school write');
+  assert.equal(gets.length, 3, 'only the fixed read-only exam requests are made');
+  assert.equal(JSON.stringify(ok).includes('9876543'), false);
+  assert.equal(JSON.stringify(ok).includes(examInfo), false);
+  assert.match(ok.review.url, /jw\.ustc\.edu\.cn\/for-std\/exam-arrange/);
+
+  valid = false;
+  const expired = await client.callTool({ name: 'school_exams', arguments: range });
+  assert.equal(expired.isError, true);
+  assert.match(expired.content[0].text, /登录学校账号/);
+  assert.equal(expired.content[0].text.includes('"count":0'), false, 'an expired session is not reported as zero exams');
+  assert.equal(expired.content[0].text.includes('"state":"empty"'), false);
+  assert.equal(writes, 0);
+  assert.equal(gets.length, 3);
 });
 
 test('exam and shuttle tools preserve source scope without private fields or a guessed service day', async t => {
@@ -618,6 +726,78 @@ test('course_reviews is registered read-only and validates input before any requ
 
   const badId = await client.callTool({ name: 'course_reviews', arguments: { courseId: -3 } });
   assert.equal(badId.isError, true);
+});
+
+test('campus_public_search and course_reviews honor independent materials and reviews switches', async (t) => {
+  const dataDir = tempDir(t, 'dsh-campus-mcp-split-');
+  seedPublicData(dataDir);
+  const scenarios = [
+    { disabled: [], materials: true, reviews: true },
+    { disabled: ['materials'], materials: false, reviews: true },
+    { disabled: ['reviews'], materials: true, reviews: false },
+    { disabled: ['materials', 'reviews'], materials: false, reviews: false }
+  ];
+
+  for (const scenario of scenarios) {
+    const campus = {
+      pluginState: () => ({
+        disabledBuiltins: [...scenario.disabled],
+        disabledExternals: []
+      })
+    };
+    const registered = await registrationFor(t, async () => ({ status: 'ok', count: 1 }), { campus });
+    const entry = { ...registered, env: { ...registered.env, CAMPUS_MCP_DATA_DIR: dataDir } };
+    const client = await connect(t, entry);
+
+    const direct = await client.callTool({
+      name: 'campus_public_search',
+      arguments: { scope: 'materials', query: '001046' }
+    });
+    if (scenario.materials) {
+      const payload = parseText(direct);
+      assert.equal(payload.feed, null);
+      assert.equal(payload.materials.status, 'ok');
+      assert.equal(payload.materials.resources.length, 1);
+    } else {
+      assert.equal(direct.isError, true);
+      assert.match(direct.content[0].text, /也西书架.*关闭/);
+    }
+
+    const all = parseText(await client.callTool({
+      name: 'campus_public_search',
+      arguments: { scope: 'all', keyword: '测试', source: 'news', query: '001046', limit: 5 }
+    }));
+    assert.equal(all.feed.items.length, 1);
+    if (scenario.materials) {
+      assert.equal(all.materials.resources.length, 1);
+    } else {
+      assert.equal(all.materials, null);
+      assert.equal(JSON.stringify(all).includes('公开资料索引条目'), false, 'closed materials must not expose cached results');
+    }
+
+    const legacyQuery = await client.callTool({
+      name: 'campus_public_search',
+      arguments: { query: '001046' }
+    });
+    if (scenario.materials) {
+      const payload = parseText(legacyQuery);
+      assert.equal(payload.feed, null);
+      assert.equal(payload.materials.resources.length, 1);
+    } else {
+      assert.equal(legacyQuery.isError, true);
+      assert.match(legacyQuery.content[0].text, /也西书架.*关闭/);
+    }
+
+    const reviews = await client.callTool({ name: 'course_reviews', arguments: {} });
+    if (scenario.reviews) {
+      assert.equal(reviews.isError, true);
+      assert.match(reviews.content[0].text, /请提供课程名\/课程号/);
+      assert.equal(reviews.content[0].text.includes('关闭'), false);
+    } else {
+      assert.equal(reviews.isError, true);
+      assert.match(reviews.content[0].text, /评课社区.*关闭/);
+    }
+  }
 });
 
 test('host registration uses a random local pipe, the expected script and safe status transport', async (t) => {
@@ -1169,6 +1349,81 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   assert.equal(overlong.isError, true);
 });
 
+test('calendar_edit 本地写自动：零确认零校务写，同日可查并按 id 删除，写失败不报成功', async t => {
+  const now = () => Date.parse('2026-09-01T08:00:00+08:00');
+  const offline = async () => { throw new Error('offline'); };
+  const profile = tempDir(t, 'dsh-campus-mcp-local-write-');
+  const campusDir = join(profile, 'ustc-campus');
+  mkdirSync(campusDir, { recursive: true });
+  const campus = openCampus(campusDir, { fetch: offline, now });
+  t.after(() => campus.close());
+  let schoolCalls = 0;
+  const school = {
+    summary: async () => { schoolCalls++; return { state: 'connected', count: 0 }; },
+    status: () => { schoolCalls++; return { state: 'connected', count: 0 }; },
+    agenda: async () => { schoolCalls++; return { state: 'ok', complete: true, entries: [], warnings: [] }; }
+  };
+  const fake = fakeContext(profile, null, { campus, school });
+  await apply(fake.ctx);
+  t.after(async () => {
+    for (const cleanup of fake.cleanups.reverse()) {
+      try { await cleanup(); } catch { /* ignore */ }
+    }
+  });
+  const client = await connect(t, fake.registrations[0].entry);
+
+  const created = parseText(await client.callTool({ name: 'calendar_edit', arguments: {
+    action: 'create', kind: 'task', title: '整理笔记', date: '2026-09-01'
+  } }));
+  assert.equal(created.status, 'created');
+  assert.equal(created.item.kind, 'task');
+  assert.equal(created.item.title, '整理笔记');
+  assert.equal(created.item.date, '2026-09-01');
+  assert.equal('requiresConfirmation' in created, false);
+  const id = created.item.id;
+  assert.match(id, /^per_/);
+  assert.equal(new URL(created.review.url).searchParams.get('id'), id);
+
+  const listed = parseText(await client.callTool({ name: 'calendar_list', arguments: { from: '2026-09-01', through: '2026-09-01' } }));
+  assert.equal(listed.state, 'ok');
+  assert.deepEqual(listed.entries.map(row => [row.id, row.title, row.kind, row.date]), [[id, '整理笔记', 'task', '2026-09-01']]);
+  assert.equal(schoolCalls, 0, 'a local write never touches school services');
+
+  const removed = parseText(await client.callTool({ name: 'calendar_edit', arguments: { action: 'remove', id } }));
+  assert.equal(removed.status, 'removed');
+  assert.equal(removed.restorable, true);
+  assert.equal(removed.item.id, id);
+  const empty = parseText(await client.callTool({ name: 'calendar_list', arguments: { from: '2026-09-01', through: '2026-09-01' } }));
+  assert.equal(empty.entries.length, 0);
+  assert.equal(empty.hidden[0].id, id);
+
+  const brokenProfile = tempDir(t, 'dsh-campus-mcp-local-fail-');
+  const brokenDir = join(brokenProfile, 'ustc-campus');
+  mkdirSync(brokenDir, { recursive: true });
+  const original = '{broken items file';
+  writeFileSync(join(brokenDir, 'items.json'), original);
+  const brokenCampus = openCampus(brokenDir, { fetch: offline, now });
+  t.after(() => brokenCampus.close());
+  const brokenFake = fakeContext(brokenProfile, null, { campus: brokenCampus, school });
+  await apply(brokenFake.ctx);
+  t.after(async () => {
+    for (const cleanup of brokenFake.cleanups.reverse()) {
+      try { await cleanup(); } catch { /* ignore */ }
+    }
+  });
+  const brokenClient = await connect(t, brokenFake.registrations[0].entry);
+  const failed = await brokenClient.callTool({ name: 'calendar_edit', arguments: {
+    action: 'create', kind: 'task', title: '整理笔记', date: '2026-09-01'
+  } });
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /本地日程操作失败/);
+  assert.equal(failed.content[0].text.includes('created'), false);
+  assert.equal(readFileSync(join(brokenDir, 'items.json'), 'utf8'), original);
+  const afterFailure = parseText(await brokenClient.callTool({ name: 'calendar_list', arguments: { from: '2026-09-01', through: '2026-09-01' } }));
+  assert.equal(afterFailure.entries.length, 0);
+  assert.equal(schoolCalls, 0);
+});
+
 test('the pipe only mounts explicitly registered operations', async (t) => {
   const pipe = await createCampusPipe({
     handlers: {
@@ -1508,6 +1763,91 @@ test('school_timetable_status and MCP tools emit sanitized report offers strictl
     assert.equal(shuttle.report?.args?.kind, 'upstream');
   }
 });
+test('campus_agenda 分源时效：作业源刷新超时保留课表并在恢复后撤警告', async t => {
+  const nowStart = Date.parse('2026-09-01T08:00:00+08:00');
+  let now = nowStart;
+  const profile = tempDir(t, 'dsh-campus-mcp-freshness-');
+  const dir = join(profile, 'ustc-campus');
+  mkdirSync(dir, { recursive: true });
+  const schedule = {
+    state: 'ok', complete: true, semesterName: '2026年秋季学期', warnings: [],
+    mappedDates: ['2026-09-01', '2026-09-01'],
+    selectedCourses: { codes: ['001'], names: ['合成课'], complete: true },
+    entries: [{ id: 'course_1', kind: 'course', title: '合成课表', date: '2026-09-01',
+      start: Date.parse('2026-09-01T08:00:00+08:00'), end: Date.parse('2026-09-01T09:40:00+08:00'), location: '一教' }]
+  };
+  const oldAt = nowStart - 2 * 60 * 60_000;
+  const oldAssignment = { id: 'bb_1:1', title: '旧作业', courseTitle: '合成课',
+    dueAt: '2026-09-01T23:59:00+08:00', date: '2026-09-01', time: '23:59', submitted: false, status: 'not_submitted' };
+  const newAssignment = { id: 'bb_1:2', title: '新作业', courseTitle: '合成课',
+    dueAt: '2026-09-01T23:59:00+08:00', date: '2026-09-01', time: '23:59', submitted: false, status: 'not_submitted' };
+  writeFileSync(join(dir, 'school-cache.json'), JSON.stringify({ version: 1, entries: [
+    ['timetable', { at: nowStart - 60_000, value: schedule }],
+    ['exams', { at: nowStart - 60_000, value: { state: 'empty', complete: true, entries: [] } }],
+    ['enrolled', { at: nowStart - 60_000, value: { state: 'empty', complete: true, entries: [], formsRead: true } }],
+    ['assignments-by-term', { at: oldAt, value: { state: 'ok', complete: true, term: '2026FA', items: [oldAssignment] } }]
+  ] }));
+  let timetableLoads = 0, examLoads = 0, youthLoads = 0, bbLoads = 0;
+  let bbAvailable = false;
+  const school = {
+    status: () => ({ state: 'connected' }), ownsCachedData: () => true, isLive: () => true,
+    credentialStatus: async () => ({ enabled: false }),
+    semesterAgenda: async () => { timetableLoads++; return schedule; },
+    sliceAgenda: (snapshot, { from, through }) => ({
+      ...snapshot, entries: (snapshot?.entries ?? []).filter(row => row.date >= from && row.date <= through)
+    })
+  };
+  const personal = createAccountData({ dir, now: () => now, school,
+    youth: { read: async () => { youthLoads++; return { state: 'empty', complete: true, entries: [], formsRead: true }; } },
+    bb: { agenda: async () => {
+      bbLoads++;
+      if (!bbAvailable) throw Object.assign(new Error('upstream timeout'), { code: 'timeout' });
+      return { state: 'ok', complete: true, term: '2026FA', items: [newAssignment] };
+    } },
+    libraryBooking: null, hsLibrary: null,
+    createExams: cache => ({ snapshot: options => cache.refresh('exams', async () => {
+      examLoads++;
+      return { state: 'empty', complete: true, entries: [] };
+    }, { maxAge: 2 * 60 * 60_000, ...options }) }) });
+  t.after(() => personal.close());
+  const campus = openCampus(dir);
+  t.after(() => campus.close());
+  const planner = createPlanner({
+    async readAgenda({ from, through, refresh }) {
+      const { schoolEntries, ...metadata } = await personal.agenda({ from, through, refresh }, { waitForSources: true });
+      const youthTasks = campus.visibleYouthTasks(metadata.youth.tasks);
+      return { ...campus.agenda({ from, through }, { schoolEntries, youthTasks: metadata.youth.tasks }), ...metadata,
+        youth: { ...metadata.youth, tasks: youthTasks } };
+    }
+  });
+  const entry = await registrationFor(t, async () => null, { campus: { plan: (name, args) => planner(name, args) } });
+  const client = await connect(t, entry);
+
+  const first = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-09-01', through: '2026-09-01' } }));
+  assert.equal(first.state, 'partial');
+  assert.equal(first.complete, false);
+  assert.match(first.message, /BB 作业未完整核对/);
+  assert.deepEqual(first.items.filter(row => row.kind === 'course').map(row => row.title), ['合成课表']);
+  assert.equal(first.items.some(row => row.title === '旧作业'), true, 'stale cached assignment rows stay visible with the warning');
+  const staleSource = first.sources.find(source => source.name === 'BB 作业');
+  assert.equal(staleSource.complete, false);
+  assert.equal(staleSource.fetchedAt, oldAt, 'the assignment source keeps its own timestamp');
+  assert.equal(first.sources.find(source => source.name === '课表').complete, true);
+  assert.equal(JSON.stringify(first).includes('没有作业'), false);
+  assert.deepEqual([timetableLoads, examLoads, youthLoads, bbLoads], [0, 0, 0, 1], 'only the due failed source is refreshed');
+
+  now += 61_000;
+  bbAvailable = true;
+  const second = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-09-01', through: '2026-09-01' } }));
+  assert.equal(second.state, 'ok');
+  assert.equal(second.complete, true);
+  assert.equal(second.message, undefined);
+  assert.deepEqual(second.items.map(row => row.title), ['合成课表', '新作业']);
+  assert.equal(second.sources.find(source => source.name === 'BB 作业').complete, true);
+  assert.equal(second.sources.find(source => source.name === 'BB 作业').fetchedAt, now);
+  assert.deepEqual([timetableLoads, examLoads, youthLoads, bbLoads], [0, 0, 0, 2], 'recovery refreshes only the failed source');
+});
+
 test('campus_agenda 经 stdio 端到端：只读、输入校验、分页与脱敏', async t => {
   const at = (date, clock) => Date.parse(`${date}T${clock}:00+08:00`);
   const entries = [
@@ -1799,7 +2139,7 @@ test('MCP feedback-fault reports generated offers asynchronously without changin
   assert.equal(calls.length, 6, 'missing pipe swallows the feedback notification');
 });
 
-test('native tools forward only reportable sanitized faults to observeFault and never observe the report tool', async (t) => {
+test('native tools require BB approval once, forward sanitized faults and never observe the report tool', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'campus-tools-observe-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const toolsUrl = new URL('../src/tools.mjs', import.meta.url).href;
@@ -1824,7 +2164,14 @@ test('native tools forward only reportable sanitized faults to observeFault and 
       if (observeMode === 'hang') return new Promise(() => {});
     };
     const registered = new Map(), scopes = [];
+    const { createBbActions } = await import(${JSON.stringify(new URL('../src/bb-actions.mjs', import.meta.url).href)});
+    const { createBb } = await import(${JSON.stringify(new URL('../src/bb.mjs', import.meta.url).href)});
+    const { createFake } = await import(${JSON.stringify(new URL('./fixtures/bb-browser.mjs', import.meta.url).href)});
+    const { context, sim } = createFake();
+    const actions = createBbActions({bb:createBb({withSchoolContext:cb=>cb(context),withSchoolPage:cb=>cb(context)}),owner:()=> 'owner-a',accountLabel:()=> '账号甲'});
+    const questions = [];
     const ctx = {
+      ustcBb: { submitDirect:(args,approve,signal)=>actions.submitDirect(args,signal,approve) },
       ustcCampus: {
         observeFault,
         saveEvent: ({ id }) => {
@@ -1848,7 +2195,10 @@ test('native tools forward only reportable sanitized faults to observeFault and 
       ustcYouthActions: { confirm: async () => ({ state: 'verified' }) },
       tools: { register: tool => registered.set(tool.name, tool) },
       inject(deps, callback) { if (deps.includes('userQuestions')) scopes.push(callback); },
-      get(key) { return key === 'userQuestions' ? { async ask() { return { answers: [] }; } } : null; }
+      get(key) { return key === 'userQuestions' ? { async ask({questions:[question]}) {
+        questions.push(question);
+        return {answers:[{id:question.id,selected:[questions.length===1?'不提交':'确认提交']}]};
+      } } : null; }
     };
     apply(ctx);
     for (const cb of scopes) cb({ ...ctx, tools: { register: tool => registered.set(tool.name, tool) } });
@@ -1865,6 +2215,11 @@ test('native tools forward only reportable sanitized faults to observeFault and 
       return { out: JSON.parse(out), added: calls.slice(before) };
     };
     const results = {};
+    const file = ${JSON.stringify(join(dir,'synthetic.pdf'))};
+    writeFileSync(file,'synthetic-submission');
+    const submit = async () => JSON.parse(await registered.get('campus_submit_bb_assignment').execute({courseId:'_1_1',contentId:'_2_1',filePaths:file,comment:'合成附言'},exec));
+    results.bbReject = [await submit(), sim.posts, sim.files?.length ?? 0];
+    results.bbAccept = [await submit(), sim.posts, questions];
     results.saveResult = await observe(() => saveTool.execute({ id: 'fault-result' }, exec));
     results.saveThrow = await observe(() => saveTool.execute({ id: 'throw' }, exec));
     results.saveInput = await observe(() => saveTool.execute({ id: 'input' }, exec));
@@ -1891,6 +2246,13 @@ test('native tools forward only reportable sanitized faults to observeFault and 
   });
   const { calls, results } = JSON.parse(readFileSync(outPath, 'utf8'));
 
+  assert.equal(results.bbReject[0].state, 'stopped_before_write');
+  assert.deepEqual(results.bbReject.slice(1), [0,0]);
+  assert.equal(results.bbAccept[0].state, 'submitted');
+  assert.equal(results.bbAccept[1], 1);
+  assert.equal(results.bbAccept[2].length, 2);
+  assert.match(results.bbAccept[2][1].detail, /账号甲.*合成作业.*2099.*合成附言.*synthetic.pdf.*首次提交/s);
+  assert.doesNotMatch(JSON.stringify(results.bbAccept[0]), /synthetic.pdf|合成附言|账号甲/);
   assert.equal(results.saveResult.added.length, 1);
   assert.deepEqual(results.saveResult.added[0], {
     tool: 'campus_save_event',

@@ -549,6 +549,7 @@ export function createHsLibrary({
   }
 
   const plans = new Map();
+  let generation = 0;
   const clockMs = () => (typeof now === 'function' ? Number(now()) : Date.now());
   const timeout = boundedInt(requestTimeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000);
 
@@ -988,6 +989,7 @@ export function createHsLibrary({
     const cleanStart = formatMinutes(sMin);
     const cleanEnd = formatMinutes(eMin);
     const cleanTheme = cleanText(typeof theme === 'string' ? theme : '', 100);
+    const epoch = generation;
 
     const res = await runWithContext(async (context) => {
       const opts = { timeout };
@@ -1108,6 +1110,9 @@ export function createHsLibrary({
         untrustedContent: true
       };
     }
+    if (epoch !== generation) {
+      return { state: 'not_connected', campus: CAMPUS, requestSent: false, message: '学校账号已切换，请重新准备。', untrustedContent: true };
+    }
     if (res.kind === 'blocked') {
       return {
         state: res.state,
@@ -1163,6 +1168,7 @@ export function createHsLibrary({
     if (!apptId && !hasDateRoom) {
       return { state: 'invalid', campus: CAMPUS, message: '请提供 appointmentId，或同时提供预约日期（YYYY-MM-DD）和房间号。', untrustedContent: true };
     }
+    const epoch = generation;
 
     const res = await runWithContext(async (context) => {
       const opts = { timeout };
@@ -1203,6 +1209,9 @@ export function createHsLibrary({
         ...(res.kind === 'failure' ? { fault: makeFault('upstream', 'hs_library_cancel_prepare_failed') } : {}),
         untrustedContent: true
       };
+    }
+    if (epoch !== generation) {
+      return { state: 'not_connected', campus: CAMPUS, requestSent: false, message: '学校账号已切换，请重新准备。', untrustedContent: true };
     }
     if (res.kind === 'blocked') {
       return {
@@ -1329,6 +1338,7 @@ export function createHsLibrary({
     }
 
     plan.busy = true;
+    const epoch = generation;
     try {
       const opKey = plan.content.action === 'book' ? 'hs_library_book' : 'hs_library_cancel';
       const decision = await approve(opKey, formatApprovalDetails(plan), signal);
@@ -1379,6 +1389,9 @@ export function createHsLibrary({
           }
         }
 
+        if (signal?.aborted || generation !== epoch || plans.get(planId) !== plan) {
+          return { kind: 'state_changed', reason: 'confirmation_expired', message: '确认已失效，没有提交。' };
+        }
         plan.state = 'executing';
         plan.requestSent = true;
         let post;
@@ -1423,6 +1436,9 @@ export function createHsLibrary({
         return { kind: 'uncertain', accepted: true, message: '请求已发送，记录尚未刷新，请稍后用 hs_library_booking_status 查询。' };
       });
 
+      if (generation !== epoch || plans.get(planId) !== plan) {
+        return { state: 'expired', campus: CAMPUS, planId, requestSent: plan.requestSent, message: '学校账号已切换，无法继续核对此计划。', untrustedContent: true };
+      }
       if (execRes.kind === 'not_connected') {
         if (!plan.requestSent) {
           return { state: 'not_connected', campus: CAMPUS, planId, requestSent: false, message: '学校会话不可用，没有提交。', untrustedContent: true };
@@ -1487,6 +1503,9 @@ export function createHsLibrary({
       if (session.userAccount !== plan.owner) return { kind: 'still_uncertain' };
       return verifyHistoryReadback(context, plan, null, opts, null);
     });
+    if (plans.get(planId) !== plan) {
+      return { state: 'not_found', campus: CAMPUS, planId, message: '找不到此预约计划，或计划已过期。', untrustedContent: true };
+    }
 
     if (res.kind === 'verified') {
       plan.state = 'verified';
@@ -1500,6 +1519,7 @@ export function createHsLibrary({
   }
 
   function clear() {
+    generation++;
     plans.clear();
   }
 

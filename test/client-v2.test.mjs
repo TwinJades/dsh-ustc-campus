@@ -136,6 +136,9 @@ test('lib/client.js bundles cleanly with react external only and registers all e
     'mcp__ustc_campus__school_exams',
     'mcp__ustc_campus__campus_shuttle',
     'mcp__ustc_campus__campus_agenda',
+    'mcp__ustc_campus__bb_submit_assignment',
+    'mcp__ustc_campus__bb_request_submission',
+    'campus_submit_bb_assignment',
     'campus_submit_library_booking',
     'campus_submit_hs_library',
     'mcp__ustc_campus__youth_request_enroll',
@@ -1907,6 +1910,12 @@ test('library and youth receipts keep their official details, and only a verifie
   const titleOf = (tree) => runner.textOf(runner.find(tree, (n) => n.props?.className === 'uc-tool-title')[0]);
   const ticks = (tree) => runner.find(tree, (n) => n.props?.d === CHECK_ICON_PATH).length;
 
+  const bb = render('bb_submit_assignment', { state:'uncertain', assignment:{title:'实验一'},
+    review:{url:'https://www.bb.ustc.edu.cn/',label:'查看官方记录'} });
+  assert.match(runner.textOf(bb), /待核实/);
+  assert.match(runner.textOf(bb), /实验一/);
+  assert.match(runner.textOf(bb), /查看官方记录/);
+  assert.equal(ticks(bb), 0);
   const booked = render('campus_submit_library_booking', {
     state: 'verified', planId: 'p1', message: '预约已在官方记录中核实成功。',
     plan: { planId: 'p1', resource: { devName: '东区研讨室 201' }, begin: '2026-12-14 14:00', end: '2026-12-14 16:00' },
@@ -2012,7 +2021,7 @@ test('BB dialog shows only the linked assignment, submits the chosen files direc
     assert.deepEqual(jsonCalls.map((call) => call.op), ['bb-requests']);
     assert.match(text, /实验报告/);
     assert.doesNotMatch(text, /另一份作业/);
-    assert.doesNotMatch(text, /冻结|核对|确认/);
+    assert.match(text, /确认提交到 Blackboard/);
     assert.equal(runner.find(tree, (n) => n.type === 'input' && n.props.name === 'files').length, 1);
 
     tree = await submit(tree, props);
@@ -2037,7 +2046,7 @@ test('BB dialog shows only the linked assignment, submits the chosen files direc
     uploadResult = { state: 'stopped_before_write', message: '提交请求未发出。', assignment };
     tree = await submit(await openDialog(props), props);
     assert.match(runner.textOf(tree), /提交请求未发出。/);
-    assert.equal(forms(tree), 1, 'nothing was written, so the files can be chosen again');
+    assert.equal(forms(tree), 0, 'the one-time confirmation has been consumed');
     assert.equal(refreshes, 1);
 
     tree = await openDialog({ ...props, bbId: 'expired-request' });
@@ -2237,7 +2246,7 @@ function createAgendaEventTarget(extra = {}) {
   };
 }
 
-async function setupAgendaHarness(tasks, startNow = Date.parse('2026-12-15T12:00:00+08:00')) {
+async function setupAgendaHarness(tasks, startNow = Date.parse('2026-12-15T12:00:00+08:00'), assignments = []) {
   let now = startNow;
   class FixedDate extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
@@ -2277,7 +2286,7 @@ async function setupAgendaHarness(tasks, startNow = Date.parse('2026-12-15T12:00
             accountState: 'signed_out',
             localTasks: [],
             youth: { state: 'ok', complete: true, verifiedCount: 0, tasks },
-            assignments: { state: 'ok', complete: true, open: [], completed: [] },
+            assignments: { state: 'ok', complete: true, open: assignments, completed: [] },
             reservations: { count: 0, complete: true },
             freshness: {
               school: { at: 0, stale: false },
@@ -2362,6 +2371,20 @@ async function setupAgendaHarness(tasks, startNow = Date.parse('2026-12-15T12:00
   };
 }
 
+test('周历首屏按北京时间显示 BB 白天和深夜截止，跨周作业不混入', async () => {
+  const rows = ['15T12:30','20T23:59','21T00:00'].map((stamp,i) => ({
+    id:`bb_1:${i}`, kind:'assignment', title:`报告${i}`, date:`2026-12-${stamp.slice(0,2)}`,
+    time:stamp.slice(3), dueAt:`2026-12-${stamp}:00+08:00`
+  }));
+  const h = await setupAgendaHarness([], undefined, rows);
+  const buttons = h.runner.find(h.render(), n => n.type === 'button' && n.props['data-kind'] === 'assignment');
+  assert.equal(buttons.length,2);
+  const late = buttons.find(n => h.runner.textOf(n).includes('23:59'));
+  assert.match(late.props.className,/uc-pin-chip/);
+  assert.match(late.props['aria-label'],/报告1.*2026-12-20/);
+  assert.ok(buttons.some(n => h.runner.textOf(n).includes('12:30')));
+  h.runner.unmount();
+});
 test('AgendaView projects youth work at its real cutoff, keeps cross-week tasks and history, and hides it on the timer without refetching', async () => {
   const now = Date.parse('2026-12-15T12:00:00+08:00');
   const common = {
@@ -2703,25 +2726,40 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
   const { ServicesView } = runBundled(servicesCode, servicesRunner.react, {
     fetch: async () => ({ ok: true, status: 200, json: async () => ({ value: {} }) })
   });
-  const svTree = expandTree(servicesRunner.mount(ServicesView, {
+  const svProps = {
     active: false,
     accountVersion: 0,
     recoveryVersion: 0,
     schoolStatus: { state: 'signed_out' },
     disabledBuiltins: new Set(['transit', 'campus-guides', 'academics']),
     disabledExternals: new Set()
-  }), 3);
+  };
+  const svTree = expandTree(servicesRunner.mount(ServicesView, svProps), 3);
   const svText = servicesRunner.textOf(svTree);
   assert.equal(svText.includes('校园班车速查'), false);
   assert.equal(svText.includes('近期考试安排'), false);
   assert.equal(svText.includes('我的科大'), false);
   assert.equal(svText.includes('教务指南'), false);
-  // BlackBoard / Library / Materials-Reviews remain enabled
+  // BlackBoard / Library / Materials / Reviews remain enabled
   assert.equal(svText.includes('Blackboard'), true);
   assert.equal(svText.includes('西区图书馆'), true);
   assert.equal(svText.includes('评课社区'), true);
+  assert.equal(svText.includes('也西书架'), true);
 
-  // CampusApp hides disabled tabs and keeps `plugins` tab even if all 9 built-ins are disabled
+  const noReviewsText = servicesRunner.textOf(expandTree(servicesRunner.render(ServicesView, {
+    ...svProps,
+    disabledBuiltins: new Set(['reviews'])
+  }), 3));
+  assert.equal(noReviewsText.includes('评课社区'), false);
+  assert.equal(noReviewsText.includes('也西书架'), true);
+  const noMaterialsText = servicesRunner.textOf(expandTree(servicesRunner.render(ServicesView, {
+    ...svProps,
+    disabledBuiltins: new Set(['materials'])
+  }), 3));
+  assert.equal(noMaterialsText.includes('也西书架'), false);
+  assert.equal(noMaterialsText.includes('评课社区'), true);
+
+  // CampusApp hides disabled tabs and keeps `plugins` tab even if all 10 built-ins are disabled
   const appRunner = createHookRunner();
   const sharedGlobal = {};
   const extCode = await bundleClientModule('src/client/ext-ui.mjs');
@@ -2735,9 +2773,9 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
   });
   try {
     const appCode = await bundleClientModule('src/client/CampusApp.jsx');
-    const allNineBuiltins = [
+    const allTenBuiltins = [
       'agenda', 'feed', 'academics', 'blackboard', 'youth',
-      'library', 'transit', 'materials-reviews', 'campus-guides'
+      'library', 'transit', 'materials', 'reviews', 'campus-guides'
     ];
     const fetch = async (_url, init) => {
       const { op } = JSON.parse(init.body);
@@ -2747,7 +2785,7 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
           status: 200,
           json: async () => ({
             value: {
-              disabledBuiltins: allNineBuiltins,
+              disabledBuiltins: allTenBuiltins,
               disabledExternals: ['dsh-ustc-notifai']
             }
           })

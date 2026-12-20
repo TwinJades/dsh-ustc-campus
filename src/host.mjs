@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { createAutomaticFeedback } from './automatic-feedback.mjs';
 import { observeDesktop } from './desktop-feedback.mjs';
 import { openOnboarding } from './onboarding.mjs';
@@ -117,15 +118,16 @@ export function apply(ctx, config) {
   const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
   const schoolRequest = createSchoolRequest({ withSchoolRequest: school.withSchoolRequest });
+  const pluginState = createPluginState({ dir });
   const bb = createBb({ withSchoolContext: school.withSchoolRequest, withSchoolPage: school.withSchoolPage });
-  const bbActions=createBbActions({bb});
+  const bbActions = createBbActions({ bb, dataDir: dir, owner: () => pluginState.isBuiltinEnabled('blackboard') ? school.feedAccountKey() : null,
+    accountLabel: () => `学校账号（本机标识 ${createHash('sha256').update(school.feedAccountKey()).digest('hex').slice(0, 8)}）` });
   const youth = createYouth({withSchoolContext:school.withSchoolRequest});
   const youthWorks = createYouthWorks({ withSchoolContext: school.withSchoolRequest });
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolRequest});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
   const extRuntime = createExtensionRuntime();
-  const pluginState = createPluginState({ dir });
   let extHost;
   const personal = createAccountData({ dir, observeCheck, school, youth, bb, libraryBooking, hsLibrary,
     currentEpoch: account.currentEpoch,
@@ -328,7 +330,8 @@ export function apply(ctx, config) {
     }
     if (op === 'bb-login') return desktopStatus(await school.openBlackboardLogin());
     if(op==='school-credentials-save') return school.saveCredentials(data);
-    if(op==='bb-requests') return bbActions.list();
+    if (op === 'bb-requests') return bbActions.list().filter(row => row.id === data.id);
+    if (op === 'bb-decide') return submitBb(signal => bbActions.decide(data, signal));
     if (op === 'grade-terms') return readForAccount(() => grades.terms({ force: data.force === true }));
     if (op === 'grade-read') return readForAccount(() => grades.read(data));
     if(op==='plan-read') {
@@ -403,7 +406,8 @@ export function apply(ctx, config) {
     return personal.timetableFor(data);
   } });
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,
-    submitDirect:data=>submitBb(signal=>bbActions.submitDirect(data,signal))});
+    submitDirect: (data, approve, callerSignal) => submitBb(signal => bbActions.submitDirect(data,
+      callerSignal ? AbortSignal.any([signal, callerSignal]) : signal, approve)) });
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking', { prepare: booking.prepare, status: booking.status,

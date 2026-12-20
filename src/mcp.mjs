@@ -967,14 +967,23 @@ function registerTools(server) {
     }
     const reply=await requestHost(op,args);
     const review=reviews[op];
-    if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && reply.value == null))) {
+    if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && !reply.value?.state))) {
       return textResult(withReport({
-        state: 'uncertain',
-        message: '提交请求已发出但没有取得结果，结果不明：不能据此判断提交失败或成功。请先在 Blackboard 核对官方记录，确认未提交后再重试。'
+        state: 'uncertain', assignment: {courseId:args.courseId,contentId:args.contentId},
+        message: '未取得提交结果，结果不明：不能据此判断提交失败或成功。请先在 Blackboard 核对官方记录，确认未提交后由本人重新发起。'
       }, name), bbResultLink({ reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${args.courseId}&content_id=${args.contentId}&mode=view` }));
+    }
+    if (op === 'bb-submit' && !reply.ok) {
+      return textResult({ state:'stopped_before_write', message:reply.message || '未能取得本人确认，请打开校园页手动提交。',
+        assignment:{courseId:args.courseId,contentId:args.contentId} }, bbPortal);
     }
     if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
     if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
+    if (op === 'bb-submit' && reply.value.state === 'stopped_before_write') {
+      const { reviewId, state, message, assignment } = reply.value;
+      const local = bbMaterialsLink(reviewId);
+      if (local) return textResult({ state, message, assignment }, { ...local, label:'在校园页核对并确认 BB 作业' });
+    }
     const out=transform?transform(reply.value):reply.value;
     const bbState = op.startsWith('bb-') ? out.state : null;
     const needsVerification = bbState === 'school_mfa_required' || bbState === 'bb_mfa_required';
@@ -1076,7 +1085,7 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','按本人指定的本机绝对路径直接提交 BB 作业，不再确认。\n用本人指定的本机绝对路径附件直接提交 Blackboard 作业（上传并提交，不再冻结材料或经对话确认）。返回 submitted 表示已提交；uncertain 表示结果未核实；stopped_before_write 表示提交请求未发出。超时或连接中断时结果不明，不能据此判断提交失败，请先核对 Blackboard 官方记录。重交需 resubmit，允许迟交需 allowLate。',{
+    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；uncertain 表示结果不明，只查官方记录，禁止自动重试。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -1092,9 +1101,9 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '校园资讯、活动及也西书架课程资料。\n检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
+        '校园资讯、活动及也西书架课程资料。\n检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。\n《校园资讯与推荐》或《也西书架》在「插件」页关闭后，对应来源会被跳过；直接请求已关闭的来源会返回明确关闭原因。',
       inputSchema: {
-        scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all、feed（仅校园资讯）或 materials（仅课程资料）'),
+        scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all（可用来源）、feed（仅校园资讯）或 materials（仅也西书架课程资料）'),
         query: z
           .string()
           .max(200)
@@ -1132,15 +1141,17 @@ function registerTools(server) {
             : []
         );
         const feedDisabled = disabledBuiltins.has('feed');
-        const materialsDisabled = disabledBuiltins.has('materials-reviews');
+        const materialsDisabled = disabledBuiltins.has('materials');
+        const feedName = getBuiltinPlugin('feed')?.name || '校园资讯与推荐';
+        const materialsName = getBuiltinPlugin('materials')?.name || '也西书架';
         if (effectiveScope === 'feed' && feedDisabled) {
-          return errorResult(`内置模块「${getBuiltinPlugin('feed')?.name || '校园资讯与推荐'}」已在「插件」页关闭，请先开启后再试。`);
+          return errorResult(`内置模块「${feedName}」已在「插件」页关闭，请先开启后再试。`);
         }
         if (effectiveScope === 'materials' && materialsDisabled) {
-          return errorResult(`内置模块「${getBuiltinPlugin('materials-reviews')?.name || '也西书架与评课社区'}」已在「插件」页关闭，请先开启后再试。`);
+          return errorResult(`内置模块「${materialsName}」已在「插件」页关闭，请先开启后再试。`);
         }
         if (effectiveScope === 'all' && feedDisabled && materialsDisabled) {
-          return errorResult('内置模块「校园资讯与推荐」与「也西书架与评课社区」均已在「插件」页关闭，请先开启后再试。');
+          return errorResult(`内置模块「${feedName}」与「${materialsName}」均已在「插件」页关闭，请先开启后再试。`);
         }
         const result = {
           timezone: 'Asia/Shanghai',
@@ -1208,7 +1219,7 @@ function registerTools(server) {
     {
       title: '评课社区课程与点评',
       description:
-        '查 USTC 评课社区的课程、教师、评分和公开点评。\n匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。',
+        '查 USTC 评课社区的课程、教师、评分和公开点评。\n匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。\n《评课社区》在「插件」页关闭后会返回明确关闭原因。',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1).max(150).optional().describe('课程名或课程号；与 courseId 二选一'),
         teachers: z
@@ -1230,8 +1241,8 @@ function registerTools(server) {
     async ({ query, teachers, courseId, limit, reviewLimit, excerptChars }) => {
       const stateReply = await requestHost('plugin-state', {});
       if (stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
-        && stateReply.value.disabledBuiltins.includes('materials-reviews')) {
-        return errorResult(`内置模块「${getBuiltinPlugin('materials-reviews')?.name || '也西书架与评课社区'}」已在「插件」页关闭，请先开启后再试。`);
+        && stateReply.value.disabledBuiltins.includes('reviews')) {
+        return errorResult(`内置模块「${getBuiltinPlugin('reviews')?.name || '评课社区'}」已在「插件」页关闭，请先开启后再试。`);
       }
       if (!courseId && !(typeof query === 'string' && query.trim())) {
         return errorResult('请提供课程名/课程号，或评课社区课程 ID。');
@@ -1408,7 +1419,7 @@ async function main() {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询、本地日程修改及已指定文件路径的 BB 交作业可直接执行；图书馆预约或二课报名/取消须先准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交；提交后若状态待核实，请使用对应的状态查询工具确认最新结果。'
+        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询和本地日程修改可直接执行；BB 作业须本人在原生对话或桌面确认后才上传；图书馆预约或二课报名/取消须先准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交；状态待核实只查官方记录，不要重发。'
     }
   );
   registerTools(server);

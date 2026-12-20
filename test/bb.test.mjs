@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,6 +16,29 @@ function makeBb() {
 
 function material() {
   return { filename:'synthetic.pdf', data:Buffer.from('synthetic-submission') };
+}
+
+function tempReport(t, content = 'synthetic-submission') {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-direct-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'synthetic.pdf');
+  writeFileSync(file, Buffer.from(content));
+  return { dir, file };
+}
+
+function freezeHistory(fake) {
+  let serverHistory = fake.sim.history;
+  let frozen = true;
+  Object.defineProperty(fake.sim, 'history', {
+    configurable: true,
+    get: () => serverHistory,
+    set: (value) => { if (!frozen) serverHistory = value; }
+  });
+  return {
+    unfreeze() { frozen = false; },
+    freeze() { frozen = true; },
+    set(value) { serverHistory = value; }
+  };
 }
 
 test('reads courses and assignments within fixed paths without opening attempts', async (t) => {
@@ -79,7 +102,7 @@ test('inspect reports history without treating it as a new submission', async (t
   assert.equal(result.attemptTimeText, '26-12-2 上午10:00');
 });
 
-test('手动链接仅保存作业目标，选附件后一次提交，无历史回读或重放', async () => {
+test('手动链接仅保存作业目标，选附件后一次提交，回读且不重放', async () => {
   const {bb,fake} = makeBb();
   const actions = createBbActions({bb});
   const link = await actions.request({courseId:COURSE, contentId:CONTENT});
@@ -89,7 +112,7 @@ test('手动链接仅保存作业目标，选附件后一次提交，无历史�
   const result = await actions.upload(input);
   assert.equal(result.state,'submitted');
   assert.equal(fake.sim.posts,1);
-  assert.equal(fake.sim.views,2);
+  assert.equal(fake.sim.views,4);
   assert.equal(fake.sim.downloads,0);
   assert.deepEqual(actions.list(),[]);
   assert.doesNotMatch(JSON.stringify(result),/synthetic.pdf|实验报告|sha256|receipt|preparation/);
@@ -249,41 +272,463 @@ test('listAssignments with checkStatus checks submitted, unsubmitted, and group 
   assert.match(result.assignments[2].statusNote, /小组作业/);
 });
 
-test('absolute path directly sends the selected file, without a stored copy or a receipt download', async (t) => {
+test('直交需本人确认：预览后一次提交，回读确认成功，不落盘附件副本', async (t) => {
   const { fake, bb } = makeBb();
-  fake.sim.formDue = '';
   fake.sim.pickerPlaceholder = 'empty';
-  const actions = createBbActions({ bb });
-  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-bb-direct-'));
-  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
-  const reportPath = join(tempDir, 'synthetic.pdf');
+  const actions = createBbActions({ bb, owner: () => 'owner-a', accountLabel: () => '测试账号' });
+  const { dir: tempDir, file: reportPath } = tempReport(t);
   const emptyPath = join(tempDir, 'empty.txt');
-  writeFileSync(reportPath, Buffer.from('synthetic-submission'));
   writeFileSync(emptyPath, Buffer.alloc(0));
 
   await assert.rejects(
     actions.submitDirect({ courseId: COURSE, contentId: CONTENT, filePaths: [join(tempDir, 'missing.pdf')] }),
-    /找不到本机文件/
+    (error) => /找不到本机文件/.test(error.message) && !error.message.includes(tempDir)
   );
   await assert.rejects(
     actions.submitDirect({ courseId: COURSE, contentId: CONTENT, filePaths: [emptyPath] }),
     /文件为空/
   );
-
   await assert.rejects(actions.submitDirect({ filePaths: ['relative.pdf'] }), /绝对路径/);
+
+  let previewText = null;
   const submitted = await actions.submitDirect({
     courseId: COURSE,
     contentId: CONTENT,
     filePaths: [reportPath],
     comment: '直交测试'
+  }, undefined, async (preview) => {
+    previewText = preview;
+    return true;
   });
+  assert.equal(previewText.account, '测试账号');
+  assert.equal(previewText.assignment.title, '合成作业');
+  assert.equal(previewText.assignment.courseId, COURSE);
+  assert.equal(previewText.assignment.contentId, CONTENT);
+  assert.equal(previewText.dueAt, '2099-01-01T23:59:00+08:00');
+  assert.equal(previewText.comment, '直交测试');
+  assert.deepEqual(previewText.attachments, [
+    { filename: 'synthetic.pdf', sizeBytes: Buffer.byteLength('synthetic-submission') }
+  ]);
+  assert.equal(previewText.totalBytes, Buffer.byteLength('synthetic-submission'));
+  assert.equal(previewText.resubmit, false);
+  assert.match(previewText.resubmitEffect.message, /首次|新.*提交/);
+  assert.doesNotMatch(JSON.stringify(previewText), new RegExp(tempDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(JSON.stringify(previewText), /[a-f0-9]{64}|sha256/i);
   assert.equal(submitted.state,'submitted');
-  assert.equal(fake.sim.views,1);
+  assert.match(submitted.message, /核对|记录/);
+  assert.equal(fake.sim.views,4);
   assert.equal(fake.sim.downloads,0);
   assert.deepEqual(actions.list(),[]);
   assert.deepEqual(readdirSync(tempDir).sort(),['empty.txt','synthetic.pdf']);
   assert.equal(fake.sim.posts, 1);
   assert.equal(fake.sim.files[0].name, 'synthetic.pdf');
+  assert.doesNotMatch(JSON.stringify(submitted), /synthetic\.pdf|直交测试|sha256/);
+});
+
+test('直交拒绝、过期和换号立即作废，确认前不上传不提交', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  let owner = 'owner-a';
+  let clock = 1_000_000;
+  const actions = createBbActions({ bb, owner: () => owner, accountLabel: () => '账号甲', now: () => clock });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], comment: '附言' };
+
+  let calls = 0;
+  const rejected = await actions.submitDirect(data, undefined, async (preview) => {
+    calls++;
+    assert.equal(preview.account, '账号甲');
+    assert.equal(preview.assignment.title, '合成作业');
+    return false;
+  });
+  assert.equal(calls, 1);
+  assert.equal(rejected.state, 'stopped_before_write');
+  assert.match(rejected.message, /取消/);
+  assert.equal(fake.sim.posts, 0);
+  assert.deepEqual(actions.list(), []);
+
+  const failedApprove = await actions.submitDirect(data, undefined, async () => { throw new Error('对话不可用'); });
+  assert.equal(failedApprove.state, 'stopped_before_write');
+  assert.match(failedApprove.message, /取消/);
+  assert.equal(fake.sim.posts, 0);
+
+  const changedOwner = await actions.submitDirect(data, undefined, async () => {
+    owner = 'owner-b';
+    return true;
+  });
+  assert.equal(changedOwner.state, 'stopped_before_write');
+  assert.match(changedOwner.message, /切换/);
+  assert.equal(fake.sim.posts, 0);
+  owner = 'owner-a';
+
+  const expiredNative = await actions.submitDirect(data, undefined, async () => {
+    clock += 31 * 60_000;
+    return true;
+  });
+  assert.equal(expiredNative.state, 'stopped_before_write');
+  assert.match(expiredNative.message, /过期/);
+  assert.equal(fake.sim.posts, 0);
+
+  clock = 2_000_000;
+  const staged = await actions.submitDirect(data);
+  assert.equal(staged.state, 'stopped_before_write');
+  assert.equal(actions.list().length, 1);
+  clock += 31 * 60_000;
+  assert.deepEqual(actions.list(), []);
+  await assert.rejects(actions.decide({ id: staged.reviewId, challenge: 'x', decision: 'approve' }), /失效/);
+  assert.equal(fake.sim.posts, 0);
+
+  clock = 3_000_000;
+  const stagedOwner = await actions.submitDirect(data);
+  owner = 'owner-b';
+  assert.deepEqual(actions.list(), []);
+  await assert.rejects(actions.decide({ id: stagedOwner.reviewId, challenge: 'x', decision: 'approve' }), /失效|切换/);
+  owner = 'owner-a';
+  assert.deepEqual(actions.list(), []);
+  assert.equal(fake.sim.posts, 0);
+});
+
+test('直交缺少确认时暂存桌面复查，challenge 仅由 list 返回，decide 一次性确认', async (t) => {
+  const { dir, file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  const actions = createBbActions({ bb, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], comment: '复查附言' };
+
+  let nativePreview = null;
+  await actions.submitDirect(data, undefined, async (preview) => { nativePreview = preview; return false; });
+  assert.equal(fake.sim.posts, 0);
+
+  const staged = await actions.submitDirect(data);
+  assert.equal(staged.state, 'stopped_before_write');
+  assert.match(staged.reviewId, /^[0-9a-f-]{36}$/);
+  assert.equal(staged.challenge, undefined);
+  assert.equal(fake.sim.posts, 0);
+  const items = actions.list();
+  assert.equal(items.length, 1);
+  const draft = items[0];
+  assert.equal(draft.id, staged.reviewId);
+  assert.equal(draft.busy, false);
+  assert.deepEqual(draft.directPreview, nativePreview);
+  assert.match(draft.challenge, /^[0-9a-f]{64}$/);
+  assert.deepEqual(draft.assignment, {
+    courseId: COURSE, contentId: CONTENT, title: '合成作业',
+    reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${CONTENT}&mode=view&group_id=`
+  });
+  assert.doesNotMatch(JSON.stringify(items), new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(JSON.stringify(staged), new RegExp(draft.challenge));
+  assert.equal(draft.directPreview.account, '账号甲');
+  assert.equal(draft.directPreview.comment, '复查附言');
+  assert.deepEqual(draft.directPreview.attachments, [
+    { filename: 'synthetic.pdf', sizeBytes: Buffer.byteLength('synthetic-submission') }
+  ]);
+
+  await assert.rejects(actions.upload({ id: draft.id, files: [material()] }), /核对页|确认/);
+  assert.equal(fake.sim.posts, 0);
+  await assert.rejects(
+    actions.decide({ id: draft.id, challenge: '0'.repeat(64), decision: 'approve' }),
+    /凭据|无效/
+  );
+  assert.equal(fake.sim.posts, 0);
+  assert.equal(actions.list().length, 1, 'wrong challenge must not consume the draft');
+
+  const rejected = await actions.decide({ id: draft.id, challenge: draft.challenge, decision: 'reject' });
+  assert.equal(rejected.state, 'stopped_before_write');
+  assert.match(rejected.message, /取消/);
+  assert.equal(fake.sim.posts, 0);
+  assert.deepEqual(actions.list(), []);
+  await assert.rejects(actions.decide({ id: draft.id, challenge: draft.challenge, decision: 'approve' }), /失效/);
+
+  const staged2 = await actions.submitDirect(data);
+  const draft2 = actions.list().find((row) => row.id === staged2.reviewId);
+  const submitted = await actions.decide({ id: draft2.id, challenge: draft2.challenge, decision: 'approve' });
+  assert.equal(submitted.state, 'submitted');
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(actions.list(), []);
+  await assert.rejects(actions.decide({ id: draft2.id, challenge: draft2.challenge, decision: 'approve' }), /失效/);
+  assert.equal(fake.sim.posts, 1);
+  assert.doesNotMatch(JSON.stringify(submitted), new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(JSON.stringify(submitted), /synthetic\.pdf|复查附言|sha256/);
+});
+
+test('直交附件或作业在预览后变化会作废草稿，不上传也不提交', async (t) => {
+  const { file } = tempReport(t, 'original-content');
+  const { bb, fake } = makeBb();
+  const actions = createBbActions({ bb, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file] };
+
+  const changedDuringApprove = await actions.submitDirect(data, undefined, async () => {
+    writeFileSync(file, Buffer.from('changed-before-send'));
+    return true;
+  });
+  assert.equal(changedDuringApprove.state, 'stopped_before_write');
+  assert.match(changedDuringApprove.message, /变化/);
+  assert.equal(fake.sim.posts, 0);
+  assert.deepEqual(actions.list(), []);
+
+  const { file: stagedFile } = tempReport(t, 'original-content');
+  const staged = await actions.submitDirect({ ...data, filePaths: [stagedFile], comment: '复查' });
+  const draft = actions.list().find((row) => row.id === staged.reviewId);
+  writeFileSync(stagedFile, Buffer.from('changed-after-preview'));
+  const changedBeforeConfirm = await actions.decide({
+    id: draft.id, challenge: draft.challenge, decision: 'approve'
+  });
+  assert.equal(changedBeforeConfirm.state, 'stopped_before_write');
+  assert.match(changedBeforeConfirm.message, /变化/);
+  assert.equal(fake.sim.posts, 0);
+  assert.deepEqual(actions.list(), []);
+
+  const { file: goneFile } = tempReport(t, 'removed-before-confirm');
+  const stagedGone = await actions.submitDirect({ ...data, filePaths: [goneFile] });
+  const goneDraft = actions.list().find((row) => row.id === stagedGone.reviewId);
+  rmSync(goneFile);
+  const gone = await actions.decide({ id: goneDraft.id, challenge: goneDraft.challenge, decision: 'approve' });
+  assert.equal(gone.state, 'stopped_before_write');
+  assert.match(gone.message, /变化|找不到/);
+  assert.equal(fake.sim.posts, 0);
+  assert.deepEqual(actions.list(), []);
+});
+
+test('人工链接与直交复查共用一次性消费和在途互斥', async (t) => {
+  const { file } = tempReport(t);
+  const first = makeBb();
+  const actions = createBbActions({ bb: first.bb, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const link = await actions.request({ courseId: COURSE, contentId: CONTENT });
+  assert.equal(link.assignment.account, '账号甲');
+  assert.match(link.assignment.dueAt, /^2099-/);
+  assert.equal(link.assignment.resubmitEffect.previousAttemptPresent, false);
+  let busyError = null;
+  const submitted = await actions.submitDirect({
+    courseId: COURSE, contentId: CONTENT, filePaths: [file]
+  }, undefined, async () => {
+    try { await actions.upload({ id: link.id, files: [material()] }); }
+    catch (error) { busyError = error; }
+    return true;
+  });
+  assert.match(busyError?.message ?? '', /正在提交/);
+  assert.equal(submitted.state, 'submitted');
+  assert.equal(first.fake.sim.posts, 1);
+  assert.deepEqual(actions.list(), []);
+
+  const second = makeBb();
+  const actions2 = createBbActions({ bb: second.bb, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const manual = await actions2.request({ courseId: COURSE, contentId: CONTENT });
+  const staged = await actions2.submitDirect({ courseId: COURSE, contentId: CONTENT, filePaths: [file] });
+  const draft = actions2.list().find((row) => row.id === staged.reviewId);
+  const decided = await actions2.decide({ id: draft.id, challenge: draft.challenge, decision: 'approve' });
+  assert.equal(decided.state, 'submitted');
+  assert.equal(second.fake.sim.posts, 1);
+  await assert.rejects(actions2.upload({ id: manual.id, files: [material()] }), /失效/);
+  assert.equal(second.fake.sim.posts, 1);
+  assert.deepEqual(actions2.list(), []);
+});
+
+test('结果不明只核对不重试，未知状态跨重启保留，回读核实后按结果收口', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  const history = freezeHistory(fake);
+  fake.sim.postStatus = 503;
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = 'owner-a';
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => owner, accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], comment: 'secret-comment' };
+
+  const first = await actions.submitDirect(data, undefined, async () => true);
+  assert.equal(first.state, 'uncertain');
+  assert.match(first.message, /核对|不明|重复/);
+  assert.equal(fake.sim.posts, 1);
+  assert.doesNotMatch(JSON.stringify(first), /synthetic\.pdf|secret-comment/);
+  const stored = readFileSync(join(dir, 'bb-submissions.json'), 'utf8');
+  assert.doesNotMatch(stored, /synthetic\.pdf|secret-comment|sha256/);
+  const parsed = JSON.parse(stored);
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.rows.length, 1);
+  assert.ok(['executing', 'uncertain'].includes(parsed.rows[0].state));
+  assert.equal(parsed.rows[0].owner, owner);
+
+  const restarted = createBbActions({ bb, dataDir: dir, owner: () => owner, accountLabel: () => '账号甲' });
+  let approveCalls = 0;
+  const second = await restarted.submitDirect(data, undefined, async () => { approveCalls++; return true; });
+  assert.equal(approveCalls, 0);
+  assert.equal(second.state, 'uncertain');
+  assert.match(second.message, /核对|重新发起/);
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
+
+  history.unfreeze();
+  fake.sim.postStatus = 200;
+  const third = await restarted.submitDirect(data, undefined, async () => { approveCalls++; return true; });
+  assert.equal(approveCalls, 1);
+  assert.equal(third.state, 'submitted');
+  assert.equal(fake.sim.posts, 2);
+});
+
+test('重启后未知标记经官方回读确认已提交，不再次发送', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  const history = freezeHistory(fake);
+  fake.sim.postStatus = 503;
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file] };
+  const first = await actions.submitDirect(data, undefined, async () => true);
+  assert.equal(first.state, 'uncertain');
+  assert.equal(fake.sim.posts, 1);
+
+  history.unfreeze();
+  fake.sim.history = true;
+  const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const second = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not ask again'); });
+  assert.equal(second.state, 'submitted');
+  assert.match(second.message, /核对|记录/);
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
+});
+
+test('回读的附件与本人确认的不一致不能报告成功', async t => {
+  const {dir} = tempReport(t);
+  const file = join(dir,'a.pdf');
+  writeFileSync(file,'synthetic');
+  const {bb,fake} = makeBb();
+  const actions = createBbActions({bb,dataDir:dir,owner:()=> 'a'});
+  const data = {courseId:COURSE,contentId:CONTENT,filePaths:[file]};
+  assert.equal((await actions.submitDirect(data,undefined,async()=>true)).state,'uncertain');
+  assert.equal((await actions.submitDirect(data)).state,'uncertain');
+  assert.equal(fake.sim.posts,1);
+});
+test('提交返回 2xx 但官方回读未确认时仍报告 uncertain，不重复发送', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  const history = freezeHistory(fake);
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file] };
+  const first = await actions.submitDirect(data, undefined, async () => true);
+  assert.equal(first.state, 'uncertain');
+  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(fake.sim.posts, 1);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
+
+  history.unfreeze();
+  fake.sim.history = true;
+  const second = await actions.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
+  assert.equal(second.state, 'submitted');
+  assert.equal(fake.sim.posts, 1);
+});
+
+test('执行中标记重启后按未核实处理，只读回读不重试', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  fake.sim.history = true;
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const assignment = {
+    courseId: COURSE, contentId: CONTENT, title: '合成作业',
+    reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${COURSE}&content_id=${CONTENT}&mode=view&group_id=`
+  };
+  writeFileSync(join(dir, 'bb-submissions.json'), JSON.stringify({
+    version: 1,
+    rows: [{ owner: 'owner-a', courseId: COURSE, contentId: CONTENT, state: 'executing', assignment, updatedAt: 1 }]
+  }));
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const result = await actions.submitDirect({
+    courseId: COURSE, contentId: CONTENT, filePaths: [file]
+  }, undefined, async () => { throw new Error('must not approve'); });
+  assert.equal(result.state, 'submitted');
+  assert.equal(fake.sim.posts, 0);
+});
+
+test('本机提交记录不可读时暂停提交，不上传不确认', async (t) => {
+  const { file } = tempReport(t);
+  const { bb, fake } = makeBb();
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'bb-submissions.json'), '{broken');
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  let approveCalls = 0;
+  const result = await actions.submitDirect({
+    courseId: COURSE, contentId: CONTENT, filePaths: [file]
+  }, undefined, async () => { approveCalls++; return true; });
+  assert.equal(approveCalls, 0);
+  assert.equal(result.state, 'stopped_before_write');
+  assert.match(result.message, /记录|核对|暂停/);
+  assert.equal(fake.sim.posts, 0);
+});
+
+test('人工链接确认同样受未知结果抑制与回读约束', async (t) => {
+  const { bb, fake } = makeBb();
+  const history = freezeHistory(fake);
+  fake.sim.postStatus = 503;
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const link = await actions.request({ courseId: COURSE, contentId: CONTENT });
+  const first = await actions.upload({ id: link.id, files: [material()] });
+  assert.equal(first.state, 'uncertain');
+  assert.equal(fake.sim.posts, 1);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
+
+  history.unfreeze();
+  fake.sim.history = true;
+  const link2 = await actions.request({ courseId: COURSE, contentId: CONTENT });
+  const second = await actions.upload({ id: link2.id, files: [material()] });
+  assert.equal(second.state, 'submitted');
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
+});
+
+test('重交回读必须区分新的提交尝试，旧的提交历史不能算确认', async (t) => {
+  const { file } = tempReport(t);
+  const fake = createFake();
+  const sim = fake.sim;
+  sim.history = true;
+  let stamp = '26-12-2 上午10:00';
+  const originalGet = fake.context.request.get;
+  const html = (text) => ({
+    status: () => 200, ok: () => true,
+    headers: () => ({ 'content-type': 'text/html; charset=utf-8' }),
+    text: async () => text
+  });
+  const newAttempt = `/webapps/assignment/uploadAssignment?action=newAttempt&course_id=${COURSE}&content_id=${CONTENT}`;
+  fake.context.request.get = async (url, options) => {
+    const parsed = new URL(url, 'https://www.bb.ustc.edu.cn');
+    if (parsed.pathname === '/webapps/assignment/uploadAssignment' && parsed.searchParams.get('mode') === 'view' && sim.history) {
+      sim.views++;
+      return html(`<html><body>
+        <h1 id="pageTitleHeader">复查提交历史记录: 合成作业</h1>
+        <div id="assignmentInfo"><h3>截止日期</h3><p>2099年1月1日 下午11:59</p></div>
+        <h3 id="currentAttempt_label"><span class="mainLabel">尝试</span><span class="dateStamp">${stamp}</span></h3>
+        <ul id="currentAttempt_submissionList"><li><a class="attachment">synthetic.pdf</a></li></ul>
+        <p id="bottom_submitButtonRow"><input value="开始新的" onclick="document.location='${newAttempt.replaceAll('&', '&amp;')}';"></p>
+      </body></html>`);
+    }
+    return originalGet(url, options);
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bb = createBb({
+    withSchoolContext: callback => callback({ request: fake.context.request }),
+    withSchoolPage: callback => callback(fake.context)
+  });
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], resubmit: true };
+  const first = await actions.submitDirect(data, undefined, async () => true);
+  assert.equal(sim.posts, 1);
+  assert.equal(first.state, 'uncertain', 'same previous history page must not confirm a resubmit');
+  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
+
+  const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const stillOld = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
+  assert.equal(stillOld.state, 'uncertain');
+  assert.equal(sim.posts, 1);
+
+  stamp = '26-12-3 上午11:00';
+  const confirmed = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
+  assert.equal(confirmed.state, 'submitted');
+  assert.equal(sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
 });
 
 test('listAssignments prioritizes date/time deadline lines over generic closing notes and history parses dueAt', async () => {
