@@ -640,6 +640,8 @@ export function ShuttleToolCard(props) {
    ========================================================================== */
 
 const RECEIPT_STATE_META = {
+  stopped_before_write: { label: '未提交', tone: 'neutral' },
+  awaiting_materials: { label: '待选附件', tone: 'neutral' },
   verified: { label: '已核验', tone: 'success' },
   uncertain: { label: '待核实', tone: 'warning' },
   executing: { label: '提交中', tone: 'primary' },
@@ -668,6 +670,9 @@ const RECEIPT_STATE_META = {
 };
 
 const RECEIPT_TITLES = {
+  bb_submit_assignment: 'Blackboard 作业提交',
+  campus_submit_bb_assignment: 'Blackboard 作业提交',
+  bb_request_submission: 'Blackboard 作业准备',
   campus_submit_library_booking: '西区图书馆预约回执',
   campus_submit_hs_library: '高新园区图书馆预约回执',
   youth_request_enroll: '第二课堂报名准备',
@@ -680,7 +685,9 @@ export function ReceiptToolCard(props) {
   const { phase, toolName, data, rawText, isError, errorText } = parsed;
   const isLoading = phase === 'preparing' || phase === 'start';
   const tool = toolName.replace(/^mcp__ustc_campus__/, '');
-  const syncedPlan = !isError && !isLoading && data?.state === 'verified' ? data.plan?.planId ?? data.planId ?? null : null;
+  const bbSubmitted = (tool === 'bb_submit_assignment' || tool === 'campus_submit_bb_assignment') && data?.state === 'submitted';
+  const syncedPlan = !isError && !isLoading && (bbSubmitted ? data.assignment?.contentId
+    : data?.state === 'verified' ? data.plan?.planId ?? data.planId : null);
   useEffect(() => {
     if (syncedPlan) triggerAgendaRefresh();
   }, [syncedPlan]);
@@ -710,11 +717,13 @@ export function ReceiptToolCard(props) {
   }
 
   // A tick means the official record was verified; every other state is still open.
-  const verified = data.state === 'verified';
-  const stMeta = RECEIPT_STATE_META[data.state] ?? { label: data.state ?? '已返回', tone: 'neutral' };
+  const verified = data.state === 'verified' || bbSubmitted;
+  const stMeta = RECEIPT_STATE_META[verified ? 'verified' : data.state] ?? { label: data.state ?? '已返回', tone: 'neutral' };
   const details = [];
 
-  if (tool === 'campus_submit_library_booking') {
+  if (data.assignment?.title) {
+    details.push(`作业：${data.assignment.title}`);
+  } else if (tool === 'campus_submit_library_booking') {
     if (data.plan?.resource?.devName) details.push(`空间：${data.plan.resource.devName}`);
     if (data.plan?.begin && data.plan?.end) details.push(`时段：${data.plan.begin} – ${data.plan.end}`);
     if (data.reservation?.id) details.push(`官方记录编号：${data.reservation.id}`);

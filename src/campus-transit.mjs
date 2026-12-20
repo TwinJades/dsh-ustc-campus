@@ -22,7 +22,7 @@
  * (day type, origin) persists locally when the Host supplies a data directory.
  */
 
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { join } from 'node:path';
 import { createSnapshotCache } from './snapshot-cache.mjs';
 import { CAMPUSES } from './campus-contract.mjs';

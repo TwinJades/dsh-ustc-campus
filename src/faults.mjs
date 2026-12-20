@@ -122,7 +122,7 @@ const NON_REPORTABLE_RESULT_STATES = new Set([
 ]);
 
 export const DESKTOP_FAULT_TOOLS = Object.freeze([
-  'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_notifai', 'desktop_services',
+  'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_services',
   'desktop_training_plan', 'desktop_updater', 'desktop_youth', 'desktop_bb_upload', 'desktop_library_booking'
 ]);
 

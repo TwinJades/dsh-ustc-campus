@@ -37,12 +37,16 @@ function summary(agenda, keys) {
   const incomplete = keys.filter(key => !agenda[key]?.complete || agenda.freshness?.[key]?.stale);
   if (localIncomplete) incomplete.push('local');
   const names = { school:'课表', exams:'考试', youth:'已报名二课', reservations:'预约', assignments:'BB 作业', local:'本地日历' };
-  return { state:incomplete.length ? 'partial' : 'ok', complete:!incomplete.length,
+  const extSources = Object.entries(agenda.externalFreshness ?? {});
+  const extIncomplete = extSources.filter(([, meta]) => !meta?.complete || meta?.stale).map(([, meta]) => meta?.label).filter(Boolean);
+  const incompleteLabels = [...incomplete.map(k => names[k]), ...extIncomplete];
+  return { state:incompleteLabels.length ? 'partial' : 'ok', complete:!incompleteLabels.length,
     from:agenda.from, through:agenda.through, timezone:'Asia/Shanghai',
     sources:[...keys.map(key => ({ name:names[key], complete:!incomplete.includes(key), fetchedAt:agenda.freshness?.[key]?.at ?? null })),
+      ...extSources.map(([, meta]) => ({ name: meta.label, complete: Boolean(meta.complete && !meta.stale), fetchedAt: meta.at ?? null })),
       { name:names.local, complete:!localIncomplete, fetchedAt:null }],
     ...(agenda.faults?.length && {syncIssues:agenda.faults.map(agendaDiagnostic)}),
-    ...(incomplete.length && {message:`${incomplete.map(k=>names[k]).join('、')}未完整核对，结果仅供参考。`}) };
+    ...(incompleteLabels.length && {message:`${incompleteLabels.join('、')}未完整核对，结果仅供参考。`}) };
 }
 
 export function blocksTime(entry) {
@@ -63,6 +67,9 @@ export function createPlanner({ readAgenda }) {
     const rows = agenda.entries.filter(e => !e.done && !e.demo && e.kind !== 'note').map(display);
     for (const work of agenda.youth?.tasks ?? []) {
       if (!work.done && work.date >= opts.from && work.date <= opts.through) rows.push({ ...display(work), status: work.deadlineLabel });
+    }
+    for (const extTask of agenda.extTasks ?? []) {
+      if (!extTask.done && extTask.date >= opts.from && extTask.date <= opts.through) rows.push(display(extTask));
     }
     for (const task of agenda.assignments.open) if (task.date>=opts.from && task.date<=opts.through) rows.push(assignment(task));
     rows.sort((a,b) => a.date.localeCompare(b.date) || (a.startTime ?? '').localeCompare(b.startTime ?? ''));

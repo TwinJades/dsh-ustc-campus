@@ -67,8 +67,20 @@ const sites = {
 ## 图书馆与学习资源
 - 图书馆 ${library}/ ；借阅和续借 https://opac.lib.ustc.edu.cn/reader/login.php
 - 研讨室：西区未来学习中心 ${LIBRARY_RESULT_LINK.url} ；高新交流体验中心 ${HS_LIBRARY_RESULT_LINK.url} 。未指定校区时可并列两个入口。
-- 社区项目（非校方）：评课社区 https://icourse.club/ ；也西书架 https://twinjades.github.io/USTC_Study_Materials_Navigation/ ；我的科大 https://wdkd.feixu.site/`
+- 社区项目（非校方）：`
 };
+
+function sitesFor(disabledBuiltins) {
+  const community = [
+    disabledBuiltins.has('reviews') ? null : '评课社区 https://icourse.club/',
+    disabledBuiltins.has('materials') ? null : '也西书架 https://twinjades.github.io/USTC_Study_Materials_Navigation/',
+    '我的科大 https://wdkd.feixu.site/'
+  ].filter(Boolean).join(' ；');
+  return {
+    ...sites,
+    content: sites.content + community
+  };
+}
 
 const manuals = [
   {
@@ -85,9 +97,62 @@ const manuals = [
   }
 ];
 
-export function registerCampusSkills(ctx) {
+export function registerCampusSkills(ctx, campus = ctx?.ustcCampus) {
   const ref = `v${readPackageInfo().version}`;
-  for (const skill of [guidelines, sites]) ctx.skills.register({ ...skill, source: 'bundled' });
+  const guideDisposers = [];
+  let guideKey = null;
+
+  function disabledFrom(snap) {
+    if (snap && Array.isArray(snap.disabledBuiltins)) return new Set(snap.disabledBuiltins);
+    if (typeof campus?.pluginState === 'function') {
+      try {
+        const current = campus.pluginState();
+        if (current && Array.isArray(current.disabledBuiltins)) return new Set(current.disabledBuiltins);
+      } catch {
+        /* fall back to the boolean capability below */
+      }
+    }
+    const disabled = new Set();
+    for (const id of ['campus-guides', 'materials', 'reviews']) {
+      if (campus?.isPluginEnabled?.(id) === false) disabled.add(id);
+    }
+    return disabled;
+  }
+
+  function disposeGuides() {
+    while (guideDisposers.length) {
+      const dispose = guideDisposers.pop();
+      try { dispose(); } catch { /* isolate skill unregister error */ }
+    }
+  }
+
+  function syncGuides(snap) {
+    const disabled = disabledFrom(snap);
+    const key = disabled.has('campus-guides')
+      ? 'off'
+      : `${disabled.has('materials') ? '0' : '1'}${disabled.has('reviews') ? '0' : '1'}`;
+    if (key === guideKey) return;
+    disposeGuides();
+    guideKey = key;
+    if (key === 'off') return;
+    for (const skill of [guidelines, sitesFor(disabled)]) {
+      const dispose = ctx.skills.register({ ...skill, source: 'bundled' });
+      if (typeof dispose === 'function') guideDisposers.push(dispose);
+    }
+  }
+
+  syncGuides();
+  const unsubscribe = campus?.onPluginStateChange?.((snap) => {
+    syncGuides(snap);
+  });
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try { unsubscribe?.(); } catch { /* isolate */ }
+      guideKey = null;
+      disposeGuides();
+    });
+  }
+
   for (const { name, description, file, guidance } of manuals) {
     const path = `${ref}/docs/${file}`;
     ctx.skills.register({

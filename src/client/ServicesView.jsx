@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   addDaysIso,
   campusApi,
@@ -8,6 +8,8 @@ import {
   shCurrentMinutes,
   shIsoDate
 } from './api.mjs';
+import { getCampusUiRegistry, PluginErrorBoundary } from './ext-ui.mjs';
+import { builtinQuickLinksFor } from '../builtin-plugins.mjs';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import {
   BusIcon,
@@ -40,18 +42,17 @@ import westMark from './marks/west.png';
 import hightechMark from './marks/high-tech.png';
 import officeMark from './marks/office.png';
 
-const QUICK_LINKS = [
-  { title: '我的科大', mark: mineMark, url: 'https://wdkd.feixu.site/' },
-  { title: '评课社区', mark: reviewsMark, url: 'https://icourse.club/' },
-  { title: '也西书架', mark: shelfMark, url: 'https://twinjades.github.io/USTC_Study_Materials_Navigation/' },
-  { title: '教务课表', mark: timetableMark, url: 'https://jw.ustc.edu.cn/for-std/course-table' },
-  { title: '学工系统', url: 'https://xg.ustc.edu.cn/' },
-  { title: 'Blackboard', mark: blackboardMark, url: 'https://www.bb.ustc.edu.cn/' },
-  { title: '青春科大', mark: youthMark, url: 'https://young.ustc.edu.cn/login/sc-wisdom-group-learning/' },
-  { title: '西区图书馆', mark: westMark, url: 'https://ic.lib.ustc.edu.cn/' },
-  { title: '高新图书馆', mark: hightechMark, url: 'https://hs.lib.ustc.edu.cn/' },
-  { title: '教务指南', mark: officeMark, url: 'https://www.teach.ustc.edu.cn/service/svc-student/' }
-];
+const LINK_MARKS = Object.freeze({
+  jw: timetableMark,
+  bb: blackboardMark,
+  youth: youthMark,
+  westLib: westMark,
+  hsLib: hightechMark,
+  icourse: reviewsMark,
+  materials: shelfMark,
+  wdkd: mineMark,
+  teach: officeMark
+});
 
 function formatCountdown(diffMin) {
   if (diffMin <= 0) return '即将发车';
@@ -61,60 +62,136 @@ function formatCountdown(diffMin) {
   return m ? `${h} 小时 ${m} 分钟后` : `${h} 小时后`;
 }
 
-export function ServicesView({ active, accountVersion, recoveryVersion, schoolStatus, onOpenSchoolDialog, onReportFault, onSyncSchoolStatus }) {
+export function ServicesView({
+  active,
+  accountVersion,
+  recoveryVersion,
+  schoolStatus,
+  onOpenSchoolDialog,
+  onReportFault,
+  onSyncSchoolStatus,
+  kit,
+  campus,
+  disabledBuiltins = new Set(),
+  disabledExternals = new Set()
+}) {
   const [gradesOpen, setGradesOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
+  const registry = useMemo(() => getCampusUiRegistry(), []);
+  const uiSnapshot = useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+  const showTransit = !disabledBuiltins.has('transit');
+  const showAcademics = !disabledBuiltins.has('academics');
+  const builtinLinks = useMemo(
+    () => builtinQuickLinksFor(disabledBuiltins).map(item => ({
+      ...item,
+      mark: LINK_MARKS[item.iconKey] ?? null
+    })),
+    [disabledBuiltins]
+  );
+  const enabledCards = useMemo(
+    () => uiSnapshot.serviceCards.filter(c => !disabledExternals.has(c.pluginId || c.id)),
+    [uiSnapshot.serviceCards, disabledExternals]
+  );
+  const enabledExtraLinks = useMemo(
+    () => uiSnapshot.quickLinks.filter(link => !disabledExternals.has(link.pluginId || link.id)),
+    [uiSnapshot.quickLinks, disabledExternals]
+  );
+  const mainCards = useMemo(() => enabledCards.filter(c => c.area !== 'aside'), [enabledCards]);
+  const asideCards = useMemo(() => enabledCards.filter(c => c.area === 'aside'), [enabledCards]);
+  const hasMain = showTransit || showAcademics || mainCards.length > 0;
+  const hasAside = showAcademics || asideCards.length > 0;
+  const hasLinks = builtinLinks.length > 0 || enabledExtraLinks.length > 0;
 
   return (
     <div className="uc-page-container">
       <div className="uc-services-page">
         <div className="uc-services-grid">
-          <div className="uc-services-main">
-            <ShuttleSection active={active} onReportFault={onReportFault} />
-            <PersonalAcademicsSection
-              onOpenGrades={() => setGradesOpen(true)}
-              onOpenPlan={() => setPlanOpen(true)}
-            />
-          </div>
-          <div className="uc-services-aside">
-            <ExamsSection
-              active={active}
-              onSyncSchoolStatus={onSyncSchoolStatus}
-              accountVersion={accountVersion}
-              recoveryVersion={recoveryVersion}
-              schoolStatus={schoolStatus}
-              onOpenSchoolDialog={onOpenSchoolDialog}
-              onReportFault={onReportFault}
-            />
-          </div>
-          <div className="uc-services-links">
-            <ExternalLinksSection />
-          </div>
+          {hasMain ? (
+            <div className="uc-services-main">
+              {showTransit ? <ShuttleSection active={active} onReportFault={onReportFault} /> : null}
+              {showAcademics ? (
+                <PersonalAcademicsSection
+                  onOpenGrades={() => setGradesOpen(true)}
+                  onOpenPlan={() => setPlanOpen(true)}
+                />
+              ) : null}
+              {mainCards.map(card => (
+                <PluginErrorBoundary key={card.id} pluginName={card.title}>
+                  <card.Component
+                    active={active}
+                    accountVersion={accountVersion}
+                    recoveryVersion={recoveryVersion}
+                    schoolStatus={schoolStatus}
+                    onOpenSchoolDialog={onOpenSchoolDialog}
+                    kit={kit}
+                    campus={campus}
+                  />
+                </PluginErrorBoundary>
+              ))}
+            </div>
+          ) : null}
+          {hasAside ? (
+            <div className="uc-services-aside">
+              {showAcademics ? (
+                <ExamsSection
+                  active={active}
+                  onSyncSchoolStatus={onSyncSchoolStatus}
+                  accountVersion={accountVersion}
+                  recoveryVersion={recoveryVersion}
+                  schoolStatus={schoolStatus}
+                  onOpenSchoolDialog={onOpenSchoolDialog}
+                  onReportFault={onReportFault}
+                />
+              ) : null}
+              {asideCards.map(card => (
+                <PluginErrorBoundary key={card.id} pluginName={card.title}>
+                  <card.Component
+                    active={active}
+                    accountVersion={accountVersion}
+                    recoveryVersion={recoveryVersion}
+                    schoolStatus={schoolStatus}
+                    onOpenSchoolDialog={onOpenSchoolDialog}
+                    kit={kit}
+                    campus={campus}
+                  />
+                </PluginErrorBoundary>
+              ))}
+            </div>
+          ) : null}
+          {hasLinks ? (
+            <div className="uc-services-links">
+              <ExternalLinksSection builtinLinks={builtinLinks} extraLinks={enabledExtraLinks} />
+            </div>
+          ) : null}
         </div>
       </div>
-      <GradesDialog
-        key={accountVersion}
-        recoveryVersion={recoveryVersion}
-        open={gradesOpen}
-        onSyncSchoolStatus={onSyncSchoolStatus}
-        onClose={() => setGradesOpen(false)}
-        accountVersion={accountVersion}
-        schoolStatus={schoolStatus}
-        onOpenSchoolDialog={() => {
-          setGradesOpen(false);
-          onOpenSchoolDialog?.();
-        }}
-        onReportFault={onReportFault}
-      />
-      <TrainingPlanDialog
-        open={planOpen}
-        onSyncSchoolStatus={onSyncSchoolStatus}
-        recoveryVersion={recoveryVersion}
-        onClose={() => setPlanOpen(false)}
-        accountVersion={accountVersion}
-        schoolStatus={schoolStatus}
-        onOpenSchoolDialog={onOpenSchoolDialog}
-      />
+      {showAcademics ? (
+        <>
+          <GradesDialog
+            key={accountVersion}
+            recoveryVersion={recoveryVersion}
+            open={gradesOpen}
+            onSyncSchoolStatus={onSyncSchoolStatus}
+            onClose={() => setGradesOpen(false)}
+            accountVersion={accountVersion}
+            schoolStatus={schoolStatus}
+            onOpenSchoolDialog={() => {
+              setGradesOpen(false);
+              onOpenSchoolDialog?.();
+            }}
+            onReportFault={onReportFault}
+          />
+          <TrainingPlanDialog
+            open={planOpen}
+            onSyncSchoolStatus={onSyncSchoolStatus}
+            recoveryVersion={recoveryVersion}
+            onClose={() => setPlanOpen(false)}
+            accountVersion={accountVersion}
+            schoolStatus={schoolStatus}
+            onOpenSchoolDialog={onOpenSchoolDialog}
+          />
+        </>
+      ) : null}
     </div>
   );
 }
@@ -744,11 +821,11 @@ function ExamsSection({ active, accountVersion, recoveryVersion, schoolStatus, o
   );
 }
 
-function QuickLinkContent({ title, mark }) {
+function QuickLinkContent({ title, mark, icon: Icon }) {
   return (
     <>
       <span className="uc-quick-mark">
-        {mark ? <img width="40" height="40" src={mark} alt="" /> : <CampusCapIcon size={32} />}
+        {mark ? <img width="40" height="40" src={mark} alt="" /> : Icon ? <Icon size={32} /> : <CampusCapIcon size={32} />}
       </span>
       <span>{title}</span>
     </>
@@ -773,22 +850,24 @@ function PersonalAcademicsSection({ onOpenGrades, onOpenPlan }) {
   );
 }
 
-function ExternalLinksSection() {
+function ExternalLinksSection({ builtinLinks = [], extraLinks = [] }) {
+  const allLinks = useMemo(() => [...builtinLinks, ...extraLinks], [builtinLinks, extraLinks]);
+  if (allLinks.length === 0) return null;
   return (
     <section className="uc-surface-card" aria-label="常用网站直达">
       <div className="uc-section-head">
         <h2 className="uc-section-title">常用网站直达</h2>
       </div>
       <div className="uc-quick-links">
-        {QUICK_LINKS.map((item) => (
+        {allLinks.map((item) => (
           <a
-            key={item.url}
+            key={item.id ?? item.url}
             href={item.url}
             target="_blank"
             rel="noopener noreferrer"
             className="uc-quick-link-card"
           >
-            <QuickLinkContent title={item.title} mark={item.mark} />
+            <QuickLinkContent title={item.title} mark={item.mark} icon={item.icon} />
           </a>
         ))}
       </div>

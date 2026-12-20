@@ -46,6 +46,7 @@ import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.m
 import { sanitizeText } from './public-fetch.mjs';
 import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
+import { getBuiltinPlugin } from './builtin-plugins.mjs';
 import { createICourse } from './icourse.mjs';
 import { bbMaterialsLink, bbResultLink, BLACKBOARD_LOGIN_LINK, calendarReceiptLink, HS_LIBRARY_RESULT_LINK, localResultLink, LIBRARY_RESULT_LINK, YOUTH_ENROLLED_LINK, YOUTH_PORTAL_LINK } from './result-links.mjs';
 import { IDENTITY_DEGREE_LEVELS, IDENTITY_FOCUS_STAGES, IDENTITY_ZONES } from './ranking-profile.mjs';
@@ -55,23 +56,6 @@ const SERVER_VERSION = JSON.parse(
 ).version;
 const IPC_MAX_BYTES = 3 * 1024 * 1024;
 
-const FEED_CATEGORY_SET = new Set(FEED_CATEGORIES);
-/**
- * NotifAI category keys as of 2026-12, listed for the model's guidance.  The
- * store is the authority: upstream may add keys, so any well-formed key is
- * accepted and a key outside the legacy feed set routes the query to NotifAI.
- */
-const NOTIFAI_CATEGORIES = Object.freeze([
-  'course_selection', 'exam', 'scholarship', 'academic_lecture', 'campus_event', 'enrollment',
-  'course_info', 'graduation', 'internship_job', 'library', 'admin', 'research', 'competition',
-  'abroad', 'party', 'logistics', 'other'
-]);
-const NOTIFAI_CONTENT_TYPES = new Set(['news', 'notice', 'public_notice', 'other']);
-const NOTIFAI_SOURCE_GROUPS = new Set(['校级部门', '二级学院', '其他']);
-/** Same shape the store accepts for an upstream category key. */
-const NOTIFAI_CATEGORY_KEY = /^[a-z0-9_]{1,80}$/;
-/** Longest body excerpt (code points) for one notice, re-applied on this side of the pipe. */
-const NOTIFAI_DETAIL_LIMIT = 4_000;
 const STATUS_MESSAGES = Object.freeze({
   ok: '教务课表已连接。查看具体课次请调用 school_timetable。',
   pending: '请在打开的独立浏览器窗口完成统一身份认证。',
@@ -335,96 +319,6 @@ function withReport(result, tool, code = null) {
     return offer ? { ...clean, report: offer } : clean;
   }
   return offer ? { ...result, report: offer } : result;
-}
-
-
-/**
- * Re-project one NotifAI notice after it crosses the pipe.  Only the public
- * fields below are copied, so a host that returned favorites, todo links or
- * any other local state would still not leak it to the model.
- */
-function notifaiItem(raw, detail) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const id = sanitizeText(raw.id, 120);
-  const title = sanitizeText(raw.title, 300);
-  if (!id || !title) return null;
-  const dateOrNull = (value) => (typeof value === 'string' && DATE_RE.test(value) ? value : null);
-  const categories = Array.isArray(raw.categories)
-    ? raw.categories.filter((key) => typeof key === 'string' && NOTIFAI_CATEGORY_KEY.test(key)).slice(0, 8)
-    : [];
-  const item = {
-    id,
-    title,
-    sourceId: sanitizeText(raw.sourceId, 80),
-    source: sanitizeText(raw.source, 80),
-    sourceGroup: NOTIFAI_SOURCE_GROUPS.has(raw.sourceGroup) ? raw.sourceGroup : '其他',
-    categories,
-    contentType: NOTIFAI_CONTENT_TYPES.has(raw.contentType) ? raw.contentType : null,
-    publishDate: dateOrNull(raw.publishDate),
-    deadline: dateOrNull(raw.deadline),
-    aiSummary: sanitizeText(raw.aiSummary, 600),
-    targetAudience: sanitizeText(raw.targetAudience, 300),
-    originUrl: officialOrigin(raw.originUrl),
-    attachments: Array.isArray(raw.attachments)
-      ? raw.attachments.slice(0, 20).map((entry) => {
-        const url = clickableUrl(entry?.url);
-        const name = sanitizeText(entry?.name, 200);
-        return url && name ? { name, url } : null;
-      }).filter(Boolean)
-      : [],
-    contentLoaded: raw.contentLoaded === true,
-    upstreamMissing: raw.upstreamMissing === true,
-    ...(Number.isFinite(raw.score) ? { score: raw.score } : {}),
-    ...(typeof raw.reason === 'string' && raw.reason ? { reason: sanitizeText(raw.reason, 200) } : {}),
-    ...(Array.isArray(raw.topics) && raw.topics.length
-      ? { topics: raw.topics.slice(0, 16).map((topic) => sanitizeText(topic, 64)).filter(Boolean) }
-      : {})
-  };
-  if (detail) {
-    const body = clipCodePoints(typeof raw.cleanContent === 'string' ? raw.cleanContent : '', NOTIFAI_DETAIL_LIMIT);
-    item.cleanContent = body;
-    item.contentTruncated = raw.contentTruncated === true || body.length < (raw.cleanContent?.length ?? 0);
-  }
-  return item;
-}
-
-/** The school's own page for a notice, or null for anything that is not a school https address. */
-function officialOrigin(raw) {
-  const href = clickableUrl(raw);
-  if (!href) return null;
-  try {
-    const { protocol, hostname, port } = new URL(href);
-    return protocol === 'https:' && !port && /(?:^|\.)(ustc\.edu\.cn|ustclug\.org)$/.test(hostname) ? href : null;
-  } catch {
-    return null;
-  }
-}
-
-function clipCodePoints(raw, max) {
-  if (raw.length <= max) return raw;
-  const chars = [...raw];
-  return chars.length <= max ? raw : chars.slice(0, max).join('');
-}
-
-function notifaiSync(raw) {
-  if (!raw || typeof raw !== 'object') return { state: 'idle', lastSyncAt: null, cachedCount: 0, upstreamError: null };
-  const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
-  const failed = raw.state === 'degraded' || raw.state === 'error';
-  return {
-    state: ['idle', 'syncing', 'ok', 'degraded', 'error'].includes(raw.state) ? raw.state : 'idle',
-    lastSyncAt: Number.isSafeInteger(raw.lastSyncAt) && raw.lastSyncAt > 0 ? raw.lastSyncAt : null,
-    lastUpstreamCrawlAt: sanitizeText(raw.lastUpstreamCrawlAt, 40) || null,
-    cachedCount: count(raw.cachedCount),
-    upcomingDeadlines7d: count(raw.upcomingDeadlines7d),
-    retentionDays: count(raw.retentionDays),
-    upstreamError: failed ? 'NotifAI 暂时无法同步，以下内容来自本机缓存。' : null
-  };
-}
-
-/** The review link for one notice: only its verified official school page. */
-function officialReview(originUrl, label) {
-  const url = officialOrigin(originUrl);
-  return url ? { kind: 'official_source', label, url } : null;
 }
 
 /**
@@ -1073,14 +967,23 @@ function registerTools(server) {
     }
     const reply=await requestHost(op,args);
     const review=reviews[op];
-    if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && reply.value == null))) {
+    if (op === 'bb-submit' && (reply.outcomeUnknown || (reply.ok && !reply.value?.state))) {
       return textResult(withReport({
-        state: 'uncertain',
-        message: '提交请求已发出但没有取得结果，结果不明：不能据此判断提交失败或成功。请先在 Blackboard 核对官方记录，确认未提交后再重试。'
+        state: 'uncertain', assignment: {courseId:args.courseId,contentId:args.contentId},
+        message: '未取得提交结果，结果不明：不能据此判断提交失败或成功。请先在 Blackboard 核对官方记录，确认未提交后由本人重新发起。'
       }, name), bbResultLink({ reviewUrl: `https://www.bb.ustc.edu.cn/webapps/assignment/uploadAssignment?course_id=${args.courseId}&content_id=${args.contentId}&mode=view` }));
+    }
+    if (op === 'bb-submit' && !reply.ok) {
+      return textResult({ state:'stopped_before_write', message:reply.message || '未能取得本人确认，请打开校园页手动提交。',
+        assignment:{courseId:args.courseId,contentId:args.contentId} }, bbPortal);
     }
     if(!reply.ok) return operationalError(reply.message || '请求暂时未能完成，请稍后重试。', name, reply.code, reply.fault);
     if(reply.value==null) return operationalError('请求未返回有效数据，请稍后重试。', name, 'failed');
+    if (op === 'bb-submit' && reply.value.state === 'stopped_before_write') {
+      const { reviewId, state, message, assignment } = reply.value;
+      const local = bbMaterialsLink(reviewId);
+      if (local) return textResult({ state, message, assignment }, { ...local, label:'在校园页核对并确认 BB 作业' });
+    }
     const out=transform?transform(reply.value):reply.value;
     const bbState = op.startsWith('bb-') ? out.state : null;
     const needsVerification = bbState === 'school_mfa_required' || bbState === 'bb_mfa_required';
@@ -1182,7 +1085,7 @@ function registerTools(server) {
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','按本人指定的本机绝对路径直接提交 BB 作业，不再确认。\n用本人指定的本机绝对路径附件直接提交 Blackboard 作业（上传并提交，不再冻结材料或经对话确认）。返回 submitted 表示已提交；uncertain 表示结果未核实；stopped_before_write 表示提交请求未发出。超时或连接中断时结果不明，不能据此判断提交失败，请先核对 Blackboard 官方记录。重交需 resubmit，允许迟交需 allowLate。',{
+    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；uncertain 表示结果不明，只查官方记录，禁止自动重试。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -1198,30 +1101,26 @@ function registerTools(server) {
     {
       title: '科大公开资讯与资料',
       description:
-        '校园资讯、活动、也西书架课程资料及 NotifAI 通知与截止。\n检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。scope=notifai 查询 NotifAI 汇总的校方公开通知（本机缓存，含截止日期）：传 keyword/onlyDeadlines/deadlineDays/category/contentType 筛选，传 noticeId 读取单条正文节选。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。',
+        '校园资讯、活动及也西书架课程资料。\n检索科大公开资讯（25 个官方来源，已登录时自动融合青春科大报名中二课活动及自定义订阅）、校园活动及也西书架课程资料索引。查课程资料传 query，查校内通知/活动传 keyword/source/category/intent/sort（推荐排序结合本地偏好与课表方向）；可用 scope 只返回其中一类。二课条目的 enrollment 含报名人数/队数、人数上限/团队名额与余量（unit 区分 person/team），可能不是实时数据；报名前请用 youth_activity_detail 或报名草稿校验。\n《校园资讯与推荐》或《也西书架》在「插件」页关闭后，对应来源会被跳过；直接请求已关闭的来源会返回明确关闭原因。',
       inputSchema: {
-        scope: z.enum(['all', 'feed', 'materials', 'notifai']).optional().describe('查询范围：all、feed（仅校园资讯）、materials（仅课程资料）或 notifai（NotifAI 汇总的校方公开通知）'),
+        scope: z.enum(['all', 'feed', 'materials']).optional().describe('查询范围：all（可用来源）、feed（仅校园资讯）或 materials（仅也西书架课程资料）'),
         query: z
           .string()
           .max(200)
           .optional()
           .describe('课程名或课号，用于查询也西书架公开资料索引'),
-        keyword: z.string().max(120).optional().describe('关键词：课程资料、校园资讯标题/地点、NotifAI 通知标题与摘要'),
-        source: z.string().max(80).optional().describe('按具体来源筛选（校园资讯如 news/teach/lug/youth-enrolling/custom:*；NotifAI 传来源 ID，如 teach）；省略则全部'),
+        keyword: z.string().max(120).optional().describe('关键词：课程资料或校园资讯标题/地点'),
+        source: z.string().max(80).optional().describe('按具体来源筛选（校园资讯如 news/teach/lug/youth-enrolling/custom:*）；省略则全部'),
         intent: z.enum(['all', 'activity', 'notice']).optional().describe('按内容意图筛选：all（全部）、activity（活动/讲座/二课）或 notice（通知/新闻）'),
-        sort: z.enum(['time', 'recommended', 'deadline']).optional().describe('按时间、个性化推荐排序；deadline（按截止日期升序）仅用于 notifai'),
-        category: z.string().regex(/^[a-z0-9_]{1,80}$/).optional().describe(`按分类 key 筛选。校园资讯：${FEED_CATEGORIES.join('/')}；notifai：${NOTIFAI_CATEGORIES.join('/')}（以返回的 categories 为准）`),
+        sort: z.enum(['time', 'recommended']).optional().describe('按时间或个性化推荐排序'),
+        category: z.string().regex(/^[a-z0-9_]{1,80}$/).optional().describe(`按分类 key 筛选：${FEED_CATEGORIES.join('/')}`),
         interests: z
           .array(z.string().max(64))
           .max(12)
           .optional()
           .describe('用户明确给出的兴趣关键词，用于推荐排序'),
-        offset: z.number().int().min(0).max(20000).optional().describe('分页起点（校园资讯与 NotifAI 通知通用），默认 0'),
-        limit: z.number().int().min(1).max(30).optional().describe('返回多少条结果，默认 10'),
-        onlyDeadlines: z.boolean().optional().describe('仅 notifai：只看有截止日期的通知，按截止日期升序'),
-        deadlineDays: z.number().int().min(1).max(90).optional().describe('仅 notifai：未来 N 天内截止（1–90，默认 30）；传入即只看有截止日期的通知'),
-        contentType: z.enum(['news', 'notice', 'public_notice', 'other']).optional().describe('仅 notifai：按文体筛选'),
-        noticeId: z.string().max(120).optional().describe('仅 notifai：读取这一条通知的详情与正文节选（正文最多 4000 字）')
+        offset: z.number().int().min(0).max(20000).optional().describe('分页起点，默认 0'),
+        limit: z.number().int().min(1).max(30).optional().describe('返回多少条结果，默认 10')
       },
       annotations: {
         readOnlyHint: true,
@@ -1229,73 +1128,30 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ scope, query, keyword, source, category, intent, sort, interests, offset = 0, limit = 10,
-      onlyDeadlines, deadlineDays, contentType, noticeId }) => {
+    async ({ scope, query, keyword, source, category, intent, sort, interests, offset = 0, limit = 10 }) => {
       try {
         const hasQuery = typeof query === 'string' && Boolean(query.trim());
-        // 'research' exists in both vocabularies, so the legacy feed set is
-        // consulted only when the caller has not asked for NotifAI.
-        const isNotifaiCategory = Boolean(category) && (scope === 'notifai' || !FEED_CATEGORY_SET.has(category));
         const effectiveScope = scope ?? (
-          (onlyDeadlines !== undefined || deadlineDays !== undefined || contentType !== undefined || noticeId !== undefined
-            || isNotifaiCategory || sort === 'deadline') && !hasQuery && intent === undefined ? 'notifai'
-            : hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all'
+          hasQuery && !keyword && !source && !category && !intent && !sort && !interests?.length ? 'materials' : 'all'
         );
-        if (effectiveScope === 'notifai') {
-          if (hasQuery) return errorResult('scope=notifai 不查询课程资料，请去掉 query。');
-          const deadlinesOnly = onlyDeadlines === true || deadlineDays !== undefined;
-          const reply = noticeId !== undefined
-            ? await requestHost('notifai-detail', { id: noticeId })
-            : await requestHost('notifai-search', {
-              keyword, source, category, contentType, interests,
-              onlyDeadlines: deadlinesOnly,
-              deadlineDays: deadlinesOnly ? (deadlineDays ?? 30) : undefined,
-              sort: sort ?? (deadlinesOnly ? 'deadline' : 'recommended'),
-              offset: Math.trunc(offset), pageSize: Math.trunc(limit)
-            });
-          const value = reply.ok ? reply.value : null;
-          if (!reply.ok && resolveReportOffer('campus_public_search', reply.code, reply.fault)) {
-            return operationalError('NotifAI 暂时无法查询，请稍后重试。', 'campus_public_search', reply.code, reply.fault);
-          }
-          if (noticeId !== undefined) {
-            return (value && value.item)
-              ? textResult(withReport({
-                timezone: 'Asia/Shanghai',
-                notifai: {
-                  item: notifaiItem(value.item, true),
-                  ...(value.bodyStatus ? { bodyStatus: value.bodyStatus } : {})
-                },
-                ...(value.fault ? { fault: value.fault } : {})
-              }, 'campus_public_search'), officialReview(value.item.originUrl, '查看通知原文（学校官网）'))
-              : errorResult('本机没有这条通知的缓存，请先在校园页 NotifAI 页签打开它。');
-          }
-          if (!value || !Array.isArray(value.items)) {
-            return textResult(withReport({
-              timezone: 'Asia/Shanghai',
-              notifai: { status: 'unavailable', items: [], total: 0, message: 'NotifAI 通知暂时无法查询，请稍后重试。' },
-              ...(value?.fault ? { fault: value.fault } : {})
-            }, 'campus_public_search', value?.fault ? null : 'failed'));
-          }
-          return textResult(withReport({
-            timezone: 'Asia/Shanghai',
-            notifai: {
-              status: 'ok',
-              items: value.items.map((item) => notifaiItem(item, false)).filter(Boolean),
-              total: Number.isSafeInteger(value.total) && value.total >= 0 ? value.total : 0,
-              offset: Math.trunc(offset),
-              nextOffset: Math.trunc(offset) + value.items.length < value.total && value.items.length > 0
-                ? Math.trunc(offset) + value.items.length
-                : null,
-              sources: Array.isArray(value.sources) ? value.sources : [],
-              categories: Array.isArray(value.categories) ? value.categories : [],
-              sync: notifaiSync(value.sync)
-            },
-            ...(value.fault ? { fault: value.fault } : {})
-          }, 'campus_public_search'));
+        const stateReply = await requestHost('plugin-state', {});
+        const disabledBuiltins = new Set(
+          stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
+            ? stateReply.value.disabledBuiltins
+            : []
+        );
+        const feedDisabled = disabledBuiltins.has('feed');
+        const materialsDisabled = disabledBuiltins.has('materials');
+        const feedName = getBuiltinPlugin('feed')?.name || '校园资讯与推荐';
+        const materialsName = getBuiltinPlugin('materials')?.name || '也西书架';
+        if (effectiveScope === 'feed' && feedDisabled) {
+          return errorResult(`内置模块「${feedName}」已在「插件」页关闭，请先开启后再试。`);
         }
-        if (isNotifaiCategory || onlyDeadlines !== undefined || deadlineDays !== undefined || contentType !== undefined
-          || noticeId !== undefined || sort === 'deadline') {
-          return errorResult('onlyDeadlines、deadlineDays、contentType、noticeId 与 NotifAI 分类、deadline 排序仅用于 scope=notifai。');
+        if (effectiveScope === 'materials' && materialsDisabled) {
+          return errorResult(`内置模块「${materialsName}」已在「插件」页关闭，请先开启后再试。`);
+        }
+        if (effectiveScope === 'all' && feedDisabled && materialsDisabled) {
+          return errorResult(`内置模块「${feedName}」与「${materialsName}」均已在「插件」页关闭，请先开启后再试。`);
         }
         const result = {
           timezone: 'Asia/Shanghai',
@@ -1304,7 +1160,7 @@ function registerTools(server) {
         };
         let feedFault = null;
         let materialsFault = null;
-        if (effectiveScope !== 'materials') {
+        if (effectiveScope !== 'materials' && !feedDisabled) {
           const hostReply = await requestHost('feed-query', { source, category, intent, keyword, sort, interests, offset, limit,
             recordSearch: Boolean(keyword), searchChannel: 'chat' });
           if (hostReply.ok && hostReply.value && Array.isArray(hostReply.value.items)) {
@@ -1341,7 +1197,7 @@ function registerTools(server) {
             feedFault = sanitizeFault(feed.fault);
           }
         }
-        if (effectiveScope !== 'feed' && hasQuery) {
+        if (effectiveScope !== 'feed' && hasQuery && !materialsDisabled) {
           const matRaw = await getCampus().lookup(query.trim());
           materialsFault = sanitizeFault(matRaw?.fault);
           result.materials = materialsResult(matRaw);
@@ -1363,7 +1219,7 @@ function registerTools(server) {
     {
       title: '评课社区课程与点评',
       description:
-        '查 USTC 评课社区的课程、教师、评分和公开点评。\n匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。',
+        '查 USTC 评课社区的课程、教师、评分和公开点评。\n匿名检索中科大评课社区的课程与公开点评：传 query（课程名或课程号）可按名称、课程号和教师筛选同名或合上课程；传 courseId 直接查看单门课程的教师、学期、社区评分与有限条公开点评摘录。评分是社区主观评价，不是官方成绩；需登录的附件或点评请打开来源页在本人浏览器查看，本工具不登录、不绕过权限。\n《评课社区》在「插件」页关闭后会返回明确关闭原因。',
       inputSchema: z.strictObject({
         query: z.string().trim().min(1).max(150).optional().describe('课程名或课程号；与 courseId 二选一'),
         teachers: z
@@ -1383,6 +1239,11 @@ function registerTools(server) {
       }
     },
     async ({ query, teachers, courseId, limit, reviewLimit, excerptChars }) => {
+      const stateReply = await requestHost('plugin-state', {});
+      if (stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
+        && stateReply.value.disabledBuiltins.includes('reviews')) {
+        return errorResult(`内置模块「${getBuiltinPlugin('reviews')?.name || '评课社区'}」已在「插件」页关闭，请先开启后再试。`);
+      }
       if (!courseId && !(typeof query === 'string' && query.trim())) {
         return errorResult('请提供课程名/课程号，或评课社区课程 ID。');
       }
@@ -1558,7 +1419,7 @@ async function main() {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询、本地日程修改及已指定文件路径的 BB 交作业可直接执行；图书馆预约或二课报名/取消须先准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交；提交后若状态待核实，请使用对应的状态查询工具确认最新结果。'
+        '科大校园工作台工具。如实汇报查询结果，工具返回 review 时附上原样 Markdown 链接。查询和本地日程修改可直接执行；BB 作业须本人在原生对话或桌面确认后才上传；图书馆预约或二课报名/取消须先准备草稿，再调用对应的 DSH 对话确认工具由本人确认后提交；状态待核实只查官方记录，不要重发。'
     }
   );
   registerTools(server);

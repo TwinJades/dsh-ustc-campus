@@ -57,6 +57,17 @@ export const agendaStyles = `
   line-height: 1.1;
 }
 
+.uc-track .uc-event-block[data-deadline] {
+  min-block-size: 24px;
+}
+
+.uc-track .uc-event-block[data-kind="assignment"] .uc-event-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+}
+
 .uc-pin-chip[data-deadline] {
   background: var(--md-sys-color-error-container);
   color: var(--md-sys-color-on-error-container);

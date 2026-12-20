@@ -8,7 +8,7 @@
  * the user can open restricted material in their own browser.
  */
 
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 
 import { fetchText, isNetworkFailure, sanitizeText } from './public-fetch.mjs';
 import { classifyError, makeFault } from './faults.mjs';

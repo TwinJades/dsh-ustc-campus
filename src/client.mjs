@@ -7,6 +7,7 @@ import {
   registerPanelSelector
 } from './client/api.mjs';
 import { CampusApp } from './client/CampusApp.jsx';
+import { getCampusUiRegistry } from './client/ext-ui.mjs';
 import { CampusCapIcon } from './client/icons.jsx';
 import {
   CalendarToolCard,
@@ -28,6 +29,9 @@ const TOOL_VIEW_COMPONENTS = [
   ['mcp__ustc_campus__school_exams', withToolCardBoundary(ScheduleToolCard)],
   ['mcp__ustc_campus__campus_shuttle', withToolCardBoundary(ShuttleToolCard)],
   ['mcp__ustc_campus__campus_agenda', withToolCardBoundary(PlannerToolCard)],
+  ['mcp__ustc_campus__bb_submit_assignment', withToolCardBoundary(ReceiptToolCard)],
+  ['mcp__ustc_campus__bb_request_submission', withToolCardBoundary(ReceiptToolCard)],
+  ['campus_submit_bb_assignment', withToolCardBoundary(ReceiptToolCard)],
   ['campus_submit_library_booking', withToolCardBoundary(ReceiptToolCard)],
   ['campus_submit_hs_library', withToolCardBoundary(ReceiptToolCard)],
   ['mcp__ustc_campus__youth_request_enroll', withToolCardBoundary(ReceiptToolCard)],
@@ -51,6 +55,10 @@ export function apply(ctx) {
     });
   }
   registerPanelSelector((panelId) => ctx.layout?.selectPanel?.(panelId));
+  const uiRegistry = getCampusUiRegistry();
+  if (typeof ctx.provide === 'function') {
+    try { ctx.provide('ustcCampusUI', uiRegistry); } catch { /* ignore if host restricts client provide */ }
+  }
 
   ctx.effect(() => {
     const openLocalLink = (event) => {

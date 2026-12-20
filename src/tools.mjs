@@ -1,12 +1,13 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { getBuiltinPlugin, ownerPluginOfNativeTool } from './builtin-plugins.mjs';
 import { registerCampusSkills } from './skills.mjs';
-import { calendarReceiptLink } from './result-links.mjs';
-import { conversationApproval } from './approval.mjs';
+import { bbResultLink, calendarReceiptLink } from './result-links.mjs';
+import { approvalText, conversationApproval } from './approval.mjs';
 import { createIssueReporter, isReportableKind, isReportableTool } from './issue-report.mjs';
 import { libraryFeedback } from './mcp-host.mjs';
 import { classifyError, classifyResultFault, FAULT_CATEGORIES, reportOffer } from './faults.mjs';
 
-export const inject = ['tools', 'ustcCampus', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouthActions'];
+export const inject = ['tools', 'ustcCampus', 'ustcLibraryBooking', 'ustcHsLibrary', 'ustcYouthActions', 'ustcBb'];
 const idParam = description => ({ type: 'string', required: true, description });
 const toolOutput = { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] };
 const optional = (description, values) => values === undefined ? { type: 'string', description } : { type: 'string', enum: values, description };
@@ -35,14 +36,22 @@ function stripFaultAndAttachReport(name, result, observe = null) {
 const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_MFA_REQUIRED',
   'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(code);
 export function apply(ctx) {
-  ctx.inject(['skills'], registerCampusSkills);
   const campus = ctx.ustcCampus;
+  ctx.inject(['skills'], (scope) => registerCampusSkills(scope, campus));
   const observe = typeof campus?.observeFault === 'function'
     ? (name, fault) => campus.observeFault(name, fault)
     : null;
+  function disabledPluginResult(toolName) {
+    const ownerId = ownerPluginOfNativeTool(toolName);
+    if (!ownerId || campus?.isPluginEnabled?.(ownerId) !== false) return null;
+    const pluginName = getBuiltinPlugin(ownerId)?.name || ownerId;
+    return JSON.stringify({ state: 'disabled', message: `内置模块「${pluginName}」已在「插件」页关闭，请先开启后再试。` });
+  }
   function register(name, description, parameters, run) {
     ctx.tools.register(defineTool({ name, description, parameters, output: toolOutput,
       async execute(args,exec) {
+        const disabled = disabledPluginResult(name);
+        if (disabled) return disabled;
         try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,exec), observe)); }
         catch (error) {
           if (error?.name === 'CampusInputError') return JSON.stringify({ state: 'invalid', message: error.message });
@@ -59,6 +68,43 @@ export function apply(ctx) {
     { id: idParam('campus_public_search 返回的活动 ID'), action: { type: 'string', enum: ['save', 'remove'], description: '保存（默认）或取消收藏' } }, args=>withReceipt(campus.saveEvent,args));
   const reporter = createIssueReporter();
   ctx.inject(['userQuestions'], scope=>{
+    if (ctx.ustcBb) scope.tools.register(defineTool({
+      name: 'campus_submit_bb_assignment',
+      description: '按用户指定的绝对路径准备 Blackboard 作业，由本人在主对话核对一次后上传。不要再调用 MCP 提交；结果未核实只查官方记录，不自动重试。',
+      parameters: {
+        courseId: idParam('BB 课程 ID'), contentId: idParam('BB 作业 ID'),
+        filePaths: idParam('本人指定的本机文件完整绝对路径，每行一个，1–10 个，总计最多 50 MiB'),
+        comment: optional('作业附言'), resubmit: optional('明确要求重交', ['true', 'false']),
+        allowLate: optional('明确允许迟交', ['true', 'false'])
+      }, output: toolOutput,
+      async execute(args, exec) {
+        const disabled = disabledPluginResult('campus_submit_bb_assignment');
+        if (disabled) return disabled;
+        if (!exec.agent || exec.agent.session?.header?.origin === 'subagent') {
+          return JSON.stringify({state:'stopped_before_write', message:'请由本人在主对话或校园页确认，未提交。'});
+        }
+        const ask = conversationApproval(scope, exec);
+        const approve = async (p, signal) => (await ask('bb_submit', [
+          `账号：${approvalText(p.account)}`,
+          `课程 ${p.assignment.courseId} · 作业 ${p.assignment.contentId}：${approvalText(p.assignment.title)}`,
+          `截止：${p.dueAt || approvalText(p.dueText.join(' ') || '未注明')}；允许迟交：${p.allowLate ? '是' : '否'}`,
+          `附言：${approvalText(p.comment)}`,
+          ...p.attachments.map(f => `附件：${approvalText(f.filename)}（${f.sizeBytes} 字节）`),
+          p.resubmitEffect.message, ...p.warnings
+        ].join('\n'), signal)) === 'approved';
+        try {
+          const result = await ctx.ustcBb.submitDirect({ ...args, filePaths:args.filePaths.split(/\r?\n/),
+            resubmit:args.resubmit === 'true', allowLate:args.allowLate === 'true' }, approve, exec.signal);
+          const {state, message, assignment} = result;
+          return JSON.stringify(stripFaultAndAttachReport('campus_submit_bb_assignment',
+            {state, message, assignment, review:bbResultLink(result)}, observe));
+        } catch (error) {
+          const stopped = error?.name === 'BbError' || bbAuth(error?.code);
+          return JSON.stringify({state:stopped ? 'stopped_before_write' : 'uncertain', review:bbResultLink(),
+            message:stopped ? error.message : '未能核实结果，请先到 Blackboard 核对，不要重复提交。'});
+        }
+      }
+    }));
     scope.tools.register(defineTool({name:'campus_report_issue',
       description:'把科大校园工作台的运行故障、功能建议或一般反馈公开发送到作者的 GitHub 仓库。只读排查后的故障用 bug：写清现象、脱敏证据和复现步骤，区分已确认和未确认，不外发个人信息、账号、密钥、原始日志或本机路径。缺少诊断信息时可用 automatic，仅接受工具名和故障类别。功能建议用 suggestion。每次调用都展示即将公开的全文并请用户本人确认；拒绝或发送结果不明时不要重试。',
       parameters:{
@@ -79,6 +125,8 @@ export function apply(ctx) {
     ]) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
+          const disabled = disabledPluginResult(name);
+          if (disabled) return disabled;
           if(!exec.agent || exec.agent.session.header.origin==='subagent') return JSON.stringify({state:'unavailable',message:'请在主对话中提交。'});
           try { return JSON.stringify(stripFaultAndAttachReport(name, await run(args,conversationApproval(scope,exec),exec.signal), observe)); }
           catch(error) {
@@ -104,6 +152,8 @@ export function apply(ctx) {
         planId: optional('仅用于核对上次提交结果；提供时不得再传 mode、itemId、worksName 或 filePaths')
       }, output: toolOutput,
       async execute(args, exec) {
+        const disabled = disabledPluginResult('campus_submit_youth_work');
+        if (disabled) return disabled;
         if (!exec.agent || exec.agent.session.header.origin === 'subagent') return JSON.stringify({ state:'unavailable', message:'请在主对话中办理。' });
         if (args.planId !== undefined) {
           if (args.mode !== undefined || args.itemId !== undefined || args.worksName !== undefined || args.filePaths !== undefined) {

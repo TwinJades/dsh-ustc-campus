@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { CAMPUS_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl, shClock, shIsoDate } from './api.mjs';
+import { CAMPUS_REPOSITORY_URL, MARKET_REPOSITORY_URL, campusApi, faultOf, safeExternalUrl, shClock, shIsoDate } from './api.mjs';
 import { CopyIcon, GitHubIcon, InfoIcon, QQIcon, RefreshIcon } from './icons.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
 import { MdBadge, MdButton, MdDialog, MdIconButton, MdStatusBanner, SafeLink } from './ui.jsx';
@@ -345,6 +345,13 @@ export function PluginInfoDrawer({ onShowSnackbar, onReportFault, tourStep, tour
               </SafeLink>
             ) : null}
           </div>
+        </div>
+
+        <div className="uc-account-row uc-account-row--spread" style={{ fontSize: 'var(--md-sys-typescale-body-small-size)' }}>
+          <span className="uc-muted">扩展生态与社区插件</span>
+          <SafeLink href={MARKET_REPOSITORY_URL} className="uc-link">
+            插件市场仓库
+          </SafeLink>
         </div>
 
         {info && info.selfUpdate !== false ? (

@@ -14,15 +14,21 @@ export function createAccountLifecycle({ clearDrafts, clearPersonalData }) {
 
   async function read(operation, message = '学校账号已切换，请重新查询。') {
     const started = epoch;
-    const result = await operation();
+    let result;
+    try {
+      result = await operation(controller.signal);
+    } catch (error) {
+      if (started !== epoch) throw new CampusInputError(message);
+      throw error;
+    }
     if (started !== epoch) throw new CampusInputError(message);
     return result;
   }
 
   async function refreshOnVerified(operation, refresh) {
     const started = epoch;
-    const result = await operation;
-    if (started === epoch && result.state === 'verified') refresh(result);
+    const result = await (typeof operation === 'function' ? operation(controller.signal) : operation);
+    if (started === epoch && result?.state === 'verified') refresh(result);
     return result;
   }
 

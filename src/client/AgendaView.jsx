@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef,
 import {
   assignCourseSlot,
   courseIdentity,
+  DEFAULT_START,
+  DEFAULT_END,
   layoutWeek
 } from '../week-layout.mjs';
 import {
@@ -135,10 +137,20 @@ function compareArchiveRows(a, b) {
     || String(a.item.id ?? '').localeCompare(String(b.item.id ?? ''));
 }
 
-function pinnedBlocks(day, pin) {
+function pinSide(block, view) {
+  if (block.point === undefined) {
+    if (block.pin === 'early' && block.through <= view.top) return 'early';
+    if (block.pin === 'late' && block.from >= view.bottom) return 'late';
+    return;
+  }
+  if (block.from < view.top) return 'early';
+  if (block.visualEnd > view.bottom) return 'late';
+}
+
+function pinnedBlocks(day, pin, view) {
   const blocks = [];
   for (const block of day.timed) {
-    if (block.pin !== pin) continue;
+    if (pinSide(block, view) !== pin) continue;
     if (block.members) {
       for (const member of block.members) blocks.push({ ...member, pin });
     } else {
@@ -148,16 +160,6 @@ function pinnedBlocks(day, pin) {
   return blocks;
 }
 
-// A one-line marker is only needed while its real block is outside the visible
-// part of the column. Reaching that edge reveals the full item and drops the
-// marker, so the pinned row never duplicates what is already on screen.
-function pinVisible(block, pin, view) {
-  if (view.top === null || view.bottom === null) return false;
-  if (block.point !== undefined) {
-    return pin === 'early' ? block.point < view.top : block.point > view.bottom;
-  }
-  return pin === 'early' ? block.through <= view.top : block.from >= view.bottom;
-}
 
 const SIDE_CARDS = [
   { label: '待办', icon: TaskCheckIcon, kind: 'task' },
@@ -187,7 +189,7 @@ export function AgendaView({
   const [sideCard, setSideCard] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [calendarSize, setCalendarSize] = useState({ height: 0, head: 0 });
-  const [pinView, setPinView] = useState({ top: null, bottom: null });
+  const [pinView, setPinView] = useState({ top: DEFAULT_START, bottom: DEFAULT_END });
   const [demoBusy, setDemoBusy] = useState(false);
 
   // Dialog states
@@ -721,7 +723,8 @@ export function AgendaView({
 
   const { start, end, defaultStart, defaultEnd } = weekLayout;
   const viewHeight = calendarSize.height - calendarSize.head;
-  const scale = viewHeight > 0 ? viewHeight / (defaultEnd - defaultStart) : 1;
+  // Keep the 24-minute hit area readable even in a short split pane.
+  const scale = Math.max(1, viewHeight / (defaultEnd - defaultStart));
   const timelineHeight = (end - start) * scale;
   const readyWeek = agenda?.from === utcDateIso(week) && agenda?.through === utcDateIso(week + 6 * DAY_MS);
   const hourTicks = useMemo(() => {
@@ -744,7 +747,10 @@ export function AgendaView({
     return () => observer.disconnect();
   }, []);
 
-  useLayoutEffect(() => { calendarPosition.current = null; }, [week, accountVersion]);
+  useLayoutEffect(() => {
+    calendarPosition.current = null;
+    setPinView({ top: DEFAULT_START, bottom: DEFAULT_END });
+  }, [week, accountVersion]);
 
   useLayoutEffect(() => {
     const shell = calendarRef.current;
@@ -757,7 +763,7 @@ export function AgendaView({
       const raw = start + shell.scrollTop / scale;
       // Chromium rounds scroll offsets to device pixels. Snap only the subpixel error at the default window.
       const top = Math.abs(raw - defaultStart) * scale < 0.75 ? defaultStart : raw;
-      const bottom = top + defaultEnd - defaultStart;
+      const bottom = top + viewHeight / scale;
       calendarPosition.current = { week, accountVersion, top };
       setPinView(previous => previous.top === top && previous.bottom === bottom ? previous : { top, bottom });
     };
@@ -777,6 +783,11 @@ export function AgendaView({
   const position = minute => (minute - start) * scale;
   const clockLabel = minute => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
 
+  const weekCount = useMemo(() => {
+    let count = entries?.length ?? 0;
+    for (const item of openAssignments) if (item.date >= agenda.from && item.date <= agenda.through) count++;
+    return count;
+  }, [entries, openAssignments, agenda?.from, agenda?.through]);
   const currentCard = SIDE_CARDS[sideCard];
   const SideIcon = currentCard.icon;
   const sideCounts = [openTodoRows.length, archiveRows.length, openNotes.length];
@@ -924,7 +935,7 @@ export function AgendaView({
         <div className="uc-chip-row">
           <MdBadge tone="primary">
             <span className="uc-tabular">
-              {agenda ? `${agenda.from} 至 ${agenda.through} · ${entries?.length ?? 0} 项` : '正在加载日程…'}
+              {agenda ? `${agenda.from} 至 ${agenda.through} · ${weekCount} 项` : '正在加载日程…'}
             </span>
           </MdBadge>
           {agenda?.freshness && agenda.accountState === 'connected' && (
@@ -932,7 +943,7 @@ export function AgendaView({
               <summary>同步时间</summary>
               {Object.entries({school:'课表',exams:'考试',youth:'二课',assignments:'BB 作业',west:'西区图书馆',hs:'高新图书馆'}).map(([key,label]) => {
                 const source = agenda.freshness[key];
-                if (!source) return null;
+                if (!source || source.disabled) return null;
                 return <div key={key}>{label}：{source.at ? shIsoDate(source.at) + ' ' + shClock(source.at) : '尚未完整同步'}{source.at && source.stale ? '（旧缓存）' : ''}</div>;
               })}
             </details>
@@ -1024,8 +1035,8 @@ export function AgendaView({
               {weekLayout.days.map((day) => {
                 const isToday = day.date === todayIso;
                 const showNowLine = isToday && nowMinutes >= weekLayout.start && nowMinutes <= weekLayout.end;
-                const earlyPins = pinnedBlocks(day, 'early').filter((block) => pinVisible(block, 'early', pinView));
-                const latePins = pinnedBlocks(day, 'late').filter((block) => pinVisible(block, 'late', pinView));
+                const earlyPins = pinnedBlocks(day, 'early', pinView);
+                const latePins = pinnedBlocks(day, 'late', pinView);
                 return (
                   <div
                     key={`track-${day.date}`}
@@ -1059,7 +1070,7 @@ export function AgendaView({
                     ) : null}
 
                     {day.timed.map((block) => {
-                      if (block.pin && pinVisible(block, block.pin, pinView)) return null;
+                      if (pinSide(block, pinView)) return null;
                       const geometry = {
                         top: position(block.from),
                         insetInlineStart: `${(block.lane / block.lanes) * 100}%`,

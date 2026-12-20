@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { createAutomaticFeedback } from './automatic-feedback.mjs';
 import { observeDesktop } from './desktop-feedback.mjs';
 import { openOnboarding } from './onboarding.mjs';
@@ -26,7 +27,13 @@ import { createExams, ExamsError } from './exams.mjs';
 import { createCampusTransit } from './campus-transit.mjs';
 import { createTrainingPlan } from './training-plan.mjs';
 import { createPlanner } from './planning.mjs';
-import { createNotifAi } from './notifai.mjs';
+import { CAMPUS_API_VERSION, createExtensionRuntime } from './ext-runtime.mjs';
+import { createExtensionHost } from './ext-host.mjs';
+import { createSchoolRequest } from './school-request.mjs';
+import { createPluginMarket } from './plugin-market.mjs';
+import { createPluginInstaller } from './plugin-installer.mjs';
+import { createPluginState } from './plugin-state.mjs';
+import { getBuiltinPlugin, ownerPluginOfHostOp } from './builtin-plugins.mjs';
 import { createUpdater, readPackageInfo } from './updater.mjs';
 import { CampusInputError, classifyError, makeFault } from './faults.mjs';
 
@@ -96,39 +103,65 @@ export function apply(ctx, config) {
       finally {
         profile.clear();
         personal.invalidate();
+        extHost._notifyInvalidated();
       }
     }
   });
   const { read: readForAccount, refreshOnVerified } = account;
   const school = createSchool({ dir, observeCheck, vault: createSchoolVault(dir),
-    invalidateAccountData: account.invalidate, onAccountVerified: setAccountOwner });
+    invalidateAccountData: account.invalidate,
+    onAccountVerified: (ownerKey) => {
+      setAccountOwner(ownerKey);
+      if (ownerKey) extHost._notifyVerified();
+    } });
   // Session counters are local to this Host. Never expose the school owner key.
   const desktopStatus = status => ({ ...status, accountEpoch: account.currentEpoch(), sessionVersion: school.sessionVersion() });
   setAccountOwner(school.feedAccountKey());
+  const schoolRequest = createSchoolRequest({ withSchoolRequest: school.withSchoolRequest });
+  const pluginState = createPluginState({ dir });
   const bb = createBb({ withSchoolContext: school.withSchoolRequest, withSchoolPage: school.withSchoolPage });
-  const bbActions=createBbActions({bb});
+  const bbActions = createBbActions({ bb, dataDir: dir, owner: () => pluginState.isBuiltinEnabled('blackboard') ? school.feedAccountKey() : null,
+    accountLabel: () => `学校账号（本机标识 ${createHash('sha256').update(school.feedAccountKey()).digest('hex').slice(0, 8)}）` });
   const youth = createYouth({withSchoolContext:school.withSchoolRequest});
   const youthWorks = createYouthWorks({ withSchoolContext: school.withSchoolRequest });
   const youthActions = createYouthActions({withSchoolContext:school.withSchoolRequest});
   const libraryBooking = createLibraryBooking({withSchoolContext:school.withSchoolPage,dataDir:dir});
   const hsLibrary = createHsLibrary({withSchoolContext:school.withSchoolRequest});
+  const extRuntime = createExtensionRuntime();
+  let extHost;
   const personal = createAccountData({ dir, observeCheck, school, youth, bb, libraryBooking, hsLibrary,
     currentEpoch: account.currentEpoch,
+    isPluginEnabled: pluginState.isBuiltinEnabled,
+    externalAgendaSources: () => extHost?.agendaSources.list() ?? [],
     onYouthRegistrations: campus.syncYouthRegistrationSnapshot,
     createExams: cache => createExams({ observeCheck, currentEpoch: account.currentEpoch, withSchoolContext: school.withSchoolRequest, cache }) });
   const { exams } = personal;
-  const notifai = createNotifAi({ dir, recommender: campus.recommender,
-    recommendationContext: () => campus.recommendationContext(personal.courseTitles(), reconcileIdentity()),
-    localRevision: campus.localRevision,
-    mutateItem: campus.mutateItem,
-    findTodo: id => campus.findItems({ id }).items.find(item => item.kind === 'task')
+  const pluginMarket = createPluginMarket({ dir, listConnectedPlugins: () => extRuntime.listPlugins() });
+  const pluginInstaller = createPluginInstaller({
+    ctx,
+    dir,
+    pluginMarket,
+    pluginState,
+    listConnectedPlugins: () => extRuntime.listPlugins(),
+    enabled: config?.selfUpdate !== false
   });
-  const updater = config?.selfUpdate === false ? null : createUpdater({ ctx, dir, beforeReplace: () => school.prepareReplacement() });
+  const updater = config?.selfUpdate === false ? null : createUpdater({
+    ctx,
+    dir,
+    beforeReplace: () => {
+      extHost?._notifyBeforeReplace();
+      return school.prepareReplacement();
+    }
+  });
   const localOps = new Map([
     ['onboarding-get', onboarding.get], ['onboarding-set', onboarding.set],
     ['feedback-preferences', feedback.preferences], ['feedback-set', feedback.setPreference],
-    ['notifai-list', notifai.list], ['notifai-sync', notifai.sync], ['notifai-detail', notifai.detail],
-    ['notifai-bookmark', notifai.bookmark], ['notifai-to-todo', notifai.toTodo], ['notifai-feedback', notifai.feedback],
+    ['ext-plugins', () => ({ apiVersion: CAMPUS_API_VERSION, plugins: extRuntime.listPlugins() })],
+    ['plugin-state', () => pluginState.snapshot()],
+    ['plugin-toggle', (data) => pluginInstaller.toggle(data)],
+    ['plugin-market', async (data) => pluginInstaller.enrichMarket(await pluginMarket.load({ force: data?.force === true }))],
+    ['plugin-install', (data) => pluginInstaller.install(data)],
+    ['plugin-remove', (data) => pluginInstaller.remove(data)],
     ['plugin-info', updater?.desktopInfo ?? (() => ({ ...readPackageInfo(), selfUpdate: false }))]
   ]);
   if (updater) {
@@ -159,8 +192,28 @@ export function apply(ctx, config) {
   const transit = createCampusTransit({ dir });
   const booking = createLibraryApprovals({ libraryBooking, account,
     refresh: date => personal.refreshReservations('west', date) });
-  const profile = createFeedProfile({ campus, school, personal, transit, trainingPlan, account, sourceLabels: notifai.sourceLabels });
+  const profile = createFeedProfile({
+    campus, school, personal, transit, trainingPlan, account,
+    sourceLabels: () => extHost?.profile.allSourceLabels() ?? {},
+    externalFeedSources: () => extHost?.feedSources.list() ?? []
+  });
   const { reconcileIdentity, refreshIdentity, readFeedProfile, recordFeedFeedback, queryFeed, refreshFeed } = profile;
+  extHost = createExtensionHost({
+    runtime: extRuntime,
+    campus,
+    profile,
+    personal,
+    school,
+    account,
+    grades,
+    exams,
+    trainingPlan,
+    youth,
+    bb,
+    transit,
+    schoolRequest,
+    isExternalEnabled: pluginState.isExternalEnabled
+  });
 
   function verifiedYouth(result) {
     const accountKey = school.feedAccountKey();
@@ -208,9 +261,18 @@ export function apply(ctx, config) {
     return !school.ownsCachedData() && school.status().state === 'signed_out';
   }
 
+  function assertBuiltinOpEnabled(op) {
+    const ownerId = ownerPluginOfHostOp(op);
+    if (ownerId && !pluginState.isBuiltinEnabled(ownerId)) {
+      const name = getBuiltinPlugin(ownerId)?.name || ownerId;
+      throw new CampusInputError(`内置模块「${name}」已在「插件」页关闭，请先开启后再试。`);
+    }
+  }
+
   async function dispatchOwner(op,data) {
     const localOp = localOps.get(op);
     if (localOp) return localOp(data);
+    assertBuiltinOpEnabled(op);
     if(op==='agenda-local') return campus.agenda({ ...data, includeDemo: false });
     if(op==='demo-agenda') {
       if (!canUseDemo()) throw new CampusInputError('示例日程只在未登录学校账号时使用。');
@@ -268,7 +330,8 @@ export function apply(ctx, config) {
     }
     if (op === 'bb-login') return desktopStatus(await school.openBlackboardLogin());
     if(op==='school-credentials-save') return school.saveCredentials(data);
-    if(op==='bb-requests') return bbActions.list();
+    if (op === 'bb-requests') return bbActions.list().filter(row => row.id === data.id);
+    if (op === 'bb-decide') return submitBb(signal => bbActions.decide(data, signal));
     if (op === 'grade-terms') return readForAccount(() => grades.terms({ force: data.force === true }));
     if (op === 'grade-read') return readForAccount(() => grades.read(data));
     if(op==='plan-read') {
@@ -331,16 +394,20 @@ export function apply(ctx, config) {
     agenda: data => campus.agenda({ ...data, includeDemo: data?.includeDemo === true && canUseDemo() }),
     queryFeed,
     feedProfile: readFeedProfile,
-    refresh: refreshFeed
+    refresh: refreshFeed,
+    isPluginEnabled: pluginState.isBuiltinEnabled,
+    pluginState: pluginState.snapshot,
+    onPluginStateChange: pluginState.onChange
   });
-  ctx.provide('ustcNotifAi', { list: notifai.list, sync: notifai.sync, status: notifai.status, detail: notifai.detail, cachedDetail: notifai.cachedDetail });
+  ctx.provide('ustcCampusExt', extHost);
   const { withSchoolPage, withSchoolRequest, ...publicSchool } = school;
   ctx.provide('ustcSchool', { ...publicSchool, async agenda(data) {
     campus.validateAgendaRange(data?.from, data?.through);
     return personal.timetableFor(data);
   } });
   ctx.provide('ustcBb', {listCourses:bb.listCourses,listAssignments:bb.listAssignments,inspectAssignment:bb.inspectAssignment,request:bbActions.request,
-    submitDirect:data=>submitBb(signal=>bbActions.submitDirect(data,signal))});
+    submitDirect: (data, approve, callerSignal) => submitBb(signal => bbActions.submitDirect(data,
+      callerSignal ? AbortSignal.any([signal, callerSignal]) : signal, approve)) });
   ctx.provide('ustcGrades', grades);
   ctx.provide('ustcLibrarySpaces', librarySpaces);
   ctx.provide('ustcLibraryBooking', { prepare: booking.prepare, status: booking.status,
@@ -369,9 +436,9 @@ export function apply(ctx, config) {
   ctx.provide('ustcExams', exams);
   ctx.provide('ustcTransit', transit);
   ctx.effect(() => async () => {
+    extHost.close();
     account.close();
     const feedbackClosed = feedback.close();
-    notifai.close();
     personal.close();
     campus.close();
     await Promise.all([school.close(), feedbackClosed]);
@@ -391,6 +458,7 @@ export function apply(ctx, config) {
           const data=await readMaterials(request,type);
           if (epoch !== account.currentEpoch()) throw new CampusInputError('学校账号已切换，未提交。');
           operation = data.work ? 'youth-work-submit' : 'bb-upload';
+          assertBuiltinOpEnabled(operation);
           const value = data.work
             ? workResult(await readForAccount(() => youthWorks.submit(data, account.signal)))
             : await submitBb(signal=>bbActions.upload(data,signal));

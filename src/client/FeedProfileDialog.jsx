@@ -197,7 +197,7 @@ export function FeedProfileDialog({
       )}
     >
       <p className="uc-muted" style={{ margin: 0 }}>
-        所有校园身份与推荐特征均保存在本机，用于为你排序校园资讯与 NotifAI 通知，绝不外发。
+        所有校园身份与推荐特征均保存在本机，用于为你排序校园资讯与已接入的校园扩展内容，绝不外发。
       </p>
 
       {errorMsg ? <MdStatusBanner tone="error">{errorMsg}</MdStatusBanner> : null}

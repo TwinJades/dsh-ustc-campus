@@ -1,4 +1,5 @@
 const questions = {
+  bb_submit: '确认上传这些附件并向 Blackboard 提交作业？',
   library: '提交这笔西区图书馆预约？',
   hs_library_book: '提交这笔高新园区图书馆预约？',
   hs_library_cancel: '取消这笔高新园区图书馆预约？',

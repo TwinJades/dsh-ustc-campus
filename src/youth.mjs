@@ -30,7 +30,7 @@
  */
 
 import { createCipheriv } from 'node:crypto';
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 import { shanghaiEpoch } from './public-fetch.mjs';
 import { mapLimited } from './concurrency.mjs';
 import { makeFault, timedOut } from './faults.mjs';

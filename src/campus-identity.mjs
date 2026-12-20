@@ -5,7 +5,7 @@
  * returns only whitelisted, normalized fields. Names, student numbers, phone
  * numbers, addresses and identifiers never survive a call into this module.
  */
-import { load } from 'cheerio';
+import { load } from './html.mjs';
 
 export const IDENTITY_FIELDS = Object.freeze(['college', 'major', 'gradeYear', 'degreeLevel', 'hasMinor', 'eamsCampus']);
 export const CAMPUS_ZONES = Object.freeze(['main', 'gaoxin']);

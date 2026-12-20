@@ -427,6 +427,21 @@ test('an external upgrade supersedes a persisted hot update or restart reminder'
   }
 });
 
+test('a clean restart clears a stale update_unrecovered false alarm from disk', t => {
+  const { dir } = setup(t);
+  mkdirSync(join(dir, 'updates'), { recursive: true });
+  writeFileSync(join(dir, 'updates', 'last-update.json'), JSON.stringify({
+    state: 'fallback_manual',
+    fromVersion: '1.0.0-beta.2',
+    toVersion: '1.0.0-beta.3',
+    fault: { category: 'update', code: 'update_unrecovered', reportable: true },
+    message: '插件当前不可用'
+  }));
+  const updater = createUpdater({ dir, manifest: { ...manifest, version: '1.0.0-beta.2' } });
+  assert.equal(updater.info().updateJob, null);
+  assert.equal(existsSync(join(dir, 'updates', 'last-update.json')), false);
+});
+
 test('HMR survives self-unload, exposes replacing on disk, and the new instance settles it', async t => {
   let newInstance;
   let dir;

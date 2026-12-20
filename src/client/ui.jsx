@@ -99,6 +99,34 @@ export function MdBadge({ tone = 'neutral', children, className = '' }) {
   );
 }
 
+export function MdSwitch({
+  checked = false,
+  disabled = false,
+  label,
+  onChange,
+  className = '',
+  ...props
+}) {
+  return (
+    <label className={`uc-switch ${disabled ? 'uc-switch--disabled' : ''} ${className}`.trim()}>
+      <input
+        type="checkbox"
+        role="switch"
+        {...({ switch: '' })}
+        className="uc-switch-input"
+        checked={Boolean(checked)}
+        disabled={Boolean(disabled)}
+        aria-label={label}
+        onChange={(e) => onChange?.(e.target.checked, e)}
+        {...props}
+      />
+      <span className="uc-switch-track" aria-hidden="true">
+        <span className="uc-switch-thumb" />
+      </span>
+    </label>
+  );
+}
+
 export function MdStatusBanner({ tone = 'info', icon = null, action = null, children }) {
   return (
     <div className={`uc-banner uc-banner--${tone}`} role={tone === 'error' ? 'alert' : 'status'}>

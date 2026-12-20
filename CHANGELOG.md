@@ -6,6 +6,52 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.0 — 2026-12-21
+
+- Blackboard 作业上传前由本人核对一次。提交后核对官方记录，结果不明时重复请求只复查，不重发。
+- 周历在较矮窗口也能看到作业截止时间，滚动时保留屏幕外的截止提醒。
+- 也西书架与评课社区可分别开关；升级会保留原来同时关闭的选择。
+- 综合日程分别标明各来源时效；切换学校账号后旧请求与确认失效。
+
+## v1.0.0-beta.6 — 2026-12-19
+
+- **开放插件受控校方请求能力（Campus Plugin API 1.1）**：新增 [school-request.mjs](src/school-request.mjs)，插件清单声明 `school-authenticated-request` 后可在 setup 拿到 `schoolRequest.request(...)`，由宿主内部复用学校会话访问 HTTPS `*.ustc.edu.cn`，返回受限的 `{ ok, status, location, contentType, body, error }`；仍然不暴露 `school.mjs`、Cookie、凭据、MFA、`withSchoolRequest` 或 `withSchoolPage`，也不允许插件篡改登录流程。
+- **请求边界与脱敏**：仅允许 GET/HEAD/POST/PUT/PATCH/DELETE、仅允许表单或 JSON 请求体、默认不自动跟随重定向、限制请求/响应大小与超时，响应不返回 Set-Cookie 或原始响应头；外部插件旧 API `^1` 保持兼容。
+
+## v1.0.0-beta.5 — 2026-12-18
+
+- **9 个内置模块真正插件化，支持开关滑条按需启停**：
+  - 新增统一内置插件声明表 [builtin-plugins.mjs](src/builtin-plugins.mjs) 与原子持久化存储 [plugin-state.mjs](src/plugin-state.mjs)（`ustc-campus/plugin-state.json`），将原有 8 个内置模块与新拆出的第 9 个内置模块 **`campus-guides`（校园办事指南与网站导航）** 全部纳入独立声明、边界校验与开关管控。
+  - 校务页原 10 个硬编码「常用网站直达」入口按归属拆绑：教务课表归属 `academics`、Blackboard 归属 `blackboard`、青春科大归属 `youth`、西区/高新图书馆归属 `library`、评课社区/也西书架归属 `materials-reviews`；其余「我的科大」「学工系统」「教务指南」与 `ustc-guidelines`、`ustc-sites` 对话技能一并收归 `campus-guides`。
+- **内置模块与外部扩展双向开关（全链路真隔离）**：
+  - 在「插件」页中为**所有 9 个内置模块**及**所有已安装/已接入的外部扩展插件**均新增 MD3 滑动开关（[`MdSwitch`](src/client/ui.jsx) 基于原生 `<input type="checkbox" role="switch" switch>` 构建）；关闭后页面卡片进入停用状态并收起「打开页面」按钮。
+  - 关闭任意模块后立即全链路生效：`CampusApp` 与 `ServicesView` 实时隐藏其对应导航页签、班车/成绩考试/学业卡片及归属直达网址（`plugins` 导航页永久保留，防止误关后无法恢复）；`account-data.mjs` 跳过其后台校务请求且不产生误报；`host.mjs`、`mcp-host.mjs`、`mcp.mjs`、`tools.mjs`、`skills.mjs` 同步拦截对应后端操作、对话工具与指南技能；`ext-host.mjs` 同步停用外部扩展注入的日程/资讯数据源。
+  - 外部扩展自动探测宿主 `pluginManager` 开关接口（`setBundleEnabled` / `enableBundle`+`disableBundle`），在原版 DSH 暂未开放该接口时平滑切换为工作台内软开关并明确提示。
+
+## v1.0.0-beta.4 — 2026-12-18
+
+- **修复热更新（HMR）触发 `css-what` `AttributeAction.Element` 导入崩溃（#11）**：新增懒加载 HTML 解析门面 [html.mjs](src/html.mjs)，移除 10 个核心模块顶层对 `cheerio` 的静态导入；并在检测到 DSH HMR 清理 CJS 缓存导致的局部循环依赖错误时自动清理并重加载本地解析缓存。
+- **修复重启后仍残留“插件当前不可用”假警报（#11）**：`updater.mjs` 在全新进程/实例启动正常时，会自动清理磁盘上遗留的 `update_unrecovered` 故障记录，不再误报。
+- **插件市场供应链防篡改校验与紧急下架**：
+  - `verified/` 已审核插件支持（并在市场中强制）通过 `version` + `tgzUrl` + `sha256` 锁定已审计安装包；安装器只拉取钉死地址并核对文件 SHA-256，校验不通过立即中止安装且不提供手动兜底，防止过审后上游悄悄替换包内容。
+  - 接入插件市场 `blocked` 黑名单机制：被市场紧急下架的插件会从列表过滤、禁止新安装，并对已安装用户展示红色安全警示、提示立即卸载。
+
+## v1.0.0-beta.3 — 2026-12-18
+
+- **修复插件一键安装误退回源码及 `allowBuilds` 报错**：当 `api.github.com` 遇到匿名限流或超时失败时，`downloadVerifiedReleaseTgz` 新增基于 `releases.atom` 的免限流回退解析，在仓库已转让或 API 受限的情况下依然能精准命中并校验 Release `.tgz` 安装包；若某插件确未提供 Release `.tgz` 且触发 pnpm 的 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`，弹窗直接给出清晰的中文说明并引导复制仓库地址安装。
+- **插件重复来源全链路去重**：服务端市场严格按 `verified > community > discovered` 对插件 `id` 与 `repo` 双键去重（避免仓库更名/转让后同时在「GitHub 发现」重复出现，也清理重复的 `tagged.json` 项）；前端「全部」视图中已安装的插件只保留在顶部「已安装的扩展插件」分组，不再在下方市场列表中重复渲染。
+
+## v1.0.0-beta.2 — 2026-12-17
+
+- **「插件」页直接一键安装与安全卸载**：通过 DSH 宿主 `pluginManager` 服务，支持在工作台「插件」页识别当前 DSH 配置已安装的校园扩展插件，并提供带明确二次确认（未审核社区插件附带风险提示）的**一键安装**与**安全卸载**能力，以及需要重启时的顶栏提醒。
+- **安装校验与自动降级**：安装前优先从目标插件 GitHub Releases 拉取 `.tgz` 并执行 tar 结构、`package.json` 标识与 `dsh.bundle` 校验，无 Release 资产时自动回退到 `github:owner/repo`；卸载严格限定校园扩展白名单，绝不误删宿主组件或其他无关插件。当集成宿主未开放 `pluginManager` 时，自动优雅降级为复制仓库安装地址与 AI 安装指令。
+
+## v1.0.0-beta.1 — 2026-12-17
+
+- **开放插件化架构（Campus Plugin API v1）**：参考 Magpie 扩展机制重构内核，暴露后端 `ustcCampusExt` 与前端 `ustcCampusUI` 扩展接口，支持第三方 DSH 插件注册独立工作台页签、校务页功能卡片、常用网站入口、应用内深链、完整本地推荐画像读写、本地日程读写、外部日程/待办数据源、自定义资讯源与账号非敏感生命周期事件，并自带 `onDispose` 逆序清理与 `PluginErrorBoundary` 崩溃隔离；`school.mjs` 统一身份认证、凭据库与浏览器页面保持核心黑盒，不向外部开放。
+- **新增「插件」工作台页面**：内置与「日程 / 资讯 / 校务」平级的「插件」页，展示已接入外部插件、内置模块、社区插件市场（`dsh-ustc-campus-plugins`，区分作者已审核与社区自荐·未审核）及 GitHub Topic 发现（`dsh-ustc-campus-plugin`）。
+- **NotifAI 拆分为独立插件 `dsh-ustc-notifai`**：原内置 NotifAI 全校公开通知功能与独立 MCP 工具（`notifai_search` / `notifai_detail`）已完整剥离至独立插件仓库 [`dsh-ustc-notifai`](https://github.com/TwinJades/dsh-ustc-notifai)。从 `0.6.x` 升级后安装 `dsh-ustc-notifai` 时，会自动无损迁移旧目录中的 `notifai.sqlite` 缓存、收藏与待办关联；升级前排好的页签顺序也会继续保留。
+
 ## v0.6.3 — 2026-12-16
 
 - 修复青春科大为附件名追加序号后，已提交作品仍提示无法核实的问题。核对时仍要求活动、作品名、附件数量和上传地址一致。

@@ -24,7 +24,7 @@ const REPORTABLE_TOOLS = new Set([
   'youth_list_activities', 'youth_activity_detail', 'youth_credits_attendance', 'youth_request_enroll', 'youth_request_cancel', 'youth_action_status',
   'bb_list_courses', 'bb_list_assignments', 'bb_inspect_assignment', 'bb_submit_assignment', 'bb_request_submission',
   'campus_feed_feedback', 'campus_tune_feed_topic', 'campus_custom_feeds', 'campus_save_event',
-  'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action',
+  'campus_submit_library_booking', 'campus_submit_hs_library', 'campus_submit_youth_action', 'campus_submit_bb_assignment',
   ...DESKTOP_FAULT_TOOLS
 ]);
 const KINDS = Object.freeze({
