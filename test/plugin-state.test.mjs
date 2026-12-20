@@ -12,8 +12,7 @@ import {
   isBuiltinPluginId,
   ownerPluginOfHostOp,
   ownerPluginOfMcpOp,
-  ownerPluginOfNativeTool,
-  ownerPluginOfSkill
+  ownerPluginOfNativeTool
 } from '../src/builtin-plugins.mjs';
 import { createPluginState } from '../src/plugin-state.mjs';
 import { createExtensionHost } from '../src/ext-host.mjs';
@@ -22,9 +21,9 @@ import { createHostHandlers } from '../src/mcp-host.mjs';
 import { registerCampusSkills } from '../src/skills.mjs';
 import { CampusInputError } from '../src/faults.mjs';
 
-test('BUILTIN_PLUGINS declares all 10 plugins and partitions quick-link ownership', () => {
-  assert.equal(BUILTIN_PLUGINS.length, 10);
-  assert.ok(isBuiltinPluginId('campus-guides'));
+test('BUILTIN_PLUGINS leaves guides to the external plugin and partitions quick-link ownership', () => {
+  assert.equal(BUILTIN_PLUGINS.length, 9);
+  assert.equal(isBuiltinPluginId('campus-guides'), false);
   assert.deepEqual(BUILTIN_PLUGIN_IDS, [
     'agenda',
     'feed',
@@ -34,41 +33,34 @@ test('BUILTIN_PLUGINS declares all 10 plugins and partitions quick-link ownershi
     'library',
     'transit',
     'materials',
-    'reviews',
-    'campus-guides'
+    'reviews'
   ]);
 
   const allLinks = builtinQuickLinksFor([]);
-  assert.equal(allLinks.length, 10);
+  assert.equal(allLinks.length, 7);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'academics').map(l => l.id), ['jw']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'blackboard').map(l => l.id), ['bb']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'youth').map(l => l.id), ['youth']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'library').map(l => l.id), ['west-lib', 'hs-lib']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'materials').map(l => l.id), ['materials']);
   assert.deepEqual(allLinks.filter(l => l.pluginId === 'reviews').map(l => l.id), ['icourse']);
-  assert.deepEqual(allLinks.filter(l => l.pluginId === 'campus-guides').map(l => l.id), ['wdkd', 'xg', 'teach']);
+  assert.equal(allLinks.some(l => ['wdkd','xg','teach'].includes(l.id)), false);
 
   const withoutMaterials = builtinQuickLinksFor(new Set(['materials']));
-  assert.equal(withoutMaterials.length, 9);
+  assert.equal(withoutMaterials.length, 6);
   assert.equal(withoutMaterials.some(l => l.id === 'materials'), false);
   assert.ok(withoutMaterials.some(l => l.id === 'icourse'));
   const withoutReviews = builtinQuickLinksFor(new Set(['reviews']));
-  assert.equal(withoutReviews.length, 9);
+  assert.equal(withoutReviews.length, 6);
   assert.equal(withoutReviews.some(l => l.id === 'icourse'), false);
   assert.ok(withoutReviews.some(l => l.id === 'materials'));
 
-  const withoutGuides = builtinQuickLinksFor(new Set(['campus-guides']));
-  assert.equal(withoutGuides.length, 7);
-  assert.ok(!withoutGuides.some(l => l.pluginId === 'campus-guides'));
 
   assert.equal(ownerPluginOfHostOp('campus-shuttle'), 'transit');
   assert.equal(ownerPluginOfHostOp('school-status'), null);
   assert.equal(ownerPluginOfMcpOp('hs-library-availability'), 'library');
   assert.equal(ownerPluginOfMcpOp('course_reviews'), 'reviews');
   assert.equal(ownerPluginOfNativeTool('campus_submit_youth_work'), 'youth');
-  assert.equal(ownerPluginOfSkill('ustc-guidelines'), 'campus-guides');
-  assert.equal(ownerPluginOfSkill('ustc-sites'), 'campus-guides');
-  assert.equal(ownerPluginOfSkill('ustc-campus-help'), null);
 });
 
 test('createPluginState persists toggles atomically, validates ids, and clears on uninstall', (t) => {
@@ -104,6 +96,15 @@ test('createPluginState persists toggles atomically, validates ids, and clears o
   });
 
   unsub();
+});
+
+test('disabled guides stay disabled as an external plugin across restarts', t => {
+  const dir = mkdtempSync(join(tmpdir(),'guide-migration-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(join(dir,'plugin-state.json'),JSON.stringify({disabledBuiltins:['campus-guides','reviews'],disabledExternals:['other']}));
+  for (let i=0; i<2; i++) assert.deepEqual(createPluginState({dir}).snapshot(), {
+    disabledBuiltins:['reviews'],disabledExternals:['dsh-ustc-campus-guides','other']
+  });
 });
 
 test('legacy materials-reviews state expands to materials and reviews, preserves other flags, and rewrites disk', (t) => {
@@ -308,13 +309,11 @@ test('mcp-host, native tools, and skills gate disabled built-in plugins cleanly'
   const dir = mkdtempSync(join(tmpdir(), 'campus-tools-gate-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const disabled = new Set(['transit', 'campus-guides', 'youth']);
-  const listeners = new Set();
+  const disabled = new Set(['transit', 'youth']);
   const ustcCampus = {
     saveEvent: () => ({ status: 'saved' }),
     isPluginEnabled: id => !disabled.has(id),
-    pluginState: () => ({ disabledBuiltins: [...disabled], disabledExternals: [] }),
-    onPluginStateChange: fn => { listeners.add(fn); return () => listeners.delete(fn); }
+    pluginState: () => ({ disabledBuiltins: [...disabled], disabledExternals: [] })
   };
 
   // MCP host handlers
@@ -324,58 +323,15 @@ test('mcp-host, native tools, and skills gate disabled built-in plugins cleanly'
     ustcGrades: { terms: () => ({ terms: [] }), read: () => ({ grades: [] }) }
   });
   assert.deepEqual(handlers['plugin-state'](), {
-    disabledBuiltins: ['transit', 'campus-guides', 'youth'],
+    disabledBuiltins: ['transit', 'youth'],
     disabledExternals: []
   });
   assert.throws(() => handlers['campus-shuttle']({}), /校园班车时刻.*关闭/);
   assert.deepEqual(handlers['grade-terms']({}), { terms: [] });
 
-  // Live skills registration / disposer via registerCampusSkills
-  const registeredSkills = new Map();
-  registerCampusSkills({
-    skills: {
-      register: s => {
-        registeredSkills.set(s.name, s);
-        return () => registeredSkills.delete(s.name);
-      }
-    }
-  }, ustcCampus);
-  assert.equal(registeredSkills.has('ustc-guidelines'), false);
-  assert.equal(registeredSkills.has('ustc-sites'), false);
-  assert.equal(registeredSkills.has('ustc-campus-help'), true);
-  assert.equal(registeredSkills.has('ustc-campus-diagnosis'), true);
-
-  disabled.delete('campus-guides');
-  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
-  assert.equal(registeredSkills.has('ustc-guidelines'), true);
-  assert.equal(registeredSkills.has('ustc-sites'), true);
-  assert.match(registeredSkills.get('ustc-sites').content, /评课社区 https:\/\/icourse\.club\//);
-  assert.match(registeredSkills.get('ustc-sites').content, /也西书架 https:\/\/twinjades\.github\.io\/USTC_Study_Materials_Navigation\//);
-
-  disabled.add('reviews');
-  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
-  assert.equal(registeredSkills.has('ustc-guidelines'), true);
-  assert.equal(registeredSkills.has('ustc-sites'), true);
-  assert.equal(registeredSkills.get('ustc-sites').content.includes('评课社区'), false);
-  assert.match(registeredSkills.get('ustc-sites').content, /也西书架 https:\/\/twinjades\.github\.io\/USTC_Study_Materials_Navigation\//);
-
-  disabled.add('materials');
-  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
-  assert.equal(registeredSkills.has('ustc-sites'), true);
-  assert.equal(registeredSkills.get('ustc-sites').content.includes('评课社区'), false);
-  assert.equal(registeredSkills.get('ustc-sites').content.includes('也西书架'), false);
-  assert.match(registeredSkills.get('ustc-sites').content, /我的科大 https:\/\/wdkd\.feixu\.site\//);
-
-  disabled.delete('reviews');
-  disabled.delete('materials');
-  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
-  assert.match(registeredSkills.get('ustc-sites').content, /评课社区/);
-  assert.match(registeredSkills.get('ustc-sites').content, /也西书架/);
-
-  disabled.add('campus-guides');
-  for (const fn of listeners) fn({ disabledBuiltins: [...disabled], disabledExternals: [] });
-  assert.equal(registeredSkills.has('ustc-guidelines'), false);
-  assert.equal(registeredSkills.has('ustc-sites'), false);
+  const registeredSkills = [];
+  registerCampusSkills({skills:{register: skill => registeredSkills.push(skill.name)}});
+  assert.deepEqual(registeredSkills, ['ustc-campus-help','ustc-campus-diagnosis']);
 
   // Native tools in child process with stubbed @deepseek-ai/dsh-tools
   const toolsUrl = new URL('../src/tools.mjs', import.meta.url).href;
@@ -396,7 +352,7 @@ test('mcp-host, native tools, and skills gate disabled built-in plugins cleanly'
     const { apply } = await import(${JSON.stringify(toolsUrl)});
     const registered = new Map();
     const childSkills = new Map();
-    const disabled = new Set(['campus-guides', 'youth']);
+    const disabled = new Set(['youth']);
     const scope = {
       tools: { register: t => registered.set(t.name, t) },
       skills: { register: s => { childSkills.set(s.name, s); return () => childSkills.delete(s.name); } }

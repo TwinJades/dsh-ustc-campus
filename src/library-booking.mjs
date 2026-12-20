@@ -92,6 +92,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
+  boundedTimeout,
   cleanText,
   getEnvelope,
   isNotConnected,
@@ -102,6 +103,7 @@ import {
   scalar,
   statusOf
 } from './library-spaces.mjs';
+import { LIBRARY_READ_BUDGET_MS } from './campus-contract.mjs';
 import { LIBRARY_RESULT_LINK } from './result-links.mjs';
 import { shDate } from './calendar.mjs';
 import { makeFault, timedOut } from './faults.mjs';
@@ -174,6 +176,7 @@ const MESSAGES = Object.freeze({
   busy: '此预约请求正在提交中，请稍候。',
   tooManyPlans: '待处理的预约草稿过多，请先完成或等待过期后再试。',
   recordsUnreadable: '暂时无法读取本人预约记录，请稍后重试或前往官网查看。',
+  timeout: '西区图书馆查询超时，请稍后重试。',
   noPost: '当前会话不支持提交预约，请在桌面端登录后重试。',
   persistence: '无法保存本次预约状态，已取消提交。',
   durableUnreadable: '本地预约记录文件无法读取，已暂停自动提交，请前往官网核对。',
@@ -538,8 +541,8 @@ function identityUser(data) {
   return { accNo, logonName };
 }
 
-async function readUserInfo(context) {
-  const info = await getEnvelope(context, officialUrl(USER_INFO_PATH));
+async function readUserInfo(context, timeout) {
+  const info = await getEnvelope(context, officialUrl(USER_INFO_PATH), timeout);
   if (info.kind !== 'ok') return info;
   const data = info.envelope.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { kind: 'failure' };
@@ -551,18 +554,22 @@ async function readUserInfo(context) {
 // API and hands back the account it just read.  Binding the plan to that same
 // read avoids a second round trip that could fail on its own; the account is
 // never put on a public result.
-async function openBookingSession(context) {
-  const session = await openSession(context);
+async function openBookingSession(context, deadline = Infinity) {
+  const session = await openSession(context, Number.isFinite(deadline) ? { deadline } : {});
   if (session.kind !== 'ok') return session;
+  if (Number.isFinite(deadline) && Date.now() >= deadline) return { kind: 'failure', reason: 'timeout' };
   if (session.user) return session;
   let data = session.data;
   if (!data) {
-    const info = await readUserInfo(context);
+    const timeout = boundedTimeout(deadline);
+    if (timeout <= 0) return { kind: 'failure', reason: 'timeout' };
+    const info = await readUserInfo(context, timeout);
     if (info.kind !== 'ok') return info;
     data = info.data;
   }
   const user = identityUser(data);
   if (!user) return { kind: 'failure' };
+  if (Number.isFinite(deadline) && Date.now() >= deadline) return { kind: 'failure', reason: 'timeout' };
   return { kind: 'ok', user };
 }
 
@@ -618,12 +625,14 @@ function mineUrl(from, through, page) {
   return officialUrl(url.pathname + url.search);
 }
 
-async function readMineAll(context, from, through = from) {
+async function readMineAll(context, from, through = from, deadline = Infinity) {
   const rows = [];
   const seen = new Set();
   let total = null;
   for (let page = 1; page <= MAX_MINE_PAGES; page += 1) {
-    const result = await getEnvelope(context, mineUrl(from, through, page));
+    const timeout = boundedTimeout(deadline);
+    if (timeout <= 0) return { kind: 'failure', reason: 'timeout' };
+    const result = await getEnvelope(context, mineUrl(from, through, page), timeout);
     if (result.kind !== 'ok') return result;
     const data = result.envelope.data;
     if (!Array.isArray(data)) return { kind: 'failure' };
@@ -959,6 +968,15 @@ function bookingFaultFor(state, reason) {
   return makeFault('upstream', reason || 'library_booking_failed');
 }
 
+const READ_TIMEOUT_CODES = Object.freeze({
+  session: 'library_session_timeout',
+  records: 'library_records_timeout'
+});
+
+function readTimeoutFault(stage) {
+  return makeFault('timeout', READ_TIMEOUT_CODES[stage] ?? READ_TIMEOUT_CODES.session);
+}
+
 function view(row, overrides = {}) {
   const state = overrides.state ?? row.state;
   const reason = overrides.reason !== undefined ? overrides.reason : row.reason;
@@ -1028,6 +1046,7 @@ function unresolvedResult(state, items = [], fields = {}) {
   };
   if (fields.reason) result.reason = fields.reason;
   if (fields.message) result.message = fields.message;
+  if (fields.fault) result.fault = fields.fault;
   return result;
 }
 
@@ -1117,7 +1136,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     }
   }
 
-  async function scoped(operation, fallback, accepts = isBookingResult) {
+  async function scoped(operation, fallback, accepts = isBookingResult, contextOptions = undefined) {
     let captured = null;
     try {
       const returned = await withSchoolContext(async (context) => {
@@ -1127,12 +1146,27 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
         }
         captured = await operation(context);
         return captured;
-      });
+      }, contextOptions);
       if (accepts(captured)) return captured;
       if (accepts(returned)) return returned;
       return fallback('failure');
     } catch (error) {
       return fallback(isNotConnected(error) ? 'not_connected' : 'failure', timedOut(error) ? 'timeout' : undefined);
+    }
+  }
+
+  // The host may still be restoring a session before it invokes our callback.
+  // Bound that wait as well as the API calls, only on read-only paths.
+  async function readWithinBudget(deadline, operation, fallback, accepts) {
+    let stage = 'session';
+    const timeout = Promise.withResolvers();
+    const timer = setTimeout(() => timeout.resolve(fallback('failure', 'timeout', stage)), Math.max(0, deadline - Date.now()));
+    try {
+      const read = scoped(context => Date.now() >= deadline ? fallback('failure', 'timeout', stage)
+        : operation(context, () => { stage = 'records'; }), fallback, accepts, {refreshCas:false});
+      return await Promise.race([read, timeout.promise]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1419,12 +1453,22 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     },
 
     agenda({ from, through }) {
-      const failed = (state,reason) => ({state,complete:false,entries:[],...(reason && {reason})});
-      return scoped(async context => {
-        const session = await openBookingSession(context);
-        if (session.kind !== 'ok') return failed(upstreamState(session.kind),session.reason);
-        const mine = await readMineAll(context, from, through);
-        if (mine.kind !== 'ok') return failed(upstreamState(mine.kind),mine.reason ?? mine.kind);
+      const deadline = Date.now() + LIBRARY_READ_BUDGET_MS;
+      const failed = (state,reason,fault) => ({state,complete:false,entries:[],...(reason && {reason}),...(fault && {fault})});
+      return readWithinBudget(deadline, async (context, readingRecords) => {
+        const session = await openBookingSession(context, deadline);
+        if (session.kind !== 'ok') {
+          const timeout = session.reason === 'timeout';
+          return failed(upstreamState(session.kind),timeout ? 'timeout' : session.reason,
+            timeout ? readTimeoutFault('session') : undefined);
+        }
+        readingRecords();
+        const mine = await readMineAll(context, from, through, deadline);
+        if (mine.kind !== 'ok') {
+          const timeout = mine.kind === 'failure' && mine.reason === 'timeout';
+          return failed(upstreamState(mine.kind),timeout ? 'timeout' : (mine.reason ?? mine.kind),
+            timeout ? readTimeoutFault('records') : undefined);
+        }
         const entries = [];
         let complete = true;
         for (const raw of mine.rows) {
@@ -1442,20 +1486,34 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
             date, start, end, source: CAMPUS, location: item.resources[0]?.labName ?? '', url: LIBRARY_RESULT_LINK.url });
         }
         return { state: entries.length ? 'ok' : 'empty', complete, entries };
-      }, failed,
+      }, (state,reason,stage) => failed(reason === 'timeout' ? 'failure' : state,reason,
+        reason === 'timeout' ? readTimeoutFault(stage) : undefined),
       result => Array.isArray(result?.entries));
     },
 
     async reservations({date}={}) {
       if(!parseDate(date)) return unresolvedResult('invalid',[],{reason:'date',message:'请选择有效日期。'});
-      return scoped(async context=>{
-        const session=await openBookingSession(context);
-        if(session.kind!=='ok') return unresolvedResult(upstreamState(session.kind),[],{message:MESSAGES.session});
-        const mine=await readMineAll(context,date);
-        if(mine.kind!=='ok') return unresolvedResult(upstreamState(mine.kind),[],{reason:mine.kind,message:MESSAGES.recordsUnreadable});
+      const deadline = Date.now() + LIBRARY_READ_BUDGET_MS;
+      return readWithinBudget(deadline, async (context, readingRecords) => {
+        const session=await openBookingSession(context,deadline);
+        if(session.kind!=='ok') {
+          if(session.reason==='timeout') return unresolvedResult('failure',[],{reason:'timeout',message:MESSAGES.timeout,fault:readTimeoutFault('session')});
+          return unresolvedResult(upstreamState(session.kind),[],{message:MESSAGES.session});
+        }
+        readingRecords();
+        const mine=await readMineAll(context,date,date,deadline);
+        if(mine.kind!=='ok') {
+          if(mine.kind==='failure' && mine.reason==='timeout') {
+            return unresolvedResult('failure',[],{reason:'timeout',message:MESSAGES.timeout,fault:readTimeoutFault('records')});
+          }
+          return unresolvedResult(upstreamState(mine.kind),[],{reason:mine.kind,message:MESSAGES.recordsUnreadable});
+        }
         const items=mine.rows.map(publicReservation);
         return {...unresolvedResult(items.length?'ok':'empty',items,{complete:true}),date,review:LIBRARY_RESULT_LINK};
-      },state=>unresolvedResult(state,[],{message:state==='not_connected'?MESSAGES.notConnected:MESSAGES.failure}),isUnresolvedResult);
+      },(state,reason,stage)=>reason==='timeout'
+        ? unresolvedResult('failure',[],{reason:'timeout',message:MESSAGES.timeout,fault:readTimeoutFault(stage)})
+        : unresolvedResult(state,[],{message:state==='not_connected'?MESSAGES.notConnected:MESSAGES.failure}),
+        isUnresolvedResult);
     },
 
     async unresolved() {

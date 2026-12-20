@@ -198,6 +198,15 @@ test('a transient fault during a check is retried once', async t => {
   assert.equal(requests.filter(r => r.url === LATEST).length, 2);
 });
 
+test('temporary asset gateway errors recover with one bounded read retry',async t=>{
+  let calls=0;
+  const {updater}=setup(t,{fetch:async()=>++calls===1 ? new Response(null,{status:503}) : new Response(tgz('9.9.9'))});
+  const result=await updater.applyUpdate({targetVersion:'9.9.9'});
+  assert.equal(result.state,'fallback_manual');
+  assert.equal(result.toVersion,'9.9.9');
+  assert.equal(calls,2);
+});
+
 test('a persistent fault is reported after the single retry', async t => {
   const { updater, requests } = setup(t, { tag: () => { throw new TypeError('fetch failed'); } });
   assert.match((await updater.checkUpdate({ force: true })).error, /fetch failed/);
@@ -582,7 +591,9 @@ test('updater awaits beforeReplace after recording replacing and resumes a copy 
 
   const applyErr = await failUpdater.applyUpdate({ targetVersion: '9.9.9' });
   assert.equal(applyErr.state, 'failed');
-  assert.deepEqual(applyErr.fault, { category: 'update', code: 'update_failed', reportable: true });
+  assert.deepEqual(applyErr.fault, { category: 'update', code: 'update_download_failed', reportable: true });
+  const malformed = setup(t, { bytes: Buffer.from('not a tarball') });
+  assert.equal((await malformed.updater.applyUpdate({ targetVersion:'9.9.9' })).fault.code, 'update_verify_failed');
 
   const fakeRecover = host({ install: () => failure('install boom') });
   const hmFail = setup(t, { hmr: true, manager: fakeRecover.manager, bytes: tgz('9.9.9') });

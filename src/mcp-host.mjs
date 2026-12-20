@@ -25,7 +25,7 @@ import { BbError } from './bb.mjs';
 import { getBuiltinPlugin, ownerPluginOfMcpOp } from './builtin-plugins.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
-import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
+import { CampusInputError, classifyError, classifyResultFault, isLibraryTimeout, makeFault, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { bbMaterialsLink, libraryPlanLink } from './result-links.mjs';
 import {
@@ -881,11 +881,12 @@ export function createHostHandlers(ctx) {
     handlers['feedback-fault'] = (args = {}) => {
       if (!args || typeof args !== 'object' || Array.isArray(args)) return { ok: false };
       const keys = Object.keys(args);
-      if (keys.length !== 2 || !Object.hasOwn(args, 'tool') || !Object.hasOwn(args, 'kind')) return { ok: false };
-      const { tool, kind } = args;
+      const { tool, kind, code } = args;
+      const staged = Object.hasOwn(args, 'code') && isLibraryTimeout(tool, kind, code);
+      if (keys.length !== (staged ? 3 : 2) || !Object.hasOwn(args, 'tool') || !Object.hasOwn(args, 'kind')) return { ok: false };
       if (!isReportableTool(tool) || !isReportableKind(kind)) return { ok: false };
       try {
-        const pending = observeFault(tool, makeFault(kind));
+        const pending = observeFault(tool, makeFault(kind, staged ? code : null));
         if (pending && typeof pending.catch === 'function') pending.catch(() => {});
       } catch {
         /* a feedback observer failure never blocks the MCP tool or recurses */

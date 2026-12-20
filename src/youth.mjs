@@ -627,6 +627,23 @@ function registration(record) {
   }
 }
 
+/**
+ * Find the signed-in owner's row in the official enrolled-activity list.
+ *
+ * The personal list row is the authoritative source for per-enrollment fields
+ * such as `cancelSign`; the activity detail row's `cancelSign` does not
+ * describe the signed-in user's enrollment state.
+ */
+export async function findYouthEnrollmentRow(context, token, itemId, title, opts) {
+  const res = await youthQuery(context, token, 'item/scParticipateItem/list', {
+    queryCatelog: 0, pageNo: 1, pageSize: 100, ...(title ? { itemName: title } : {})
+  }, opts);
+  if (res.kind !== 'ok') return res;
+  if (!Array.isArray(res.value.records)) return { kind: 'failure' };
+  const record = res.value.records.find(row => cleanId(row?.id ?? row?.itemId) === itemId);
+  return { kind: 'ok', record: record ?? null };
+}
+
 function activeParticipation(record) {
   return String(record.examineStatus) !== '-3'
     && ![record.itemStatus_dictText, record.applyStatus_dictText].some(label => /已取消|取消报名|已终止/.test(label ?? ''));
@@ -1020,7 +1037,7 @@ export function enrollmentFromSummary(summary) {
   return enrollment;
 }
 
-export function deriveCancelPolicy(record, { enrolledRow = null } = {}) {
+export function deriveCancelPolicy(record, { enrolledRow = null, enrolledRowSource = null } = {}) {
   if (!record || typeof record !== 'object') {
     return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，暂无法确定是否可取消报名' };
   }
@@ -1030,7 +1047,9 @@ export function deriveCancelPolicy(record, { enrolledRow = null } = {}) {
   if (Number(record.signInfo) === 1) {
     return { cancelAllowed: false, cancelRuleNote: '该项目设置为不可取消报名' };
   }
-  if (enrolledRow && String(enrolledRow.cancelSign) === '0') {
+  // Only the personal enrolled-list row carries the enrollment's cancelSign.
+  // A detail row passed with a detail source must never block cancellation.
+  if (enrolledRow && enrolledRowSource !== 'detail' && String(enrolledRow.cancelSign) === '0') {
     return { cancelAllowed: false, cancelRuleNote: '当前不可取消报名（可能已过可取消时间）' };
   }
   return { cancelAllowed: true, cancelRuleNote: '可取消报名' };
@@ -1222,7 +1241,18 @@ export async function getYouthActivityDetail({
       children = childRes.value.map(record => mapActivitySummary(record, false, true)).filter(Boolean).slice(0, 50);
     }
   }
-  const cancelPolicy = deriveCancelPolicy(raw);
+  let cancelPolicy = deriveCancelPolicy(raw);
+  if (cancelPolicy.cancelAllowed) {
+    const reg = registration(raw);
+    const own = reg === false
+      ? null
+      : await findYouthEnrollmentRow(context, session.token, id, cleanText(raw.itemName ?? raw.title, 100), opts);
+    if (own?.kind === 'ok' && own.record) {
+      if (reg === true || registration(own.record) !== false) {
+        cancelPolicy = deriveCancelPolicy(raw, { enrolledRow: own.record, enrolledRowSource: 'enrolled-list' });
+      }
+    }
+  }
   const checkIn = deriveCheckInInfo(raw);
   return {
     state: 'ok',

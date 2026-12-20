@@ -37,7 +37,7 @@ const bbAuth = code => ['SCHOOL_NOT_CONNECTED', 'SCHOOL_LOGIN_PENDING', 'SCHOOL_
   'BB_LOGIN_PENDING', 'BB_MFA_REQUIRED', 'BB_SESSION_EXPIRED'].includes(code);
 export function apply(ctx) {
   const campus = ctx.ustcCampus;
-  ctx.inject(['skills'], (scope) => registerCampusSkills(scope, campus));
+  ctx.inject(['skills'], registerCampusSkills);
   const observe = typeof campus?.observeFault === 'function'
     ? (name, fault) => campus.observeFault(name, fault)
     : null;

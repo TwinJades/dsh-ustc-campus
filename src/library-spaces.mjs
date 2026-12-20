@@ -319,7 +319,15 @@ function parseEnvelope(text) {
   return { kind: 'ok', envelope: body };
 }
 
+function boundedTimeout(deadline, max = REQUEST_TIMEOUT_MS) {
+  if (!Number.isFinite(deadline)) return max;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return 0;
+  return Math.max(1, Math.min(max, Math.floor(remaining)));
+}
+
 async function getEnvelope(context, url, timeout = REQUEST_TIMEOUT_MS) {
+  if (!Number.isFinite(timeout) || timeout <= 0) return { kind: 'failure', reason: 'timeout' };
   const request = context?.request;
   if (!request || typeof request.get !== 'function') return { kind: 'not_connected' };
   let response;
@@ -552,9 +560,9 @@ async function verifySession(context, page, deadline) {
       }
     }
     // A page whose URL cannot be read (mid-redirect) is left to the API.
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    const read = await readUserInfo(context, Math.min(SESSION_READ_TIMEOUT_MS, remaining));
+    const timeout = boundedTimeout(deadline, SESSION_READ_TIMEOUT_MS);
+    if (timeout <= 0) break;
+    const read = await readUserInfo(context, timeout);
     if (read.kind === 'ok') return read;
     // Without a page to wait on, this answer is final.
     if (!canWait) return read;
@@ -570,23 +578,46 @@ async function verifySession(context, page, deadline) {
 
 const inFlightSessions = new WeakMap();
 
-async function openSession(context) {
+async function untilDeadline(promise, deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { kind: 'failure', reason: 'timeout' };
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ kind: 'failure', reason: 'timeout' }), remaining);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } catch (error) {
+    return readFailure(error);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function openSession(context, options = {}) {
   if (!context?.request || typeof context.request.get !== 'function') {
     return { kind: 'not_connected' };
   }
+  const requested = Number.isFinite(options?.deadline) ? options.deadline : Infinity;
   const active = inFlightSessions.get(context);
-  if (active) return active;
-
+  if (active) {
+    if (requested >= active.deadline) return active.promise;
+    return untilDeadline(active.promise, requested);
+  }
+  // One budget for the whole attempt, so a slow platform cannot add up to
+  // several independent timeouts.  A caller with its own deadline can only
+  // shorten it.
+  const deadline = Math.min(Date.now() + SESSION_TIMEOUT_MS, requested);
+  if (Date.now() >= deadline) return { kind: 'failure', reason: 'timeout' };
   const run = (async () => {
-    // One budget for the whole attempt, so a slow platform cannot add up to
-    // several independent timeouts.
-    const deadline = Date.now() + SESSION_TIMEOUT_MS;
     // An established session needs no page: the platform's own API answers
     // code 0 from the context's cookies, so the SPA boot and the four-hop SSO
     // chain are only paid for when the session really has to be established.
-    const probe = await readUserInfo(context, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()));
+    const probe = await readUserInfo(context, boundedTimeout(deadline));
     if (probe.kind === 'ok') return probe;
     if (typeof context.newPage !== 'function') return probe;
+    if (Date.now() >= deadline) return { kind: 'failure', reason: 'timeout' };
     let page;
     try {
       page = await context.newPage();
@@ -597,7 +628,7 @@ async function openSession(context) {
       await installNavigationGuard(page);
       // Enter the platform's own SSO URL instead of the home page: the home
       // page only issues that redirect after its bundles have loaded.
-      const entry = (await readSsoEntry(context, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now())))
+      const entry = (await readSsoEntry(context, boundedTimeout(deadline)))
         ?? ENTRY_URL;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return {kind:'failure',reason:'timeout'};
@@ -609,11 +640,12 @@ async function openSession(context) {
     }
   })();
 
-  inFlightSessions.set(context, run);
+  const entry = { promise: run, deadline };
+  inFlightSessions.set(context, entry);
   try {
     return await run;
   } finally {
-    if (inFlightSessions.get(context) === run) inFlightSessions.delete(context);
+    if (inFlightSessions.get(context) === entry) inFlightSessions.delete(context);
   }
 }
 
@@ -923,4 +955,4 @@ export function createLibrarySpaces({ withSchoolContext } = {}) {
   });
 }
 
-export { officialUrl, getEnvelope, openSession, statusOf, cleanText, scalar, positiveInteger, nonNegativeInteger, isNotConnected };
+export { officialUrl, getEnvelope, openSession, boundedTimeout, statusOf, cleanText, scalar, positiveInteger, nonNegativeInteger, isNotConnected };

@@ -115,7 +115,10 @@ function server(options = {}) {
 function route(state, url, method) {
   const path = url.pathname;
   const failure = state.fail[path];
-  if (failure) return json(failure.body ?? null, { status: failure.status ?? 500 });
+  if (failure) {
+    if (failure.error) throw failure.error;
+    return json(failure.body ?? null, { status: failure.status ?? 500 });
+  }
   if (path === '/ic-web/auth/userInfo') return json(state.user);
   if (path === '/ic-web/auth/address') return json(state.address);
   if (path === '/ic-web/reserve/resvInfo') {
@@ -827,6 +830,118 @@ test('west agenda shows confirmed bookings for the week, not pending, rejected o
   const request = gets(calls).find(url => url.pathname.endsWith('/resvInfo'));
   assert.deepEqual([request.searchParams.get('beginDate'), request.searchParams.get('endDate')], ['2026-11-30', '2026-12-06']);
   assert.equal(posts(calls).length, 0);
+});
+
+test('west reservations and agenda keep session and records timeout stages in faults', async () => {
+  const timeout = () => {
+    const error = new Error('apiRequestContext.get: Timeout 8000ms exceeded.');
+    error.name = 'TimeoutError';
+    return error;
+  };
+  for (const stage of ['session', 'records']) {
+    const state = server();
+    state.fail[stage === 'session' ? '/ic-web/auth/userInfo' : '/ic-web/reserve/resvInfo'] = { error: timeout() };
+    const { booking, calls } = bookingFor(state);
+    const expected = {
+      category: 'timeout',
+      code: stage === 'session' ? 'library_session_timeout' : 'library_records_timeout',
+      reportable: true
+    };
+
+    const records = await booking.reservations({ date: '2026-12-04' });
+    assert.equal(records.state, 'failure');
+    assert.equal(records.reason, 'timeout');
+    assert.equal(records.complete, false);
+    assert.deepEqual(records.fault, expected);
+
+    const agenda = await booking.agenda({ from: '2026-12-04', through: '2026-12-04' });
+    assert.equal(agenda.state, 'failure');
+    assert.equal(agenda.reason, 'timeout');
+    assert.equal(agenda.complete, false);
+    assert.deepEqual(agenda.fault, expected);
+
+    assert.equal(posts(calls).length, 0);
+    if (stage === 'session') {
+      assert.equal(gets(calls).some((url) => url.pathname === '/ic-web/reserve/resvInfo'), false);
+    }
+  }
+});
+
+test('a late host session times out without starting a records request', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:NOW});
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  const booking = createLibraryBooking({withSchoolContext:async cb=>{
+    await gate.promise;
+    return cb({request:{get:async()=>{reads++;}}});
+  }});
+  const pending = booking.reservations({date:'2026-12-04'});
+  t.mock.timers.tick(40000);
+  assert.equal((await pending).fault.code,'library_session_timeout');
+  gate.resolve();
+  await gate.promise;
+  assert.equal(reads,0);
+});
+
+test('west reservations and agenda share one bounded session and records budget', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const seen = [];
+  const state = server();
+  const context = {
+    request: {
+      async get(url, options = {}) {
+        const path = new URL(url).pathname;
+        seen.push({ path, timeout: options.timeout });
+        if (path === '/ic-web/auth/userInfo') {
+          t.mock.timers.tick(25_000);
+          return json(state.user);
+        }
+        if (path === '/ic-web/reserve/resvInfo') {
+          return json({ code: 0, count: 0, data: [] });
+        }
+        throw new Error(`unexpected ${url}`);
+      }
+    }
+  };
+  const booking = createLibraryBooking({
+    withSchoolContext: async (callback) => callback(context),
+    now: () => NOW
+  });
+
+  const records = await booking.reservations({ date: '2026-12-04' });
+  assert.equal(records.state, 'empty');
+  const agenda = await booking.agenda({ from: '2026-12-04', through: '2026-12-04' });
+  assert.equal(agenda.state, 'empty');
+  assert.deepEqual(seen, [
+    { path: '/ic-web/auth/userInfo', timeout: 20_000 },
+    { path: '/ic-web/reserve/resvInfo', timeout: 15_000 },
+    { path: '/ic-web/auth/userInfo', timeout: 20_000 },
+    { path: '/ic-web/reserve/resvInfo', timeout: 15_000 }
+  ]);
+
+  const expiredSeen = [];
+  const expiredContext = {
+    request: {
+      async get(url, options = {}) {
+        const path = new URL(url).pathname;
+        expiredSeen.push({ path, timeout: options.timeout });
+        if (path === '/ic-web/auth/userInfo') {
+          t.mock.timers.tick(41_000);
+          return json(state.user);
+        }
+        throw new Error('records must not be read after the shared budget');
+      }
+    }
+  };
+  const expired = createLibraryBooking({
+    withSchoolContext: async (callback) => callback(expiredContext),
+    now: () => NOW
+  });
+  const timedOut = await expired.agenda({ from: '2026-12-04', through: '2026-12-04' });
+  assert.equal(timedOut.state, 'failure');
+  assert.equal(timedOut.reason, 'timeout');
+  assert.equal(timedOut.fault.code, 'library_session_timeout');
+  assert.deepEqual(expiredSeen.map((entry) => entry.path), ['/ic-web/auth/userInfo']);
 });
 
 test('an established session prepares without opening or guarding a page', async () => {

@@ -20,10 +20,17 @@ export function isExpiredYouthWork(item, nowMs) {
   return expiry !== null && nowMs >= expiry;
 }
 
+// Read-only West library calls (reservations and the agenda source) share one
+// deadline for session establishment plus personal-record reads.  It stays
+// below the IPC operation timeout so a slow stage reports its own timeout
+// instead of the pipe dropping the request.
+export const LIBRARY_READ_BUDGET_MS = 40_000;
+const LIBRARY_OPERATION_TIMEOUT_MS = 45_000;
+
 // West may need the full CAS redirect chain before the first API read.
 export function campusOperationTimeout(op, args) {
   if (op === 'bb-submit') return 60_000;
-  if (op === 'campus_agenda' || op.startsWith('library-') || (op === 'bb-assignments' && args?.checkStatus === true)) return 45_000;
+  if (op === 'campus_agenda' || op.startsWith('library-') || (op === 'bb-assignments' && args?.checkStatus === true)) return LIBRARY_OPERATION_TIMEOUT_MS;
   return 25_000;
 }
 

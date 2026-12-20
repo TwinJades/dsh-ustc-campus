@@ -44,7 +44,7 @@ import {
 } from './campus-contract.mjs';
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
-import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
+import { classifyError, classifyResultFault, isLibraryTimeout, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { getBuiltinPlugin } from './builtin-plugins.mjs';
 import { createICourse } from './icourse.mjs';
@@ -287,13 +287,13 @@ function resolveReportOffer(tool, code, fault = null) {
 // Notify the host of a reportable fault without blocking or changing the tool
 // result. The host is the only publisher; failures of this notification are
 // swallowed and never trigger another notification.
-function notifyReportOffer(offer) {
+function notifyReportOffer(offer, code) {
   if (!offer || process.env.CAMPUS_MCP_FEEDBACK !== '1') return offer;
   const tool = offer?.args?.tool;
   const kind = offer?.args?.kind;
   if (!isReportableTool(tool) || !isReportableKind(kind)) return offer;
   try {
-    void requestHost('feedback-fault', { tool, kind }).catch(() => {});
+    void requestHost('feedback-fault', { tool, kind, ...(isLibraryTimeout(tool, kind, code) && { code }) }).catch(() => {});
   } catch {
     /* the original result must not change because feedback failed */
   }
@@ -312,7 +312,7 @@ function operationalError(message, tool, code, fault = null) {
 
 function withReport(result, tool, code = null) {
   const fault = classifyResultFault(result);
-  const offer = fault ? notifyReportOffer(buildReportOffer(tool, fault)) : (fault === null && result?.fault ? null : reportOffer(tool, code));
+  const offer = fault ? notifyReportOffer(buildReportOffer(tool, fault), fault.code) : (fault === null && result?.fault ? null : reportOffer(tool, code));
   if (result && typeof result === 'object' && 'fault' in result) {
     const clean = { ...result };
     delete clean.fault;

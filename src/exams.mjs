@@ -194,6 +194,7 @@ async function requestText(context, path, allowPath, label) {
     try {
       response = await context.request.get(current.href, {
         timeout: REQUEST_TIMEOUT_MS,
+        maxRetries: 1, // Read-only GET; never retry a school write.
         maxRedirects: 0,
         failOnStatusCode: false
       });

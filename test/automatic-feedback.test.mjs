@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createAutomaticFeedback, COMPATIBILITY_ISSUE } from '../src/automatic-feedback.mjs';
 import { CampusInputError, classifyError, classifyResultFault, sanitizeFault } from '../src/faults.mjs';
 import { REPOSITORY } from '../src/issue-report.mjs';
+import { observeDesktop } from '../src/desktop-feedback.mjs';
 
 const VERSION = '0.6.0-beta.3';
 const NODE_MAJOR = process.versions.node.split('.')[0];
@@ -245,6 +246,27 @@ test('invalid inputs and MFA errors never send automatic fault reports', async t
   for (const [tool, fault] of cases) await Promise.resolve(feedback.observeFault(tool, fault));
   await flush();
   assert.equal(gh.calls.length, 0);
+});
+
+test('desktop reports identify the failed read and preserve allowlisted update and library stages only', async t => {
+  const gh = fakeGh();
+  const feedback = makeFeedback(t, { dir:tempDir(t), run:gh.run, now:()=>DAY1 });
+  const pending = [];
+  const observe = (tool, fault) => pending.push(feedback.observeFault(tool, fault));
+  observeDesktop(observe,'school-exams',null,Object.assign(new Error('secret'),{code:'ECONNRESET'}));
+  observeDesktop(observe,'plugin-apply-update',{state:'failed',fault:{category:'update',code:'update_install_failed',reportable:true}});
+  observeDesktop(observe,'agenda',{faults:[{source:'west',category:'timeout',code:'library_records_timeout',reportable:true}]});
+  await Promise.all(pending);
+  assert.deepEqual(gh.calls.filter(c=>c.route==='issue').map(c=>c.input), [
+    faultBody('desktop_school_exams','network','network_error'),
+    faultBody('desktop_updater','update','update_install_failed'),
+    faultBody('library_my_reservations','timeout','library_records_timeout')
+  ]);
+  for (const op of ['grade-read','grade-terms','campus-shuttle']) {
+    const calls = [];
+    observeDesktop((tool,fault)=>calls.push([tool,fault.category]),op,{state:'failure',reason:'network'});
+    assert.deepEqual(calls,[[`desktop_${op.replaceAll('-','_')}`,'network']]);
+  }
 });
 
 test('auto fault reports include the observed browser source and major version', async t => {

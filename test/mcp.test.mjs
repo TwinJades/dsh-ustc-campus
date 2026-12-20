@@ -2009,6 +2009,19 @@ async function waitForNotifications(calls, count, timeout = 3000) {
   }
 }
 
+test('west reservation timeout stage survives stdio without forwarding arbitrary fields', async t => {
+  const calls = [];
+  const client = await connect(t, await registrationFor(t, async()=>null, {
+    campus:{observeFault:(tool,fault)=>calls.push({tool,fault})},
+    libraryBooking:{reservations:async()=>({state:'failure',fault:{category:'timeout',code:'library_records_timeout',reportable:true,raw:'private'}})}
+  }));
+  const result = parseText(await client.callTool({name:'library_my_reservations',arguments:{date:'2026-12-04'}}));
+  assert.equal(result.report.args.kind,'timeout');
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  await waitForNotifications(calls,1);
+  assert.deepEqual(calls,[{tool:'library_my_reservations',fault:{category:'timeout',code:'library_records_timeout',reportable:true}}]);
+});
+
 test('feedback-fault handler accepts only whitelisted {tool,kind} and forwards sanitized faults', async () => {
   assert.equal(Object.hasOwn(createHostHandlers({ ustcCampus: {} }), 'feedback-fault'), false);
   const calls = [];

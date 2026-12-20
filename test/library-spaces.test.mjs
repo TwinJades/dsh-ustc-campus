@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createLibrarySpaces } from '../src/library-spaces.mjs';
+import { createLibrarySpaces, openSession } from '../src/library-spaces.mjs';
 
 const ORIGIN = 'https://ic.lib.ustc.edu.cn';
 const ENTRY = `${ORIGIN}/`;
@@ -1052,6 +1052,30 @@ test('openSession coalesces concurrent callers and allows an in-flight SSO redir
   // One probe for the coalesced session, then the two reads that follow the
   // SSO redirect while the page was still on the identity host.
   assert.equal(infoCalls, 3);
+});
+
+test('openSession accepts a caller deadline inside its own session budget', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const calls = [];
+  const context = {
+    request: {
+      async get(url, options = {}) {
+        calls.push(options.timeout);
+        const error = new Error('request timed out');
+        error.name = 'TimeoutError';
+        throw error;
+      }
+    }
+  };
+  const bounded = await openSession(context, { deadline: Date.now() + 5_000 });
+  assert.equal(bounded.kind, 'failure');
+  assert.equal(bounded.reason, 'timeout');
+  assert.deepEqual(calls, [5_000]);
+
+  const expired = await openSession(context, { deadline: Date.now() - 1 });
+  assert.equal(expired.kind, 'failure');
+  assert.equal(expired.reason, 'timeout');
+  assert.deepEqual(calls, [5_000]);
 });
 
 test('a session that is already valid is never reopened by a later call', async () => {

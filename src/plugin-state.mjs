@@ -56,6 +56,11 @@ export function createPluginState({ dir = null, fsOps = null } = {}) {
       if (Array.isArray(parsed.disabledBuiltins)) {
         for (const id of parsed.disabledBuiltins) {
           if (typeof id !== 'string') continue;
+          if (id === 'campus-guides') {
+            disabledExternals.add('dsh-ustc-campus-guides');
+            expandedLegacy = true;
+            continue;
+          }
           if (Object.hasOwn(LEGACY_BUILTIN_SPLIT, id)) {
             expandedLegacy = true;
             for (const expanded of LEGACY_BUILTIN_SPLIT[id]) {

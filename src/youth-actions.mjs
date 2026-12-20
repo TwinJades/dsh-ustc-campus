@@ -32,6 +32,7 @@ import {
   cleanId,
   cleanText,
   deriveCancelPolicy,
+  findYouthEnrollmentRow,
   formatEnrollmentRatio,
   localTime,
   locationOf,
@@ -116,32 +117,39 @@ function validAnswer(key, text) {
   return key !== 'remarks' || text.length <= 50;
 }
 
-async function findInOwnList(context, token, itemId, title, opts) {
-  const res = await youthQuery(context, token, 'item/scParticipateItem/list', {
-    queryCatelog: 0, pageNo: 1, pageSize: 100, ...(title ? { itemName: title } : {})
-  }, opts);
-  if (res.kind !== 'ok') return res;
-  if (!Array.isArray(res.value.records)) return { kind: 'failure' };
-  const record = res.value.records.find(row => cleanId(row?.id ?? row?.itemId) === itemId);
-  return { kind: 'ok', record: record ?? null };
-}
-
 async function readItemState(context, token, itemId, opts, { target, title, checkCancelPolicy } = {}) {
   const result = await youthQuery(context, token, 'item/scItem/queryById', { id: itemId }, opts);
   const detail = result.kind === 'ok' && cleanId(result.value.id ?? result.value.itemId) === itemId ? result.value : null;
   const reg = registration(detail);
   if (target !== undefined && reg === target) return { kind: 'verified' };
   if (target === undefined && !detail) return { kind: result.kind === 'ok' ? 'failure' : result.kind };
-  if (target === undefined && reg !== null && (!checkCancelPolicy || !reg || detail.cancelSign != null)) {
-    return { kind: 'ok', detail, ownFound: reg, ownRecord: reg ? detail : null };
+
+  // Detail rows answer enrollment and activity-level blocks; they are never
+  // themselves the authoritative per-enrollment cancelSign row.
+  if (target === undefined && !checkCancelPolicy && reg !== null) {
+    return { kind: 'ok', detail, ownFound: reg, ownRecord: null, ownRecordSource: reg ? 'detail' : null };
   }
+  if (target === undefined && checkCancelPolicy && reg === false) {
+    return { kind: 'ok', detail, ownFound: false, ownRecord: null, ownRecordSource: null };
+  }
+  if (target === undefined && checkCancelPolicy && reg === true && !deriveCancelPolicy(detail).cancelAllowed) {
+    return { kind: 'ok', detail, ownFound: true, ownRecord: null, ownRecordSource: null };
+  }
+
   // Absence from a filtered or truncated list does not prove cancellation.
   if (target === false) return { kind: 'uncertain' };
-  const own = await findInOwnList(context, token, itemId, title || cleanText(detail?.itemName ?? detail?.title, 100), opts);
-  const found = Boolean(own.record && registration(own.record) !== false);
+  const own = await findYouthEnrollmentRow(context, token, itemId, title || cleanText(detail?.itemName ?? detail?.title, 100), opts);
+  const ownRecord = own.kind === 'ok' ? own.record ?? null : null;
+  const found = Boolean(ownRecord && registration(ownRecord) !== false);
   if (target === true) return { kind: found ? 'verified' : 'uncertain' };
   if (own.kind !== 'ok') return { kind: own.kind };
-  return { kind: 'ok', detail, ownFound: reg === true || found, ownRecord: own.record };
+  const enrolledRow = ownRecord && (reg === true || found) ? ownRecord : null;
+  return {
+    kind: 'ok', detail,
+    ownFound: reg === true || found,
+    ownRecord: enrolledRow,
+    ownRecordSource: enrolledRow ? 'enrolled-list' : null
+  };
 }
 
 function summarizePlanContent(action, itemId, detail) {
@@ -429,7 +437,10 @@ export function createYouthActions({
       if (!stateRes.ownFound && reg !== true) {
         return { kind: 'blocked', state: 'not_enrolled', message: '当前账号未报名该活动，无需取消。' };
       }
-      const policy = deriveCancelPolicy(stateRes.detail, { enrolledRow: stateRes.ownRecord });
+      const policy = deriveCancelPolicy(stateRes.detail, {
+        enrolledRow: stateRes.ownRecord,
+        enrolledRowSource: stateRes.ownRecordSource
+      });
       if (!policy.cancelAllowed) {
         return { kind: 'blocked', state: 'not_cancellable', message: policy.cancelRuleNote };
       }
@@ -585,7 +596,10 @@ export function createYouthActions({
           if (!preflight.ownFound && reg !== true) {
             return { kind: 'state_changed', reason: 'not_enrolled', message: '该活动已不在本人报名列表中，未重复取消。' };
           }
-          const policy = deriveCancelPolicy(preflight.detail, { enrolledRow: preflight.ownRecord });
+          const policy = deriveCancelPolicy(preflight.detail, {
+            enrolledRow: preflight.ownRecord,
+            enrolledRowSource: preflight.ownRecordSource
+          });
           if (!policy.cancelAllowed) {
             return { kind: 'state_changed', reason: 'not_cancellable', message: policy.cancelRuleNote };
           }

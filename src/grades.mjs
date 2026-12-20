@@ -276,6 +276,7 @@ async function requestJson(context, path, params = {}) {
     try {
       response = await context.request.get(current.href, {
         timeout: REQUEST_TIMEOUT_MS,
+        maxRetries: 1, // Playwright retries only a connection reset on this read-only GET.
         maxRedirects: 0,
         failOnStatusCode: false,
         headers: { accept: 'application/json' }
