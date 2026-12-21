@@ -42,8 +42,6 @@
 | `demo-agenda` | 仅在无已验证账号所有权、明确未登录时接受 `enabled`。`agenda` 以真实账号状态决定 `demoAvailable` 和 `demoActive`；登录、续期或有本人快照时均不得混入示例。示例只读，`agenda-local` 不返回示例，MCP 仅在未登录且显式 `includeDemo` 时返回。 |
 | `feed` / `refresh` | 桌面的 `feed` 只查询缓存；网络刷新走 `refresh`。`page` / `pageSize` 在筛选、去重和排序之后切片，返回 `total`、`totalPages` 等分页字段。`refresh` 的 `force: true` 跳过失败后的冷却间隔立即重查；全部内置源失败且没有任何可显示条目时，`feed` 结果带 `fault`。MCP 的 `campus_public_search` 另用 `offset` / `limit`，公开源冷启动时可以刷新。 |
 | 资讯日期语义 | `publicItem` 对判为活动、但来源既不是活动类（`kind: 'event'`）也不是二课报名池、且没有具体时间的条目返回 `date: null` 和 `publishDate`（原 `date`），桌面显示「活动时间：未注明」与「发布于」。二课报名中条目和有具体时间的条目不变。`feedItem` 透传 `publishDate`。 |
-| `notifai-list` / `notifai-sync` / `notifai-detail` | 列表和搜索只读本地缓存；显式同步及首次打开未缓存的正文才访问公开接口。截止日期是北京时间日历日。旧资讯仍走 `feed`。同步降级时只有本机一条缓存都没有（`cachedCount === 0`）才报故障；同步完成后桌面按当前筛选重读缓存列表，不用同步响应里带回的列表。 |
-| `notifai-bookmark` / `notifai-to-todo` / `notifai-feedback` | 阅读收藏和本地待办独立；只有确认待办表单才写日程。有用、不感兴趣、阅读、收藏与主动搜索复用本地兴趣画像。 |
 | `feed-profile` / `feed-profile-identity` | 共用画像提供教务自动读取的脱敏校园身份（常驻校区由课表推导，不开放手动覆盖）和中文来源名；桌面可调整关注阶段与自动识别开关。MCP 按需返回生效的粗粒度标签。 |
 | `onboarding-get` / `onboarding-set` | 仅桌面读写引导步骤，0 为结束。 |
 | `feedback-preferences` / `feedback-set` | 仅桌面修改两项反馈偏好；[Host 发布器](../src/automatic-feedback.mjs)只接收固定字段，MCP 私有通知不注册为模型工具。 |

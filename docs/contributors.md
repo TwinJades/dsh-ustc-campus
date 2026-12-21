@@ -9,7 +9,7 @@
 - **桌面工作台与对话入口**：为 DeepSeek Harness／词元工坊开发「校园」插件，实现日程、资讯、校务三页、侧栏排序、主题切换，以及对话内的课表、考试、作业和预约等结果卡片。[首版插件](https://github.com/TwinJades/dsh-ustc-campus/commit/79792e87b39d0e4177e70f3850ba69cea7df8d4e) · [桌面与对话卡片](https://github.com/TwinJades/dsh-ustc-campus/commit/bd97c87ddb071fa68edba22178139e129d3d2e19)
 - **学校账号与个人学业**：接入学校登录、本机凭据保存和会话恢复；查询本人课表、考试、成绩、GPA 和学分，并按本人培养方案展示修读进度。[校务接入](https://github.com/TwinJades/dsh-ustc-campus/commit/523caba04771540ea7a56bb881007ad815093c08) · [会话恢复](https://github.com/TwinJades/dsh-ustc-campus/commit/a2df45b0c3746859d22161e41832d44b56f008a8)
 - **周历与本地待办**：实现 `.ics` 导入、示例课表、本地活动、待办和便笺；把本人课表、考试、已报名二课和已确认的图书馆预约同步到周历，并单独标出 Blackboard 作业截止时间。[周历同步](https://github.com/TwinJades/dsh-ustc-campus/commit/afe48e155281d688dd7a6daac413738f5c5ee7b6)
-- **Blackboard**：查询课程、作业、截止时间和提交状态；支持通过本机文件路径提交附件，也可在校园页手选附件后回对话确认，并核对校方回执。[附件提交修复](https://github.com/TwinJades/dsh-ustc-campus/commit/0fa1d54588b6cbe5a1a95b8c51d0ce333b387914)
+- **Blackboard**：查询课程、作业、截止时间和提交状态；支持通过本机文件路径提交附件，也可在校园页手选附件，经本人确认后提交并核对校方记录。[附件提交修复](https://github.com/TwinJades/dsh-ustc-campus/commit/0fa1d54588b6cbe5a1a95b8c51d0ce333b387914)
 - **青春科大**：实现二课活动和系列场次查询、报名名额、本人已报名活动和五育学时查询，并支持确认后报名或取消常规活动。
 - **图书馆与班车**：接入西区和高新图书馆的空间、占用和个人预约查询，支持确认预约，高新另支持取消；实现校园班车时刻、节假日班次与换乘查询。
 - **资讯、课程资料与评课**：聚合 25 个公开资讯源，融合报名中的二课，实现本地推荐、活动收藏及 RSS／Atom／JSON 订阅；接入也西书架资料和 USTC 评课社区的公开课程点评。[资讯与推荐](https://github.com/TwinJades/dsh-ustc-campus/commit/ceb555001f5f976133ab4f09e7b56a96427d5cae)

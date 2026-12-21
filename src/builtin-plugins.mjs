@@ -1,5 +1,5 @@
 /**
- * Declarative registry for all 10 built-in plugins in `dsh-ustc-campus`.
+ * Declarative registry for all 9 built-in plugins in `dsh-ustc-campus`.
  * Pure ESM with zero `node:*` imports so both backend Host/MCP/tools and the
  * frontend esbuild bundle can share one authoritative metadata table.
  */
