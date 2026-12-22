@@ -10,6 +10,8 @@ const ORIGIN = 'https://jw.ustc.edu.cn';
 const ROOT = '/for-std/program';
 const INFO = /^\/for-std\/program\/info\/\d{1,12}$/;
 const MODULE = /^\/for-std\/program\/root-module-json\/\d{1,12}$/;
+const PLAN_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const PLAN_INFO_PREFIX = '/for-std/program/info/';
 const LOGIN = /^\/(?:login|ucas-sso\/login|cas\/login)(?:\/|$)/;
 const TIMEOUT_MS = 12_000;
 const MAX_JSON_BYTES = 20 * 1024 * 1024;
@@ -48,7 +50,8 @@ async function get(context, url, limit, { allowEntryRedirect = false } = {}) {
       if (!allowEntryRedirect || !INFO.test(next.pathname)) throw incomplete();
       return get(context, next, limit);
     }
-    if (res.status() !== 200 || resolveUrl(res.url(), url).href !== url.href) throw incomplete();
+    const actual = res.url();
+    if (res.status() !== 200 || (actual !== url.href && resolveUrl(actual, url).href !== url.href)) throw incomplete();
     const size = Number(res.headers()['content-length']);
     if (size > limit) throw incomplete();
     const body = await res.text();
@@ -57,11 +60,20 @@ async function get(context, url, limit, { allowEntryRedirect = false } = {}) {
   } finally { await res.dispose?.(); }
 }
 
-async function readAssignedPlan(context) {
-  const page = await get(context, new URL(ROOT, ORIGIN), MAX_HTML_BYTES, { allowEntryRedirect: true });
+async function readAssignedPlan(context, planId = null) {
+  let entryUrl = new URL(ROOT, ORIGIN);
+  if (planId) {
+    if (/^[1-9]\d{0,11}$/.test(planId)) {
+      entryUrl = new URL(`${PLAN_INFO_PREFIX}${planId}`, ORIGIN);
+    } else {
+      entryUrl.searchParams.set('planId', planId);
+    }
+  }
+  const page = await get(context, entryUrl, MAX_HTML_BYTES, { allowEntryRedirect: true });
   const $ = load(page.body);
-  if (!INFO.test(page.url.pathname)) {
-    if ($('input[type=password]').length) throw expired();
+  if ($('input[type=password]').length) throw expired();
+  const infoMatch = /^\/for-std\/program\/info\/(\d{1,12})$/.exec(page.url.pathname);
+  if ((!infoMatch && page.url.pathname !== ROOT) || (!infoMatch && page.url.search && planId === null)) {
     throw incomplete();
   }
   const credits = $('#requiredTotalCredits');
@@ -77,6 +89,7 @@ async function readAssignedPlan(context) {
     moduleUrl = candidate;
   }
   if (credits.length !== 1 || !moduleUrl) throw incomplete();
+  const moduleIdMatch = /root-module-json\/(\d{1,12})$/.exec(moduleUrl.pathname);
   const { body } = await get(context, moduleUrl, MAX_JSON_BYTES);
   let data;
   try { data = JSON.parse(body); } catch { throw incomplete(); }
@@ -93,18 +106,28 @@ async function readAssignedPlan(context) {
       const code = text(item?.course?.code, 64);
       const name = text(item?.course?.nameZh ?? item?.course?.name);
       if (!code && !name) continue;
-      courses.push({ code, name, credits: numeric(item.course.credits), required: item.compulsory === true,
-        terms: Array.isArray(item.termTextZhs) ? item.termTextZhs.map(term => text(term, 40)).filter(Boolean).slice(0, 10) : [] });
+      const rawTerms = item.termTextZhs ?? item.termTextZh ?? item.termNames ?? item.term;
+      const terms = (Array.isArray(rawTerms) ? rawTerms : typeof rawTerms === 'string' ? rawTerms.split(/[,，、;；]/) : [])
+        .map(term => text(term, 40)).filter(Boolean).slice(0, 20);
+      const compulsory = item.compulsory ?? item.course?.compulsory ?? item.required ?? item.course?.required;
+      courses.push({ code, name, credits: numeric(item.course?.credits ?? item.credits), required: compulsory === true,
+        terms, termTextZhs: terms });
     }
     const children = (node.children ?? []).map(child => parse(child, depth + 1));
+    const requiredSubmoduleCount = numeric(node.requireInfo?.requiredSubModuleNum)
+      ?? numeric(node.requireInfo?.requiredSubmoduleNum);
+    const note = text(node.remark ?? node.note, 1000);
     return { name, requiredCredits: numeric(node.requireInfo?.requiredCredits),
-      requiredCourseCount: numeric(node.requireInfo?.requiredCourseNum), note: text(node.remark, 1000),
-      requiredSubmoduleCount: numeric(node.requireInfo?.requiredSubModuleNum),
-      creditsUpperLimit: numeric(node.limitInfo?.creditsUpperLimit),
-      courseUpperLimit: numeric(node.limitInfo?.courseNumUpperLimit),
-      external: node.reference === true && courses.length === 0 && children.length === 0, courses, children };
+      ...(numeric(node.requireInfo?.requiredCourseNum) !== null && { requiredCourseCount: numeric(node.requireInfo.requiredCourseNum) }),
+      ...(note && { note }),
+      ...(requiredSubmoduleCount !== null && { requiredSubmoduleCount }),
+      ...(numeric(node.limitInfo?.creditsUpperLimit) !== null && { creditsUpperLimit: numeric(node.limitInfo.creditsUpperLimit) }),
+      ...(numeric(node.limitInfo?.courseNumUpperLimit) !== null && { courseUpperLimit: numeric(node.limitInfo.courseNumUpperLimit) }),
+      ...(node.external === true || (node.reference === true && courses.length === 0 && children.length === 0) ? { external: true } : {}),
+      courses, children };
   }
-  return { year: /^\d{4}$/.test(year) ? year : null,
+  return { id: infoMatch?.[1] ?? moduleIdMatch?.[1] ?? null,
+    year: /^\d{4}$/.test(year) ? year : null,
     requiredCredits: numeric(data.requireInfo?.requiredCredits)
       ?? (/^\d+(?:\.\d+)?$/.test(rawCredits) ? numeric(Number(rawCredits)) : null),
     modules: data.children.map(node => parse(node, 0)) };
@@ -402,6 +425,16 @@ const freeElectiveFloor = year => {
   return null;
 };
 
+function splitCoursePools(modules) {
+  for (const module of modules) {
+    if (module.courses.length > 0) {
+      module.requiredCourses = module.courses.filter(course => course.required === true);
+      module.electiveCourses = module.courses.filter(course => course.required !== true);
+    }
+    splitCoursePools(module.children);
+  }
+}
+
 function hasAnyCourses(module) {
   return module.courses.length > 0 || module.children.some(hasAnyCourses);
 }
@@ -686,13 +719,18 @@ function attachFreeElectives({ modules, grades, catalog, year }) {
 export function createTrainingPlan({ withSchoolContext, readGrades, readSelectedCourses, currentEpoch,
   readCourseCatalog: readCatalog = readCourseCatalog }) {
   return {
-    async read() {
+    async read(input = {}) {
+      const requestedPlanId = input?.planId === undefined || input?.planId === null
+        ? null : typeof input.planId === 'string' ? input.planId.trim() : '';
+      if (input?.planId !== undefined && input?.planId !== null && (!requestedPlanId || !PLAN_ID.test(requestedPlanId))) {
+        return { state: 'unavailable', message: '培养方案 ID 无效。' };
+      }
       const epoch = currentEpoch();
       const changed = () => currentEpoch() !== epoch;
       const disconnected = { state: 'not_connected' };
       let plan;
       try {
-        plan = await withSchoolContext(readAssignedPlan);
+        plan = await withSchoolContext(context => readAssignedPlan(context, requestedPlanId));
       } catch (error) {
         if (changed() || ['SCHOOL_NOT_CONNECTED', 'authentication_required'].includes(error?.code)) return disconnected;
         if (['SCHOOL_MFA_REQUIRED', 'SCHOOL_LOGIN_PENDING'].includes(error?.code)) return { state: 'pending' };
@@ -711,6 +749,8 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
       const comparable = grades?.trainTypeId === 1 && Array.isArray(grades.grades) && grades.detailsOmitted !== true;
       let catalog = null;
       let freeElectives = unavailableFreeElectives();
+      const hiddenGradeCount = comparable
+        ? grades.grades.filter(row => row?.visible === false).length : 0;
       if (comparable) {
         const planCodes = collectRequirementCodes(plan.modules);
         const codes = new Set();
@@ -729,13 +769,16 @@ export function createTrainingPlan({ withSchoolContext, readGrades, readSelected
         supplementFourHistory(plan.modules, plan.year, catalog);
         matchCourses(plan.modules, grades, selection);
         attachProgress(plan.modules, grades);
+        splitCoursePools(plan.modules);
         freeElectives = attachFreeElectives({ modules: plan.modules, grades, catalog, year: plan.year });
       } else {
         markProgressUnavailable(plan.modules);
       }
-      return { state: 'ok', ...plan, freeElectives, progress: {
-        state: comparable ? 'ok' : 'unavailable', passedCredits: comparable ? numeric(grades.overview?.passedCredits) : null
-      } };
+      return { state: 'ok', ...plan, freeElectives,
+        ...(hiddenGradeCount > 0 && { hiddenGradeCount }),
+        progress: {
+          state: comparable ? 'ok' : 'unavailable', passedCredits: comparable ? numeric(grades.overview?.passedCredits) : null
+        } };
     }
   };
 }

@@ -280,6 +280,31 @@ test('empty exam table is an explicit empty result, not an error', async () => {
   assert.deepEqual(result.entries, []);
 });
 
+test('exams parse seat, teacher and course code and keep unannounced rows listed', async () => {
+  const headers = [...HEADERS, '座位号', '任课教师', '课程编号'];
+  const table = examTable([
+    ['A.01', '期末考试', '线性代数', '2026-11-07 14:30~16:30', '101', '一教', '东区', '闭卷', 'A12', '李老师', 'MATH1009'],
+    ['A.02', '期末考试', '待定课程', '待定', '', '', '', '另行通知', 'B03', '王老师', 'PHYS1001']
+  ], headers);
+  const { exams } = makeExams(fixture({ table }));
+  const result = await exams.read({ from: '2026-11-01', through: '2026-11-30' });
+  assert.equal(result.state, 'ok');
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].seat, 'A12');
+  assert.equal(result.entries[0].teacher, '李老师');
+  assert.equal(result.entries[0].courseCode, 'MATH1009');
+  assert.equal(result.entries[0].note, '闭卷');
+  assert.equal(result.unscheduled, 1);
+  assert.equal(result.unscheduledExams.length, 1);
+  const pending = result.unscheduledExams[0];
+  assert.equal(pending.title, '待定课程');
+  assert.equal(pending.unscheduled, true);
+  assert.equal(pending.seat, 'B03');
+  assert.equal(pending.teacher, '王老师');
+  assert.equal(pending.courseCode, 'PHYS1001');
+  assert.equal(pending.note, '另行通知');
+});
+
 test('an unchanged old cache is not invented when the table or headers disappear', async () => {
   const noTable = makeExams(fixture({ table: '<html><body>changed</body></html>' })).exams;
   await expectCode(noTable.read({ from: '2026-11-01', through: '2026-11-30' }), 'incompatible');

@@ -14,7 +14,7 @@ const BASE_BUILTIN_PLUGINS = [
     tier: 'builtin',
     quickLinks: [],
     hostOps: ['import', 'forget', 'save', 'agenda', 'agenda-local', 'demo-agenda', 'item-find', 'item-mutate'],
-    mcpOps: ['calendar-list', 'calendar-edit', 'campus_agenda'],
+    mcpOps: ['calendar-list', 'calendar-edit', 'calendar-trash', 'campus_agenda'],
     nativeTools: ['campus_save_event'],
     accountSources: []
   },

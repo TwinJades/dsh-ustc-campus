@@ -72,7 +72,7 @@ const bbRow = (id, title, courseTitle, date, time, extra = {}) => ({
   ...extra
 });
 
-const PRIVATE = /PRIVATE|school_1|res_1|local_6|demo_1|bb_\d|dueAt|submittedAt|jw\.ustc\.edu\.cn\/private|bb\.ustc\.edu\.cn\/private|terms|notes/;
+const PRIVATE = /PRIVATE-TEACHER|dueAt|jw\.ustc\.edu\.cn\/private|bb\.ustc\.edu\.cn\/private|terms/;
 
 test('campus_agenda 合并课表、考试、预约、本地事项与作业截止，并按日期时间排序', async () => {
   const entries = [
@@ -111,23 +111,23 @@ test('campus_agenda 合并课表、考试、预约、本地事项与作业截止
     '高等数学', '自习', '研讨间预约', '跨夜活动', '交报告', '校庆', '期末考试', '数值作业'
   ]);
   assert.deepEqual(result.items[0], {
-    title: '高等数学', kind: 'course', source: '学校教务', date: '2026-12-07',
+    id: 'school_1', title: '高等数学', kind: 'course', source: '学校教务', date: '2026-12-07',
     location: '二教 201', startTime: '08:00', endTime: '09:40', endDate: '2026-12-07'
   });
   assert.deepEqual(result.items[3], {
-    title: '跨夜活动', kind: 'event', source: '本地日程', date: '2026-12-07',
-    startTime: '23:00', endTime: '01:00', endDate: '2026-12-08'
+    id: 'local_1', title: '跨夜活动', kind: 'event', source: '本地日程', date: '2026-12-07',
+    startTime: '23:00', endTime: '01:00', endDate: '2026-12-08', notes: 'PRIVATE-NOTE'
   });
   assert.deepEqual(result.items[4], {
-    title: '交报告', kind: 'task', source: '本地日程', date: '2026-12-07', startTime: '23:59', status: '截止'
+    id: 'local_3', title: '交报告', kind: 'task', source: '本地日程', date: '2026-12-07', startTime: '23:59', status: '截止'
   });
-  assert.deepEqual(result.items[5], { title: '校庆', kind: 'event', source: '本地日程', date: '2026-12-08', location: '全校' });
+  assert.deepEqual(result.items[5], { id: 'local_2', title: '校庆', kind: 'event', source: '本地日程', date: '2026-12-08', location: '全校' });
   assert.deepEqual(result.items[6], {
-    title: '期末考试', kind: 'exam', source: '学校教务', date: '2026-12-08',
+    id: 'school_2', title: '期末考试', kind: 'exam', source: '学校教务', date: '2026-12-08',
     location: '第三教学楼', startTime: '14:00', endTime: '16:00', endDate: '2026-12-08'
   });
   assert.deepEqual(result.items[7], {
-    title: '数值作业', courseTitle: '数值分析', date: '2026-12-08', startTime: '23:59',
+    id: 'bb_1', title: '数值作业', courseTitle: '数值分析', date: '2026-12-08', startTime: '23:59',
     kind: 'assignment', source: 'Blackboard', status: '待提交'
   });
 
@@ -201,8 +201,25 @@ test('campus_agenda 按标题、地点、课程名筛选关键词，可附未排
   const withUnscheduled = plain(await query('campus_agenda', { ...range, includeUnscheduled: true, limit: 50 }));
   assert.equal(withUnscheduled.total, 33);
   assert.deepEqual(withUnscheduled.items.at(-1), {
-    title: '未排期任务', kind: 'task', source: '本地日程', date: null, status: '待完成'
+    id: 'u1', title: '未排期任务', kind: 'task', source: '本地日程', date: null, status: '待完成'
   });
+});
+
+test('campus_agenda keeps submitted BB assignments by default and filters them on request', async () => {
+  const range = { from: '2026-12-07', through: '2026-12-08' };
+  const open = [bbRow('bb_1', '待交作业', '数值分析', '2026-12-08', '23:59')];
+  const completed = [
+    { ...bbRow('bb_2', '已交作业', '数值分析', '2026-12-08', '22:00'), done: true, doneReason: 'submitted', status: 'submitted' },
+    { ...bbRow('bb_3', '本地完成', '数值分析', '2026-12-08', '21:00'), done: true, doneReason: 'local', status: 'not_submitted' }
+  ];
+  const { query } = makePlanner({ agenda: agendaOf({ ...range, open, completed }) });
+  const all = plain(await query('campus_agenda', range));
+  assert.deepEqual(all.items.map((row) => [row.id, row.title, row.status]), [
+    ['bb_2', '已交作业', '校方已提交'],
+    ['bb_1', '待交作业', '待提交']
+  ]);
+  const filtered = plain(await query('campus_agenda', { ...range, includeSubmitted: false }));
+  assert.deepEqual(filtered.items.map((row) => row.title), ['待交作业']);
 });
 
 test('campus_agenda 逐项标出未完整或过期的来源，含本地日历被截断与告警', async () => {

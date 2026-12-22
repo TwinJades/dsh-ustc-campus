@@ -438,6 +438,7 @@ export function parseExamTable(html, { from, through } = {}) {
 
   const dataRows = rows.filter((_, index) => index !== headerIndex);
   const entries = [];
+  const unscheduledExams = [];
   let totalOnPage = 0;
   let outsideRange = 0;
   let unscheduled = 0;
@@ -446,6 +447,13 @@ export function parseExamTable(html, { from, through } = {}) {
 
   for (const row of dataRows) {
     const cell = cellReader(row, columns, $);
+    const cellAny = (names, maxLength = MAX_FIELD_CHARS) => {
+      for (const name of names) {
+        const value = cell(name, maxLength);
+        if (value) return value;
+      }
+      return '';
+    };
     const rawCourse = cell('课程名称', MAX_COURSE_CHARS);
     if (!rawCourse) {
       const any = $(row).find('td').toArray().some((td) => cleanText(cellText($, td), 1));
@@ -456,13 +464,34 @@ export function parseExamTable(html, { from, through } = {}) {
 
     const lessonCode = cell('课堂号');
     const examType = cell('考试类型');
+    const seat = cellAny(['座位号', '座号', '座位'], 40);
+    const teacher = cellAny(['任课教师', '授课教师', '教师'], 200);
+    const courseCode = cellAny(['课程编号', '课程代码', '课程号'], 64);
+    const room = cell('考场');
+    const building = cell('教学楼');
+    const campus = cell('考场所在校区');
+    const note = cell('考试说明', MAX_NOTE_CHARS);
+    const location = [campus, building, room].filter(Boolean).join(' ');
+    const baseEntry = {
+      kind: 'exam',
+      course: rawCourse,
+      title: rawCourse,
+      lessonCode,
+      examType,
+      ...(seat && { seat }),
+      ...(teacher && { teacher }),
+      ...(courseCode && { courseCode }),
+      room,
+      building,
+      campus,
+      location,
+      note,
+      source: EXAM_SOURCE
+    };
     const timeText = cell('日期时间', 120);
-    if (!timeText) {
+    if (!timeText || UNANNOUNCED.test(timeText)) {
       unscheduled += 1;
-      continue;
-    }
-    if (UNANNOUNCED.test(timeText)) {
-      unscheduled += 1;
+      unscheduledExams.push({ ...baseEntry, unscheduled: true });
       continue;
     }
 
@@ -480,28 +509,13 @@ export function parseExamTable(html, { from, through } = {}) {
       continue;
     }
 
-    const room = cell('考场');
-    const building = cell('教学楼');
-    const campus = cell('考场所在校区');
-    const note = cell('考试说明', MAX_NOTE_CHARS);
-    const location = [campus, building, room].filter(Boolean).join(' ');
     entries.push({
-      kind: 'exam',
-      course: rawCourse,
-      title: rawCourse,
-      lessonCode,
-      examType,
+      ...baseEntry,
       date: period.date,
       start: period.start,
       end: period.end,
       startTime: period.startTime,
-      endTime: period.endTime,
-      room,
-      building,
-      campus,
-      location,
-      note,
-      source: EXAM_SOURCE
+      endTime: period.endTime
     });
   }
 
@@ -519,6 +533,7 @@ export function parseExamTable(html, { from, through } = {}) {
 
   return {
     entries,
+    unscheduledExams,
     totalOnPage,
     outsideRange,
     unscheduled,
@@ -621,6 +636,7 @@ export function createExams({ withSchoolContext, cache, observeCheck = null, cur
         totalOnPage: parsed.totalOnPage,
         outsideRange: parsed.outsideRange,
         unscheduled: parsed.unscheduled,
+        unscheduledExams: parsed.unscheduledExams,
         incomplete: parsed.incomplete,
         invalid: parsed.invalid,
         complete: parsed.complete,

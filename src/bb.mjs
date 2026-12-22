@@ -31,6 +31,8 @@ const MAX_FILES = 10;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_COMMENT_CHARS = 10_000;
 const MAX_DESCRIPTION_CHARS = 3_000;
+const MAX_SUBMISSION_SUMMARY = 500;
+const MAX_ATTACHMENTS = 50;
 const MAX_TITLE_CHARS = 300;
 const REQUEST_TIMEOUT_MS = 12_000;
 const REVIEW_TIMEOUT_MS = 8_000;
@@ -99,6 +101,64 @@ function normalizeLink(raw) {
   result.search = '';
   for (const [key, value] of kept) result.searchParams.append(key, value);
   return result.href;
+}
+
+function parsePointsPossible(value) {
+  const text = cleanText(value, 20_000);
+  if (!text) return null;
+  const patterns = [
+    /(?:满分|满分分数|最大分值|总分|总成绩|分值|总分值|Possible\s+Points?|Total\s+Points?|Points?\s+Possible|Total|Worth)\s*[:：]?\s*(\d+(?:\.\d+)?)/i,
+    /(\d+(?:\.\d+)?)\s*(?:分(?!钟)|points?\b|pts?\b)/i
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const number = Number(match[1]);
+    if (Number.isFinite(number) && number >= 0) return number;
+  }
+  return null;
+}
+
+function isBbFileUrl(url) {
+  if (!BB_HOSTS.has(url.hostname)) return false;
+  return url.pathname.startsWith('/bbcswebdav/')
+    || url.pathname === '/webapps/blackboard/execute/content/file';
+}
+
+function fileNameFromUrl(url) {
+  const segment = url.pathname.split('/').filter(Boolean).at(-1) ?? '';
+  try {
+    return cleanText(decodeURIComponent(segment));
+  } catch {
+    return cleanText(segment);
+  }
+}
+
+function parseAttachmentLinks($, root, base, exclude = null) {
+  const out = [];
+  const seen = new Set();
+  const anchors = $(root).find('a[href]').toArray();
+  if ($(root).is('a[href]')) anchors.unshift($(root)[0]);
+  for (const anchor of anchors) {
+    if (exclude && exclude(anchor)) continue;
+    let url;
+    try {
+      url = safeUrl(normalizeLink($(anchor).attr('href') ?? ''));
+    } catch {
+      continue;
+    }
+    if (!isBbFileUrl(url) || seen.has(url.href)) continue;
+    seen.add(url.href);
+    const image = $(anchor).find('img[alt]').first();
+    const name = cleanText($(anchor).text())
+      || cleanText($(anchor).attr('title'))
+      || cleanText(image.attr('alt'))
+      || fileNameFromUrl(url)
+      || '附件';
+    out.push({ name, url: url.href });
+    if (out.length >= MAX_ATTACHMENTS) break;
+  }
+  return out;
 }
 
 function inCourse(url, courseId) {
@@ -291,6 +351,29 @@ function parsePortalTerm(html) {
   return current;
 }
 
+function parseCourseInstructors($, holder, holderText) {
+  const names = [];
+  const push = (raw) => {
+    for (const part of String(raw ?? '').split(/[,，、;；]/)) {
+      const name = cleanText(part, 80);
+      if (name && !names.includes(name)) names.push(name);
+    }
+  };
+  holder.find('[id], [class], [data-role]').each((_, node) => {
+    if (node.tagName === 'a') return;
+    const item = $(node);
+    const attrs = `${item.attr('id') ?? ''} ${item.attr('class') ?? ''} ${item.attr('data-role') ?? ''}`;
+    if (!/instructor|teacher|staff|faculty/i.test(attrs)) return;
+    const text = cleanText(item.text(), 300);
+    if (text) push(text);
+  });
+  for (const line of holderText.split('\n')) {
+    const match = /^(?:授课教师|任课教师|教师|老师|Instructors?|Teachers?|Staff)\s*[:：]\s*(.+)$/i.exec(line);
+    if (match) push(match[1]);
+  }
+  return names.slice(0, 10);
+}
+
 function parseCourses(html) {
   const $ = load(html);
   const courses = new Map();
@@ -323,12 +406,43 @@ function parseCourses(html) {
           }
         }
       }
+      const anchorNode = $(anchor);
+      let holder = anchorNode.closest('li, tr, article').first();
+      if (!holder.length) {
+        const parent = anchorNode.parent();
+        const tag = parent.length ? String(parent[0].tagName ?? '').toLowerCase() : '';
+        holder = parent.length && !['body', 'html', 'ul', 'ol', 'table', 'tbody', 'main'].includes(tag)
+          && cleanText(parent.text(), 3000).length <= 1200 ? parent : anchorNode;
+      }
+      const holderLines = cardText($, holder);
+      const holderText = holderLines.join('\n');
+      const holderAttrs = `${holder.attr('id') ?? ''} ${holder.attr('class') ?? ''}`;
+      const disabled = anchorNode.attr('aria-disabled') === 'true'
+        || /(?:^|[\s_-])(?:unavailable|disabled|inactive|closed)(?:$|[\s_-])/i.test(`${anchorNode.attr('class') ?? ''} ${holderAttrs}`)
+        || /(?:课程不可用|不可用|未开放|已关闭|\bunavailable\b|\bdisabled\b)/i.test(holderText);
+      let status = '';
+      const statusNode = holder.find('[id], [class]').filter((_, node) => {
+        if (node === anchor) return false;
+        const item = $(node);
+        return /(?:^|[\s_-])(?:status|availability|state)(?:$|[\s_-])/i.test(`${item.attr('id') ?? ''} ${item.attr('class') ?? ''}`);
+      }).first();
+      if (statusNode.length) status = cleanText(statusNode.text(), 100);
+      if (!status) {
+        const statusMatch = /(?:课程状态|状态|Status|Availability)\s*[:：]\s*([^\n]{1,100})/i.exec(holderText);
+        if (statusMatch) status = cleanText(statusMatch[1], 100);
+      }
+      const available = !(disabled || /不可用|unavailable|已关闭|disabled/i.test(status));
+      const instructors = parseCourseInstructors($, holder, holderText);
       courses.set(identifier, {
         courseId: identifier,
         title,
         path: `${url.pathname}${url.search}`,
+        url: url.href,
         term: term ?? null,
-        courseCode: identity.courseCode
+        courseCode: identity.courseCode,
+        instructors,
+        available,
+        status: status || null
       });
     }
   });
@@ -383,8 +497,13 @@ function parseAssignments(html, courseId) {
     seen.add(contentId);
     const parentList = $(anchor).closest('li');
     const card = parentList.length ? parentList : $(anchor).closest('div');
-    const lines = cardText($, card.length ? card : $(anchor));
-    const description = lines.join('\n').slice(0, MAX_DESCRIPTION_CHARS);
+    const container = card.length ? card : $(anchor);
+    const lines = cardText($, container);
+    const anchorText = cleanText($(anchor).text());
+    const descriptionText = lines.filter((line) => line !== anchorText).join('\n');
+    const description = descriptionText.slice(0, MAX_DESCRIPTION_CHARS);
+    const pointsPossible = parsePointsPossible(lines.join('\n'));
+    const instructorAttachments = parseAttachmentLinks($, container, `${BB_ORIGIN}/`);
     const hasDateTime = (line) => /\d{1,4}[-/年.]\d{1,2}|\d{1,2}:\d{2}/.test(line);
     const dueLineScore = (line) => {
       if (!hasDateTime(line)) return 0;
@@ -398,11 +517,16 @@ function parseAssignments(html, courseId) {
     assignments.push({
       courseId,
       contentId,
-      title: cleanText($(anchor).text()),
+      title: anchorText,
       description,
-      descriptionTruncated: lines.join('\n').length > MAX_DESCRIPTION_CHARS,
+      descriptionTruncated: descriptionText.length > MAX_DESCRIPTION_CHARS,
       dueText: dueLines,
       dueTextAvailable: dueLines.length > 0,
+      pointsPossible,
+      instructorAttachments,
+      instructorAttachmentCount: instructorAttachments.length,
+      submissionTextSummary: null,
+      submissionAttemptCount: null,
       submissionState: 'not_checked',
       attemptOpened: false,
       entryPath: `${url.pathname}${url.search}`
@@ -474,6 +598,16 @@ async function listAssignmentsInternal(context, courseId, maxPages, limit, check
           attemptTimeText: review.attemptTimeText ?? null,
           attachmentCount: review.attachmentCount ?? 0,
           lateLabelPresent: Boolean(review.lateLabelPresent),
+          description: review.description ?? item.description,
+          descriptionTruncated: review.description
+            ? Boolean(review.descriptionTruncated) : item.descriptionTruncated,
+          pointsPossible: review.pointsPossible ?? item.pointsPossible ?? null,
+          instructorAttachments: review.instructorAttachments?.length
+            ? review.instructorAttachments : (item.instructorAttachments ?? []),
+          instructorAttachmentCount: review.instructorAttachments?.length
+            ? review.instructorAttachments.length : (item.instructorAttachmentCount ?? 0),
+          submissionTextSummary: review.submissionTextSummary ?? null,
+          submissionAttemptCount: review.submissionAttemptCount ?? null,
           dueText: mergedDueText,
           dueTextAvailable: mergedDueText.length > 0,
           dueAt: review.dueAt ?? null
@@ -562,6 +696,122 @@ export function submittedEpoch(text) {
   return epoch === null ? null : epoch;
 }
 
+const REQUIREMENT_METADATA_LINE = /^(?:截止日期|截止时间|最后提交时限|提交时限|Due Date|满分|满分分数|总分|总分值|Possible\s+Points?|Total\s+Points?|Points?\s+Possible|Worth|Total)\b/i;
+
+function selectionLines($, selection, removeForm = false) {
+  const copy = selection.clone();
+  if (removeForm) copy.find('#uploadAssignmentFormId').remove();
+  copy.find('script, style, template, noscript, iframe, object, svg, input, textarea, select').remove();
+  copy.find('br').replaceWith('\n');
+  copy.find('p, div, li, tr, h1, h2, h3, h4, h5, h6').each((_, node) => {
+    $(node).append('\n');
+  });
+  return copy.text().split(/\n+/)
+    .map((line) => cleanText(line, MAX_DESCRIPTION_CHARS))
+    .filter(Boolean);
+}
+
+function extractRequirementDescription($) {
+  const hasForm = $('#uploadAssignmentFormId').length > 0;
+  let scope = $('body [id], body [class]').filter((_, node) => {
+    if ($(node).is('#uploadAssignmentFormId') || $(node).closest('#uploadAssignmentFormId').length) return false;
+    const item = $(node);
+    return /(?:assignmentDescription|assignment_instructions|assignmentInstructions|assignmentBody|contentBody|vtbegenerated)/i
+      .test(`${item.attr('id') ?? ''} ${item.attr('class') ?? ''}`);
+  }).first();
+  if (!scope.length && hasForm) scope = $('#contentPanel, #content').first();
+  if (!scope.length) return { description: null, descriptionTruncated: false };
+  const lines = selectionLines($, scope, hasForm);
+  const filtered = lines.filter((line) => !REQUIREMENT_METADATA_LINE.test(line)
+    && !/^截止(?:日期|时间)\s*[:：]?/.test(line));
+  const full = filtered.join('\n');
+  return {
+    description: full ? full.slice(0, MAX_DESCRIPTION_CHARS) : null,
+    descriptionTruncated: full.length > MAX_DESCRIPTION_CHARS
+  };
+}
+
+function extractSubmissionText($, form, history) {
+  if (form && form.length) {
+    const parts = form.find('textarea, input').toArray().map((node) => {
+      const item = $(node);
+      const attrs = `${item.attr('name') ?? ''} ${item.attr('id') ?? ''}`;
+      if (!/studentSubmission|student_commentstext|studentComment/i.test(attrs)) return '';
+      const value = node.tagName === 'textarea' ? item.text() : item.attr('value') ?? '';
+      return String(value ?? '').trim();
+    }).filter(Boolean);
+    return parts.length ? cleanText(parts.join(' '), MAX_SUBMISSION_SUMMARY) : null;
+  }
+  if (history) {
+    const node = $('#currentAttempt_submission, #currentAttempt_submissionText').first();
+    const target = node.length ? node : $('body [id], body [class]').filter((_, el) => {
+      const item = $(el);
+      return /submissionText|studentSubmission|submission_text|studentText/i.test(`${item.attr('id') ?? ''} ${item.attr('class') ?? ''}`);
+    }).first();
+    if (target.length) {
+      const copy = target.clone();
+      copy.find('a.attachment').remove();
+      const text = cleanText(copy.text(), MAX_SUBMISSION_SUMMARY);
+      return text || null;
+    }
+  }
+  return null;
+}
+
+function extractSubmissionAttemptCount($, form, history, hasAttempt) {
+  let list = $('#currentAttempt_attemptList').first();
+  if (!list.length) {
+    list = $('select, ul, ol, table').filter((_, el) => {
+      const item = $(el);
+      const attrs = `${item.attr('id') ?? ''} ${item.attr('class') ?? ''} ${item.attr('name') ?? ''}`;
+      if (/submission/i.test(attrs)) return false;
+      return /(?:attempt|提交尝试|作答)/i.test(attrs);
+    }).first();
+  }
+  if (list.length) {
+    let count = 0;
+    if (list.is('select')) count = list.find('option').length;
+    else if (list.is('table')) count = list.find('tr').filter((_, row) => $(row).find('td, th').length > 0).length;
+    else count = list.find('li').length;
+    if (count > 0) return count;
+  }
+  const options = $('option').filter((_, el) => {
+    const item = $(el);
+    return /attempt/i.test(`${item.attr('id') ?? ''} ${item.attr('name') ?? ''}`);
+  });
+  if (options.length > 0) return options.length;
+  if (!history) return 0;
+  return hasAttempt ? 1 : 0;
+}
+
+function extractReviewExtras($, form, history, hasAttempt) {
+  const requirement = extractRequirementDescription($);
+  const root = $('body').length ? $('body') : $.root();
+  const copy = root.clone();
+  copy.find('#uploadAssignmentFormId').remove();
+  copy.find('script, style, template, noscript, iframe, object, svg').remove();
+  const pointsText = copy.text();
+  const instructorAttachments = parseAttachmentLinks($, root, `${BB_ORIGIN}/`, (node) => {
+    const item = $(node);
+    if (item.closest('#uploadAssignmentFormId').length) return true;
+    if (item.closest('#currentAttempt_submissionList').length) return true;
+    return item.parents().toArray().some((parent) => {
+      if (parent.tagName === 'html' || parent.tagName === 'body') return false;
+      const nodeItem = $(parent);
+      return /feedback|comment/i.test(`${nodeItem.attr('id') ?? ''} ${nodeItem.attr('class') ?? ''}`);
+    });
+  });
+  return {
+    description: requirement.description,
+    descriptionTruncated: requirement.descriptionTruncated,
+    pointsPossible: parsePointsPossible(pointsText),
+    instructorAttachments,
+    instructorAttachmentCount: instructorAttachments.length,
+    submissionTextSummary: extractSubmissionText($, form, history),
+    submissionAttemptCount: extractSubmissionAttemptCount($, form, history, hasAttempt)
+  };
+}
+
 function parseReview(html, { includeAttachmentNames = false, assignment = null } = {}) {
   const $ = load(html);
   const heading = $('#pageTitleHeader');
@@ -575,10 +825,17 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
     uploadedByThisCall: false,
     submittedByThisCall: false,
     uploadSupported: false,
-    contentIsUntrusted: true
+    contentIsUntrusted: true,
+    description: null,
+    descriptionTruncated: false,
+    pointsPossible: null,
+    instructorAttachments: [],
+    instructorAttachmentCount: 0,
+    submissionTextSummary: null,
+    submissionAttemptCount: null
   };
+  const form = $('#uploadAssignmentFormId').first();
   if (!history) {
-    const form = $('#uploadAssignmentFormId').first();
     if (form.length) {
       let target = null;
       try {
@@ -608,8 +865,10 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
         const uploadSupported = form.find('#newFile_chooseLocalFile').length > 0
           && form.find('input[name="bottom_提交"][type="submit"]').length > 0;
         const isBlankForm = !hasAttemptId && draftAttachments === 0 && !hasTextDraft;
+        const extras = extractReviewExtras($, form, false, false);
         return {
           ...result,
+          ...extras,
           pageKind: isBlankForm ? 'upload_form' : 'upload_form_draft',
           submissionState: isBlankForm ? 'not_submitted' : 'draft_present',
           submitted: false,
@@ -628,6 +887,7 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
     }
     return {
       ...result,
+      ...extractReviewExtras($, form.length ? form : null, false, false),
       nextAction: 'verify_page_template_before_proceeding',
       note: '该作业页面结构暂未适配，无法判定提交状态，请打开 Blackboard 原页查看。'
     };
@@ -645,6 +905,7 @@ function parseReview(html, { includeAttachmentNames = false, assignment = null }
   const attachments = $('#currentAttempt_submissionList a.attachment');
   const next = {
     ...result,
+    ...extractReviewExtras($, null, true, Boolean(attempt.length)),
     submissionState: attempt.length ? 'historical_attempt_present' : 'unknown',
     dueText: due,
     dueTextAvailable: due.length > 0,
@@ -775,17 +1036,35 @@ async function readAssignmentAgenda(context, scope = null) {
     try {
       const page = await fetchPage(context, entry.url, { timeout: REVIEW_TIMEOUT_MS, stopAt });
       const review = parseReview(page.text, { assignment: entry.assignment });
+      const submitted = confirmedSubmission(review);
       return {
         ...entry,
         dueAt: review.dueAt ?? entry.dueAt,
-        status: review.submissionState,
-        submitted: confirmedSubmission(review),
+        status: submitted ? 'submitted' : review.submissionState,
+        submitted,
         submittedAt: review.attemptTimeText ?? null,
-        submittedAtMs: submittedEpoch(review.attemptTimeText)
+        submittedAtMs: submittedEpoch(review.attemptTimeText),
+        description: review.description ?? entry.assignment.description ?? null,
+        attachmentCount: review.attachmentCount ?? 0,
+        instructorAttachmentCount: review.instructorAttachmentCount
+          ?? entry.assignment.instructorAttachmentCount ?? 0,
+        pointsPossible: review.pointsPossible ?? entry.assignment.pointsPossible ?? null,
+        lateLabelPresent: Boolean(review.lateLabelPresent),
+        submissionAttemptCount: review.submissionAttemptCount ?? null
       };
     } catch (error) {
       if (error instanceof BbError && error.code === 'authentication_required') throw error;
-      return { ...entry, status: 'unknown', timedOut: false };
+      return {
+        ...entry,
+        status: 'unknown',
+        timedOut: false,
+        description: entry.assignment.description ?? null,
+        attachmentCount: 0,
+        instructorAttachmentCount: entry.assignment.instructorAttachmentCount ?? 0,
+        pointsPossible: entry.assignment.pointsPossible ?? null,
+        lateLabelPresent: false,
+        submissionAttemptCount: null
+      };
     }
   });
 
@@ -801,23 +1080,40 @@ async function readAssignmentAgenda(context, scope = null) {
     const title = cleanText(entry.assignment.title);
     if (!title) continue;
     const id = `bb_${entry.course.courseId}:${entry.assignment.contentId}`;
+    const description = entry.description ? cleanText(entry.description, 300) : '';
+    const common = {
+      id,
+      title,
+      courseId: entry.course.courseId,
+      contentId: entry.assignment.contentId,
+      courseTitle: cleanText(entry.course.title),
+      source: 'Blackboard',
+      status: entry.status,
+      submitted: entry.submitted === true,
+      ...(description ? { description } : {}),
+      ...(typeof entry.attachmentCount === 'number' ? { attachmentCount: entry.attachmentCount } : {}),
+      ...(typeof entry.instructorAttachmentCount === 'number'
+        ? { instructorAttachmentCount: entry.instructorAttachmentCount } : {}),
+      ...(typeof entry.pointsPossible === 'number' ? { pointsPossible: entry.pointsPossible } : {}),
+      lateLabelPresent: Boolean(entry.lateLabelPresent),
+      ...(typeof entry.submissionAttemptCount === 'number'
+        ? { submissionAttemptCount: entry.submissionAttemptCount } : {})
+    };
     if (!entry.dueAt) {
-      undated.push({id, title, courseTitle:cleanText(entry.course.title), status:entry.status, submitted:entry.submitted === true});
+      undated.push(common);
       continue;
     }
     const submittedAt = entry.submittedAt ? cleanText(entry.submittedAt, 200) : null;
     const submittedAtMs = submittedEpoch(entry.submittedAt);
+    const time = entry.dueAt.slice(11, 16);
     items.push({
-      id,
-      title,
-      courseTitle: cleanText(entry.course.title),
-      source: 'Blackboard',
+      ...common,
       dueAt: entry.dueAt,
       date: entry.dueAt.slice(0, 10),
-      time: entry.dueAt.slice(11, 16),
+      time,
+      startTime: time,
       url: entry.url ?? new URL(entry.course.path, BB_ORIGIN).href,
-      submitted: entry.submitted === true,
-      status: entry.status,
+      ...(entry.submitted === true ? { doneReason: 'submitted' } : {}),
       ...(submittedAt ? { submittedAt, ...(submittedAtMs === null ? {} : { submittedAtMs }) } : {})
     });
   }

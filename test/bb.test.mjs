@@ -824,14 +824,113 @@ test('BB agenda reports exact todo deadlines and only confirmed submissions as s
   assert.equal(result.complete, false);
   assert.deepEqual(result.items.map(({ title, date, time, courseTitle, submitted, status }) =>
     [title, date, time, courseTitle, submitted, status]), [
-    ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'historical_attempt_present'],
+    ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'submitted'],
     ['多时间歧义', '2026-12-07', '05:00', '课程 A 2026FA', false, 'not_submitted']
   ]);
   assert.equal(result.items[0].submittedAt, '26-12-3 上午10:00');
   assert.equal(result.items[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
   assert.equal(result.items.filter((row) => row.submitted).length, 1);
+  assert.equal(result.items[1].pointsPossible, 100);
+  assert.equal(result.items[0].submissionAttemptCount, 1);
+  assert.equal(result.items[0].lateLabelPresent, false);
   assert.deepEqual(reviewPaths.sort(), ['_20_1', '_20_2', '_20_3', '_20_4']);
   assert.equal(new URL(result.items[0].url).searchParams.get('content_id'), '_20_1');
+});
+
+test('BB exposes course instructors/state and assignment requirements, points and attachments', async () => {
+  const html = (text = '') => ({
+    status: () => 200,
+    headers: () => ({ 'content-type': 'text/html' }),
+    text: async () => text
+  });
+  const context = {
+    request: {
+      async get(url) {
+        const parsed = new URL(url);
+        if (parsed.pathname.includes('/portal/')) {
+          return html(`<ul><li class="course-entry">
+            <a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">CS101.01.2026FA: 算法设计</a>
+            <span class="instructor">张老师, 李老师</span><span class="course-status">已关闭</span>
+          </li></ul>`);
+        }
+        if (parsed.pathname.endsWith('/launcher')) {
+          return html(`<ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
+          </ul>`);
+        }
+        if (parsed.pathname.endsWith('/listContent.jsp')) {
+          return html(`<ul><li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=${CONTENT}&amp;mode=view">合成作业</a></h3>
+            <div>写实验报告</div><div>满分 100</div>
+            <a class="attachment" href="/bbcswebdav/pid-1-dt-content-rid-2_1/courses/x.pdf">实验说明.pdf</a>
+          </li></ul>`);
+        }
+        return html('');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
+  const courses = await bb.listCourses({ term: '2026FA' });
+  assert.equal(courses.courses.length, 1);
+  assert.equal(courses.courses[0].title, 'CS101.01.2026FA: 算法设计');
+  assert.deepEqual(courses.courses[0].instructors, ['张老师', '李老师']);
+  assert.equal(courses.courses[0].status, '已关闭');
+  assert.equal(courses.courses[0].available, false);
+  assert.match(courses.courses[0].url, /\/webapps\/blackboard\/execute\/launcher\?type=Course&id=_1_1$/);
+  const listing = await bb.listAssignments({ courseId: COURSE });
+  const item = listing.assignments[0];
+  assert.match(item.description, /写实验报告/);
+  assert.equal(item.description.includes('合成作业'), false);
+  assert.equal(item.pointsPossible, 100);
+  assert.equal(item.instructorAttachmentCount, 1);
+  assert.equal(item.instructorAttachments[0].name, '实验说明.pdf');
+  assert.match(item.instructorAttachments[0].url, /bbcswebdav/);
+});
+
+test('BB inspect reports requirement, points, instructor attachments, submission summary and attempt count', async () => {
+  const html = (text = '') => ({
+    status: () => 200,
+    headers: () => ({ 'content-type': 'text/html' }),
+    text: async () => text
+  });
+  const context = {
+    request: {
+      async get(url) {
+        const parsed = new URL(url);
+        if (parsed.pathname.endsWith('/launcher')) {
+          return html(`<ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
+          </ul>`);
+        }
+        if (parsed.pathname.endsWith('/listContent.jsp')) {
+          return html(`<ul><li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=${CONTENT}&amp;mode=view">合成作业</a></h3></li></ul>`);
+        }
+        if (parsed.pathname.endsWith('/uploadAssignment')) {
+          return html(`<html><body>
+            <h1 id="pageTitleHeader">复查提交历史记录: 合成作业</h1>
+            <div id="contentPanel"><div id="assignmentDescription">请提交实验报告</div><div>满分 50</div></div>
+            <div id="assignmentInfo"><h3>截止日期</h3><p>2099年1月1日 下午11:59</p></div>
+            <h3 id="currentAttempt_label"><span class="mainLabel">逾期提交</span><span class="dateStamp">26-12-2 上午10:00</span></h3>
+            <div id="currentAttempt_submission">我的回答<a class="attachment">draft.pdf</a></div>
+            <select id="currentAttempt_attemptList"><option>1</option><option>2</option></select>
+            <a class="attachment" href="/bbcswebdav/pid-1-dt-content-rid-2_1/courses/guide.pdf">教师说明.pdf</a>
+            <ul id="currentAttempt_submissionList"><li><a class="attachment">submitted.pdf</a></li></ul>
+          </body></html>`);
+        }
+        return html('');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
+  const result = await bb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
+  assert.equal(result.pageKind, 'submission_history');
+  assert.equal(result.description, '请提交实验报告');
+  assert.equal(result.pointsPossible, 50);
+  assert.equal(result.instructorAttachmentCount, 1);
+  assert.equal(result.instructorAttachments[0].name, '教师说明.pdf');
+  assert.equal(result.submissionTextSummary, '我的回答');
+  assert.equal(result.submissionAttemptCount, 2);
+  assert.equal(result.lateLabelPresent, true);
+  assert.equal(result.attachmentCount, 1);
 });
 
 function termAgendaContext(portal) {

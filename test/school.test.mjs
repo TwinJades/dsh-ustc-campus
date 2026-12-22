@@ -61,9 +61,10 @@ const DATED_ACTIVITIES = {
   studentTableVm: {
     activities: [
       {
-        lessonId: 1001, courseCode: 'CS1001', courseName: '秘密课程甲', room: '神秘教室',
+        lessonId: 1001, courseCode: 'CS1001', lessonCode: 'CS1001.01', courseName: '秘密课程甲', room: '神秘教室',
         building: '教学楼', campus: '西区', weekday: 5, weeksArray: [1, 2],
-        startDate: '14:00', endDate: '15:30', startUnit: 5, endUnit: 6
+        startDate: '14:00', endDate: '15:30', startUnit: 5, endUnit: 6,
+        teachers: ['张老师', '李老师'], credits: 3
       },
       {
         lessonId: 1002, courseCode: 'CS1002', courseName: '秘密课程乙', room: '另一间教室',
@@ -76,7 +77,8 @@ const DATED_ACTIVITIES = {
       },
       {
         lessonId: 1004, courseCode: 'CS1004', courseName: '自定义日期', room: '自定义教室',
-        weekday: 1, weeksArray: [2], selfDefineDate: true
+        building: '水上报告厅', campus: '东区', selfDefineDate: '2026-09-12',
+        startDate: '09:00', endDate: '10:00', teachers: [{ nameZh: '王老师' }]
       }
     ]
   }
@@ -965,7 +967,7 @@ test('agenda returns only platform-dated rows inside the requested range', async
   assert.equal(result.timezone, 'Asia/Shanghai');
   assert.equal(result.from, '2026-09-14');
   assert.equal(result.through, '2026-09-20');
-  assert.equal(result.complete, false, 'a self-defined date was not expanded');
+  assert.equal(result.complete, true, 'the self-defined date is expanded and outside this range');
   assert.deepEqual(result.entries.map((entry) => entry.date), ['2026-09-16', '2026-09-18']);
   assert.deepEqual(result.entries.map((entry) => entry.start), ['10:00', '14:00']);
   assert.equal(result.entries[1].end, '15:30');
@@ -973,10 +975,24 @@ test('agenda returns only platform-dated rows inside the requested range', async
   assert.equal(result.entries[1].building, '教学楼');
   assert.equal(result.entries[1].campus, '西区');
   assert.equal(result.entries[1].startUnit, 5);
-  assert.ok(result.warnings.includes('custom_dates_not_expanded:1'));
+  assert.equal(result.entries[1].endUnit, 6);
+  assert.equal(result.entries[1].courseCode, 'CS1001');
+  assert.equal(result.entries[1].lessonCode, 'CS1001.01');
+  assert.deepEqual(result.entries[1].teachers, ['张老师', '李老师']);
+  assert.equal(result.entries[1].teacher, '张老师、李老师');
+  assert.equal(result.entries[1].credits, 3);
+  assert.deepEqual(result.entries[1].weeks, [1, 2]);
+  assert.deepEqual(result.warnings, []);
+
+  const custom = await school.agenda({ from: '2026-09-12', through: '2026-09-12' });
+  assert.equal(custom.entries.length, 1);
+  assert.equal(custom.entries[0].title, '自定义日期');
+  assert.equal(custom.entries[0].date, '2026-09-12');
+  assert.deepEqual(custom.entries[0].teachers, ['王老师']);
+  assert.equal('weeks' in custom.entries[0], false);
 
   const serialized = JSON.stringify(result.entries);
-  for (const internal of ['lessonId', 'courseCode', 'CS1001', 'CS1002', '1001', '1002', '123456']) {
+  for (const internal of ['lessonId', '123456']) {
     assert.ok(!serialized.includes(internal), `agenda leaked internal field ${internal}`);
   }
   summaryLeakCheck(JSON.parse(readFileSync(join(dir, SCHOOL_STATUS_FILE), 'utf8')));

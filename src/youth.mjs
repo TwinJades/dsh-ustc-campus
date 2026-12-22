@@ -43,7 +43,13 @@ const API_BASE = `${YOUTH_ORIGIN}/login/wisdom-group-learning-bg/`;
 const CAS_ENTRY_URL = 'https://passport.ustc.edu.cn/login';
 const CAS_HOSTS = new Set(['passport.ustc.edu.cn', 'id.ustc.edu.cn']);
 const YOUTH_HOST = 'young.ustc.edu.cn';
-const ACTIVITY_IMAGE_PATH = /^\/login\/group\d+\/M\d{2}\/(?:[\da-f]{2}\/){2}[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|gif|avif)$/i;
+const MAX_TOOL_IMAGES = 50;
+const MAX_ATTACHMENTS = 100;
+const YOUTH_IMAGE_EXTENSION = '(?:[jJ][pP][eE]?[gG]|[pP][nN][gG]|[wW][eE][bB][pP]|[gG][iI][fF]|[aA][vV][iI][fF])';
+const YOUTH_IMAGE_PART = '(?:[A-Za-z0-9_-]|%(?!0[0-9A-Fa-f]|2[EeFf]|23|25|3[Ff]|5[Cc])[0-9A-Fa-f]{2})+';
+const YOUTH_IMAGE_SEGMENTS = `(?:${YOUTH_IMAGE_PART}/)*${YOUTH_IMAGE_PART}(?:\\.${YOUTH_IMAGE_PART})*\\.${YOUTH_IMAGE_EXTENSION}`;
+const YOUTH_IMAGE_PATH = new RegExp(`^/(?:(?:login/)?group\\d+/M\\d{2}/${YOUTH_IMAGE_SEGMENTS}|(?:login/)?(?:uploads?|ueditor|files|images?|pics?|static|assets|media|profile)/${YOUTH_IMAGE_SEGMENTS}|login/(?:sc-wisdom-group-learning|ustc-h5-product)/${YOUTH_IMAGE_SEGMENTS})$`);
+const CANCEL_DEADLINE_KEYS = ['cancelEt', 'cancelEndTime', 'cancelEndDate', 'cancelDeadline', 'cancelLimitTime'];
 const DEFAULT_TOKEN = 'kPBNkx0sSO3aIBaKDt9d2GJURVJfzFuP';
 const MAX_REDIRECT_HOPS = 8;
 const MAX_BODY_CHARS = 2_000_000;
@@ -114,29 +120,92 @@ function cleanText(value, max) {
   return cut.trim();
 }
 
+function extractHtmlMedia(value) {
+  const $ = load(value, {}, false);
+  $('script, style, template, noscript, iframe, object, svg, [hidden]').remove();
+  const images = [];
+  const seenImages = new Set();
+  const attachments = [];
+  const seenLinks = new Set();
+  $('img[src]').each((_, node) => {
+    const url = activityImageUrl($(node).attr('src'));
+    if (!url || seenImages.has(url) || images.length >= MAX_TOOL_IMAGES) return;
+    seenImages.add(url);
+    images.push(url);
+  });
+  $('a[href]').each((_, node) => {
+    const url = attachmentUrl($(node).attr('href'));
+    if (!url || seenLinks.has(url) || attachments.length >= MAX_ATTACHMENTS) return;
+    const image = $(node).find('img[alt]').first();
+    const label = cleanText($(node).text(), 200)
+      || cleanText($(node).attr('title'), 200)
+      || cleanText(image.attr('alt'), 200)
+      || url;
+    seenLinks.add(url);
+    attachments.push({ label, url });
+  });
+  $('br').replaceWith('\n');
+  $('p, div, section, article, h1, h2, h3, h4, h5, h6, blockquote, li, tr').before('\n').after('\n');
+  $('td, th').after(' ');
+  const text = $.root().text().split(/\r?\n/).map(line => cleanText(line, MAX_BODY_CHARS)).filter(Boolean).join('\n');
+  return { text, images, attachments };
+}
+
 function activityDescription(raw) {
+  let summary = null;
+  let truncated = false;
+  const images = [];
+  const seenImages = new Set();
+  const attachments = [];
+  const seenLinks = new Set();
   for (const value of [raw.conceive, raw.itemIntro, raw.remark]) {
     if (typeof value !== 'string' || !value.trim()) continue;
-    const $ = load(value, {}, false);
-    $('script, style, template, noscript, iframe, object, svg, [hidden]').remove();
-    $('br').replaceWith('\n');
-    $('p, div, section, article, h1, h2, h3, h4, h5, h6, blockquote, li, tr').before('\n').after('\n');
-    $('td, th').after(' ');
-    const text = $.root().text().split(/\r?\n/).map(line => cleanText(line, MAX_BODY_CHARS)).filter(Boolean).join('\n');
-    if (text) return { summary: text.slice(0, MAX_DESCRIPTION_CHARS).replace(/[\uD800-\uDBFF]$/, ''), ...(text.length > MAX_DESCRIPTION_CHARS && { summaryTruncated: true }) };
+    const parsed = extractHtmlMedia(value);
+    if (summary === null && parsed.text) {
+      if (parsed.text.length > MAX_DESCRIPTION_CHARS) {
+        summary = parsed.text.slice(0, MAX_DESCRIPTION_CHARS).replace(/[\uD800-\uDBFF]$/, '');
+        truncated = true;
+      } else summary = parsed.text;
+    }
+    for (const url of parsed.images) {
+      if (seenImages.has(url) || images.length >= MAX_TOOL_IMAGES) continue;
+      seenImages.add(url);
+      images.push(url);
+    }
+    for (const item of parsed.attachments) {
+      if (seenLinks.has(item.url) || attachments.length >= MAX_ATTACHMENTS) continue;
+      seenLinks.add(item.url);
+      attachments.push(item);
+    }
   }
-  return { summary: null };
+  return { summary, ...(truncated ? { summaryTruncated: true } : {}), images, attachments };
 }
 
 export function activityImageUrl(value) {
-  if (typeof value !== 'string' || value.length > 512 || !value.trim()) return null;
+  if (typeof value !== 'string' || value.length > 1024 || CONTROL_PATTERN.test(value) || !value.trim()) return null;
   try {
     const url = new URL(value.trim(), `${YOUTH_ORIGIN}/login/`);
-    if (url.origin === YOUTH_ORIGIN && !url.username && !url.password && !url.search && !url.hash && ACTIVITY_IMAGE_PATH.test(url.pathname)) {
+    if (url.protocol === 'https:' && url.origin === YOUTH_ORIGIN && !url.port
+      && !url.username && !url.password && !url.search && !url.hash && YOUTH_IMAGE_PATH.test(url.pathname)) {
       return url.href;
     }
   } catch { /* Missing or invalid image reference. */ }
   return null;
+}
+
+function attachmentUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || CONTROL_PATTERN.test(value) || !value.trim()) return null;
+  const raw = value.trim();
+  if (raw.startsWith('#')) return null;
+  try {
+    const url = new URL(raw, `${YOUTH_ORIGIN}/`);
+    if (url.protocol !== 'https:' || !url.hostname || url.port || url.username || url.password) return null;
+    return url.href;
+  } catch { return null; }
+}
+
+function isSetFlag(value) {
+  return value === true || value === 1 || value === '1';
 }
 
 function cleanId(value) {
@@ -993,9 +1062,6 @@ export function formatEnrollmentRatio(enrolledCount, capacity) {
  * of becoming zero, while an explicit upstream zero is kept.
  */
 export function enrollmentFromSummary(summary) {
-  if (summary?.isSeries === true) {
-    return { state: 'cached', series: true, note: '系列项目：名额与余量以各子场次为准（列表缓存）。' };
-  }
   const unit = summary?.unit === 'team' ? 'team' : 'person';
   const team = unit === 'team';
   const rawCapacity = intOrNull(summary?.capacity);
@@ -1012,6 +1078,7 @@ export function enrollmentFromSummary(summary) {
   }
   if (capacity !== null && remainingSlots !== null && remainingSlots > capacity) remainingSlots = null;
   const enrollment = { state: 'cached', unit };
+  if (summary?.isSeries === true) enrollment.series = true;
   if (unlimited) enrollment.unlimited = true;
   if (capacity !== null) enrollment.capacity = capacity;
   if (enrolledCount !== null) enrollment.enrolledCount = enrolledCount;
@@ -1025,6 +1092,10 @@ export function enrollmentFromSummary(summary) {
   const counted = team ? '队数' : '人数';
   const limit = team ? '团队名额' : '人数上限';
   const source = Number.isFinite(summary?.verifiedAt) ? '活动详情' : '列表缓存';
+  if (summary?.isSeries === true && enrolledCount === null && capacity === null) {
+    enrollment.note = '系列项目：名额与余量以各子场次为准（列表缓存）。';
+    return enrollment;
+  }
   enrollment.note = unlimited
     ? `名额不限；已报名${counted}来自${source}，可能不是实时数据。`
     : enrolledCount === null && capacity === null
@@ -1037,7 +1108,29 @@ export function enrollmentFromSummary(summary) {
   return enrollment;
 }
 
-export function deriveCancelPolicy(record, { enrolledRow = null, enrolledRowSource = null } = {}) {
+function cancelDeadlineOf(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return { cancelDeadline: null, cancelDeadlineEpoch: null };
+  }
+  for (const key of CANCEL_DEADLINE_KEYS) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = localTime(value);
+      return { cancelDeadline: cleanText(value, 32) || null, cancelDeadlineEpoch: parsed?.epoch ?? null };
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      const epoch = value < 10_000_000_000 ? value * 1000 : value;
+      const date = new Date(epoch);
+      if (date.getUTCFullYear() < 2000 || date.getUTCFullYear() > 2100) continue;
+      return { cancelDeadline: date.toISOString(), cancelDeadlineEpoch: epoch };
+    }
+  }
+  return { cancelDeadline: null, cancelDeadlineEpoch: null };
+}
+
+export function deriveCancelPolicy(record, {
+  enrolledRow = null, enrolledRowSource = null, now = undefined
+} = {}) {
   if (!record || typeof record !== 'object') {
     return { cancelAllowed: false, cancelRuleNote: '活动信息不完整，暂无法确定是否可取消报名' };
   }
@@ -1047,10 +1140,22 @@ export function deriveCancelPolicy(record, { enrolledRow = null, enrolledRowSour
   if (Number(record.signInfo) === 1) {
     return { cancelAllowed: false, cancelRuleNote: '该项目设置为不可取消报名' };
   }
+  const rowDeadline = enrolledRow && enrolledRowSource !== 'detail'
+    ? cancelDeadlineOf(enrolledRow) : { cancelDeadline: null, cancelDeadlineEpoch: null };
+  const deadline = rowDeadline.cancelDeadlineEpoch !== null ? rowDeadline : cancelDeadlineOf(record);
+  const deadlineLabel = deadline.cancelDeadline ? `（截止 ${deadline.cancelDeadline}）` : '';
+  if (now !== undefined && deadline.cancelDeadlineEpoch !== null && now >= deadline.cancelDeadlineEpoch) {
+    return { cancelAllowed: false, cancelRuleNote: `已过取消截止时间${deadlineLabel}，不可取消报名` };
+  }
   // Only the personal enrolled-list row carries the enrollment's cancelSign.
   // A detail row passed with a detail source must never block cancellation.
   if (enrolledRow && enrolledRowSource !== 'detail' && String(enrolledRow.cancelSign) === '0') {
-    return { cancelAllowed: false, cancelRuleNote: '当前不可取消报名（可能已过可取消时间）' };
+    return {
+      cancelAllowed: false,
+      cancelRuleNote: deadline.cancelDeadline
+        ? `当前不可取消报名${deadlineLabel}`
+        : '当前不可取消报名（可能已过可取消时间）'
+    };
   }
   return { cancelAllowed: true, cancelRuleNote: '可取消报名' };
 }
@@ -1076,7 +1181,7 @@ function deriveCheckInInfo(record) {
   };
 }
 
-function mapActivitySummary(record, ownParticipation = false, trustedCounts = false) {
+function mapActivitySummary(record, ownParticipation = false, trustedCounts = false, nowMs = undefined) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
   const id = cleanId(record.id ?? record.itemId);
   const title = cleanText(record.itemName ?? record.title, 200);
@@ -1086,14 +1191,11 @@ function mapActivitySummary(record, ownParticipation = false, trustedCounts = fa
   const isSeries = String(record.itemCategory) === '1';
   const quota = readEnrollment(record);
   const rawCapacity = quota.unlimited ? 0 : quota.capacity;
-  const unverifiedListZero = !trustedCounts && !isSeries && quota.enrolledCount === 0;
-  const enrolledCount = isSeries || unverifiedListZero ? null : quota.enrolledCount;
-  const capacity = isSeries ? null : quota.capacity;
-  const unlimited = isSeries ? false : quota.unlimited;
-  const remainingSlots = isSeries || unverifiedListZero ? null : quota.remainingSlots;
-  const enrollmentRatio = isSeries
-    ? '系列活动（看子场次）'
-    : unverifiedListZero ? null : formatEnrollmentRatio(enrolledCount, rawCapacity);
+  const deadline = cancelDeadlineOf(record);
+  const activityPolicy = deriveCancelPolicy(record, { now: nowMs });
+  const ownPolicy = ownParticipation
+    ? deriveCancelPolicy(record, { enrolledRow: record, enrolledRowSource: 'enrolled-list', now: nowMs })
+    : null;
   return {
     id,
     title,
@@ -1108,15 +1210,26 @@ function mapActivitySummary(record, ownParticipation = false, trustedCounts = fa
     location: locationOf(record) || null,
     hours: numberOrNull(record.validHour ?? record.serviceHour),
     unit: quota.unit,
-    capacity,
-    unlimited,
-    enrolledCount,
-    enrollmentRatio,
-    remainingSlots,
+    capacity: quota.capacity,
+    unlimited: quota.unlimited,
+    enrolledCount: quota.enrolledCount,
+    enrollmentRatio: formatEnrollmentRatio(quota.enrolledCount, rawCapacity),
+    remainingSlots: quota.remainingSlots,
+    countsSource: trustedCounts ? 'detail' : 'list',
     registered: ownParticipation ? activeParticipation(record) : registration(record),
     isSeries,
     marathon: Number(record.marathon) === 1,
-    needSignInfo: record.needSignInfo === true || record.needSignInfo === 1 || record.needSignInfo === '1'
+    needSignInfo: isSetFlag(record.needSignInfo),
+    imageUrl: activityImageUrl(record.pic),
+    cancelSign: record.cancelSign === undefined || record.cancelSign === null ? null : String(record.cancelSign),
+    cancelDeadline: deadline.cancelDeadline,
+    cancelDeadlineEpoch: deadline.cancelDeadlineEpoch,
+    activityAllowsCancel: activityPolicy.cancelAllowed,
+    ...(ownPolicy ? {
+      cancelAllowed: ownPolicy.cancelAllowed,
+      userCanCancel: ownPolicy.cancelAllowed,
+      cancelRuleNote: ownPolicy.cancelRuleNote
+    } : {})
   };
 }
 
@@ -1171,7 +1284,8 @@ async function listActivityPage(context, session, normalizedMode, kw, pageNo, si
   const total = intOrNull(res.value.total);
   if (!records || records.length > MAX_RESPONSE_ROWS) return listFailure(normalizedMode, { reason: 'parse' });
   const ownParticipation = normalizedMode === 'enrolled';
-  const items = records.map(record => mapActivitySummary(record, ownParticipation)).filter(Boolean).slice(0, size);
+  const nowMs = clockValue(opts.now);
+  const items = records.map(record => mapActivitySummary(record, ownParticipation, false, nowMs)).filter(Boolean).slice(0, size);
   return {
     state: items.length > 0 ? 'ok' : 'empty',
     mode: normalizedMode,
@@ -1179,9 +1293,26 @@ async function listActivityPage(context, session, normalizedMode, kw, pageNo, si
     pageSize: size,
     total: total ?? items.length,
     items,
-    note: 'applyStart/applyEnd 为报名起止时间；举办时间缺失时请看详情。公开列表的 enrolledCount / remainingSlots 为上游缓存，余量以详情或报名草稿的实时校验为准。',
+    note: 'applyStart/applyEnd 为报名起止时间；举办时间缺失时请看详情。公开列表的 enrolledCount / remainingSlots 为上游缓存（接口返回 0 也如实展示），余量以详情或报名草稿的实时校验为准。',
     untrustedContent: true
   };
+}
+
+async function readOptionImages(context, token, itemId, opts) {
+  const res = await youthQuery(context, token, 'item/scItemRegistration/getOptions', { itemId }, opts);
+  if (res.kind !== 'ok' || !Array.isArray(res.value) || res.value.length > 6) return [];
+  const images = [];
+  const seen = new Set();
+  for (const entry of res.value) {
+    if (!entry || typeof entry !== 'object' || entry.value !== 'picUrls' || typeof entry.text !== 'string') continue;
+    for (const part of entry.text.split(',')) {
+      const url = activityImageUrl(part.trim());
+      if (!url || seen.has(url) || images.length >= 10) continue;
+      seen.add(url);
+      images.push(url);
+    }
+  }
+  return images;
 }
 
 export async function getYouthActivityDetail({
@@ -1218,7 +1349,8 @@ export async function getYouthActivityDetail({
     };
   }
   const raw = res.value;
-  const base = mapActivitySummary({ ...raw, id: raw.id ?? id }, false, true);
+  const nowMs = clockValue(opts.now);
+  const base = mapActivitySummary({ ...raw, id: raw.id ?? id }, false, true, nowMs);
   if (!base) {
     return {
       state: 'failure',
@@ -1238,28 +1370,65 @@ export async function getYouthActivityDetail({
       { ...opts, allowArray: true }
     );
     if (childRes.kind === 'ok' && Array.isArray(childRes.value)) {
-      children = childRes.value.map(record => mapActivitySummary(record, false, true)).filter(Boolean).slice(0, 50);
+      children = childRes.value.map(record => mapActivitySummary(record, false, true, nowMs)).filter(Boolean).slice(0, 50);
     }
   }
-  let cancelPolicy = deriveCancelPolicy(raw);
-  if (cancelPolicy.cancelAllowed) {
+  const activityPolicy = deriveCancelPolicy(raw, { now: nowMs });
+  const activityAllowsCancel = activityPolicy.cancelAllowed;
+  const activityDeadline = cancelDeadlineOf(raw);
+  let cancelDeadline = activityDeadline;
+  let userCanCancel = activityAllowsCancel ? null : false;
+  let cancelPolicy = { cancelAllowed: false, cancelRuleNote: activityPolicy.cancelRuleNote };
+  if (activityAllowsCancel) {
     const reg = registration(raw);
-    const own = reg === false
-      ? null
-      : await findYouthEnrollmentRow(context, session.token, id, cleanText(raw.itemName ?? raw.title, 100), opts);
-    if (own?.kind === 'ok' && own.record) {
-      if (reg === true || registration(own.record) !== false) {
-        cancelPolicy = deriveCancelPolicy(raw, { enrolledRow: own.record, enrolledRowSource: 'enrolled-list' });
+    if (reg === false) {
+      userCanCancel = false;
+      cancelPolicy = { cancelAllowed: false, cancelRuleNote: '活动规则允许取消报名，但本人未报名该活动。' };
+    } else {
+      let lookupFailed = false;
+      let enrolledRow = null;
+      const own = await findYouthEnrollmentRow(context, session.token, id, cleanText(raw.itemName ?? raw.title, 100), opts);
+      if (own.kind === 'ok') {
+        if (own.record && activeParticipation(own.record) && registration(own.record) !== false) enrolledRow = own.record;
+        else lookupFailed = true;
+      } else lookupFailed = true;
+      if (enrolledRow) {
+        const rowDeadline = cancelDeadlineOf(enrolledRow);
+        if (rowDeadline.cancelDeadlineEpoch !== null) cancelDeadline = rowDeadline;
+        cancelPolicy = deriveCancelPolicy(raw, { enrolledRow, enrolledRowSource: 'enrolled-list', now: nowMs });
+        userCanCancel = cancelPolicy.cancelAllowed;
+      } else if (lookupFailed) {
+        cancelPolicy = {
+          cancelAllowed: false,
+          cancelRuleNote: '暂时无法核实本人报名记录，尚未确认是否可取消；请以青春科大官网为准。'
+        };
       }
     }
   }
   const checkIn = deriveCheckInInfo(raw);
+  const description = activityDescription(raw);
+  const guideImages = isSetFlag(raw.needSignInfo) ? await readOptionImages(context, session.token, id, opts) : [];
+  const coverImage = activityImageUrl(raw.pic);
+  const mergedImages = [];
+  const seenImages = new Set();
+  for (const url of [coverImage, ...description.images, ...guideImages]) {
+    if (!url || seenImages.has(url)) continue;
+    seenImages.add(url);
+    mergedImages.push(url);
+  }
   return {
     state: 'ok',
     ...base,
-    ...activityDescription(raw),
-    imageUrl: activityImageUrl(raw.pic),
+    summary: description.summary,
+    ...(description.summaryTruncated ? { summaryTruncated: true } : {}),
+    imageUrl: mergedImages[0] ?? null,
+    images: mergedImages,
+    attachments: description.attachments,
     ...cancelPolicy,
+    activityAllowsCancel,
+    userCanCancel,
+    cancelDeadline: cancelDeadline.cancelDeadline,
+    cancelDeadlineEpoch: cancelDeadline.cancelDeadlineEpoch,
     ...checkIn,
     activityForm: cleanText(raw.formName, 80) || null,
     activityLevel: cleanText(raw.itemLevelName, 80) || null,
@@ -1501,20 +1670,7 @@ export function createYouth({ withSchoolContext, acquireContext, ...options } = 
         verifiedAt: clock()
       });
     });
-    return items.map(item => {
-      const updated = updates.get(item.id);
-      if (updated) return updated;
-      if (!targetIds.has(item.id)) return item;
-      // A list row's zero is a placeholder in practice; without a successful
-      // detail read, keep only the capacity and do not present an invented 0.
-      return {
-        ...item,
-        enrolledCount: null,
-        remainingSlots: null,
-        enrollmentRatio: null,
-        countUnverified: true
-      };
-    });
+    return items.map(item => updates.get(item.id) ?? item);
   }
 
   async function enrollmentPages(context) {

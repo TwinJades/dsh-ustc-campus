@@ -132,7 +132,9 @@ async function readItemState(context, token, itemId, opts, { target, title, chec
   if (target === undefined && checkCancelPolicy && reg === false) {
     return { kind: 'ok', detail, ownFound: false, ownRecord: null, ownRecordSource: null };
   }
-  if (target === undefined && checkCancelPolicy && reg === true && !deriveCancelPolicy(detail).cancelAllowed) {
+  const nowMs = typeof opts.now === 'function' ? Number(opts.now()) : undefined;
+  if (target === undefined && checkCancelPolicy && reg === true
+    && !deriveCancelPolicy(detail, { now: Number.isFinite(nowMs) ? nowMs : undefined }).cancelAllowed) {
     return { kind: 'ok', detail, ownFound: true, ownRecord: null, ownRecordSource: null };
   }
 
@@ -439,7 +441,8 @@ export function createYouthActions({
       }
       const policy = deriveCancelPolicy(stateRes.detail, {
         enrolledRow: stateRes.ownRecord,
-        enrolledRowSource: stateRes.ownRecordSource
+        enrolledRowSource: stateRes.ownRecordSource,
+        now: clockMs()
       });
       if (!policy.cancelAllowed) {
         return { kind: 'blocked', state: 'not_cancellable', message: policy.cancelRuleNote };
@@ -598,7 +601,8 @@ export function createYouthActions({
           }
           const policy = deriveCancelPolicy(preflight.detail, {
             enrolledRow: preflight.ownRecord,
-            enrolledRowSource: preflight.ownRecordSource
+            enrolledRowSource: preflight.ownRecordSource,
+            now: clockMs()
           });
           if (!policy.cancelAllowed) {
             return { kind: 'state_changed', reason: 'not_cancellable', message: policy.cancelRuleNote };

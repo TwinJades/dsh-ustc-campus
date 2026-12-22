@@ -17,31 +17,28 @@ function toFeed(act) {
     time: startClock && endClock ? `${startClock}-${endClock}` : startClock,
     location: act.location, start: start?.epoch ?? null, end: end?.epoch ?? null,
     secondClassroom: true, organizer: act.organizer, module: act.module ?? null, enrollment: enrollmentFromSummary(act),
-    hours: act.hours, registered: act.registered
+    hours: act.hours, registered: act.registered,
+    ...(typeof act.enrollmentRatio === 'string' || act.enrollmentRatio === null
+      ? { enrollmentRatio: act.enrollmentRatio } : {}),
+    ...(typeof act.applyStart === 'string' || act.applyStart === null
+      ? { applyStart: act.applyStart } : {}),
+    ...(typeof act.applyEnd === 'string' || act.applyEnd === null
+      ? { applyEnd: act.applyEnd } : {}),
+    ...(typeof act.statusText === 'string' || act.statusText === null
+      ? { statusText: act.statusText } : {}),
+    ...(typeof act.needSignInfo === 'boolean' ? { needSignInfo: act.needSignInfo } : {}),
+    ...(typeof act.marathon === 'boolean' ? { marathon: act.marathon } : {}),
+    ...(typeof act.imageUrl === 'string' || act.imageUrl === null
+      ? { imageUrl: act.imageUrl } : {}),
+    ...(typeof act.countsSource === 'string' ? { countsSource: act.countsSource } : {})
   };
-}
-
-function withoutUnverifiedZero(enrollment) {
-  if (!enrollment || enrollment.series === true || enrollment.enrolledCount !== 0
-    || Number.isFinite(enrollment.verifiedAt)) return enrollment;
-  const { enrolledCount, remainingSlots, ratio, full, ...rest } = enrollment;
-  return { ...rest, state: 'cached', note: '旧缓存中的报名人数 0 未证实；请刷新后再看报名人数与余量。' };
-}
-
-function normalizeItemEnrollment(item, enrollment) {
-  const scrubbed = withoutUnverifiedZero(enrollment);
-  if (scrubbed === enrollment) return { ...item, enrollment: scrubbed };
-  const { enrolledCount, enrollmentRatio, remainingSlots, full, ...rest } = item;
-  return { ...rest, enrollment: scrubbed };
 }
 
 function normalizeCachedEnrollment(item) {
   if (!item || typeof item !== 'object') return item;
   const existing = item.enrollment;
   if (existing && typeof existing === 'object') {
-    return existing.state === 'cached'
-      ? normalizeItemEnrollment(item, existing)
-      : normalizeItemEnrollment(item, enrollmentFromSummary(existing));
+    return { ...item, enrollment: existing.state === 'cached' ? existing : enrollmentFromSummary(existing) };
   }
   let enrolledCount = null;
   let capacity = null;
@@ -61,8 +58,7 @@ function normalizeCachedEnrollment(item) {
     ? item.remainingSlots
     : null;
   if (!series && !unlimited && capacity === null && enrolledCount === null && remainingSlots === null) return item;
-  return normalizeItemEnrollment(item,
-    enrollmentFromSummary({ enrolledCount, capacity, unlimited, isSeries: series, remainingSlots }));
+  return { ...item, enrollment: enrollmentFromSummary({ enrolledCount, capacity, unlimited, isSeries: series, remainingSlots }) };
 }
 
 const normalizedFeeds = new WeakMap();

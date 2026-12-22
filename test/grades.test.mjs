@@ -348,6 +348,65 @@ test('keyword filters only course rows and keeps the full requested overview', a
   assert.deepEqual(summary.grades, []);
 });
 
+test('grades expose teacher/type/details and distinguish full overview from filtered summary', async () => {
+  const list = {
+    overview: { passedCredits: 10, gpa: 4.2, weightedScore: 95, notPassedCredits: 0, arithmeticScore: 95 },
+    semesters: [{
+      id: 202601,
+      nameZh: '2026 春',
+      scores: [
+        {
+          courseNameCh: '数值分析', courseCode: '001046', credits: 3, canSee: true,
+          scoreCh: '95', gp: 4.3, passed: true, teacherName: '张老师', examType: '期末',
+          courseType: '必修', scoreDetails: [
+            { name: '期中', score: '92', weight: 30 }, { name: '期末', score: '97', weight: 70 }
+          ]
+        },
+        {
+          courseNameCh: '大学物理', courseCode: '022001', credits: 4, canSee: true,
+          scoreCh: '88', gp: 3.7, passed: true, teacherName: '李老师', courseType: '必修'
+        },
+        {
+          courseNameCh: '待评教隐藏', courseCode: 'HIDDEN2', credits: 2, canSee: false,
+          scoreCh: '99', gp: 4.3, passed: true, teacherName: '王老师',
+          scoreDetails: [{ name: '隐藏分项', score: '99' }]
+        }
+      ]
+    }]
+  };
+  const { grades } = makeGrades(fixture({ list }));
+  const detail = await grades.read({ includeDetails: true });
+  const math = detail.grades.find((row) => row.courseCode === '001046');
+  assert.equal(math.teacher, '张老师');
+  assert.equal(math.examType, '期末');
+  assert.equal(math.courseType, '必修');
+  assert.equal(math.category, '必修');
+  assert.deepEqual(math.details, [
+    { name: '期中', score: '92', weight: 30 },
+    { name: '期末', score: '97', weight: 70 }
+  ]);
+  const hidden = detail.grades.find((row) => row.courseCode === 'HIDDEN2');
+  assert.equal(hidden.visible, false);
+  assert.equal('details' in hidden, false);
+  assert.equal('score' in hidden, false);
+  assert.equal(JSON.stringify(detail).includes('隐藏分项'), false);
+  assert.equal(detail.overallOverview.gpa, 4.2);
+  assert.equal(detail.filteredSummary.hiddenCount, 1);
+
+  const byTeacher = await grades.read({ includeDetails: true, keyword: '张老师' });
+  assert.equal(byTeacher.count, 1);
+  assert.equal(byTeacher.grades[0].courseCode, '001046');
+  assert.equal(byTeacher.overview.gpa, 4.2);
+  assert.equal(byTeacher.overallOverview.gpa, 4.2);
+  assert.equal(byTeacher.filteredSummary.gpa, 4.3);
+  assert.equal(byTeacher.filteredSummary.credits, 3);
+  assert.equal(byTeacher.filteredSummary.courseCount, 1);
+
+  const byType = await grades.read({ includeDetails: true, keyword: '必修' });
+  assert.equal(byType.count, 2);
+  assert.deepEqual(byType.grades.map((row) => row.courseCode).sort(), ['001046', '022001']);
+});
+
 test('read validates requested ids against server discovery', async () => {
   const { grades, calls } = makeGrades();
 

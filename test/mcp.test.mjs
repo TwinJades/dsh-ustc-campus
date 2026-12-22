@@ -215,6 +215,7 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'calendar_edit',
     'calendar_list',
+    'calendar_trash',
     'campus_public_search',
     'course_reviews',
     'school_timetable',
@@ -895,6 +896,11 @@ function schoolAgendaFixture() {
         startUnit: 5,
         endUnit: 6,
         title: '数据结构A',
+        courseCode: 'CS1001',
+        lessonCode: 'CS1001.01',
+        teachers: ['张老师', '李老师'],
+        credits: 3,
+        weeks: [1, 2],
         courseKey: '4c91e9832b6d4792f1983e59',
         room: '101',
         building: '一教',
@@ -979,16 +985,27 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   const first = payload.entries[0];
   assert.deepEqual(Object.keys(first).sort(), [
     'allDay',
+    'building',
+    'campus',
+    'courseCode',
+    'credits',
     'date',
     'end',
     'endTime',
+    'endUnit',
     'kind',
+    'lessonCode',
     'location',
+    'room',
     'source',
     'start',
     'startTime',
+    'startUnit',
+    'teacher',
+    'teachers',
     'time',
-    'title'
+    'title',
+    'weeks'
   ]);
   assert.equal(first.title, '数据结构A');
   assert.equal(first.date, '2026-12-04');
@@ -996,6 +1013,17 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   assert.equal(first.endTime, '15:30');
   assert.equal(first.time, '14:00–15:30');
   assert.equal(first.location, '东区 一教 101');
+  assert.equal(first.campus, '东区');
+  assert.equal(first.building, '一教');
+  assert.equal(first.room, '101');
+  assert.equal(first.courseCode, 'CS1001');
+  assert.equal(first.lessonCode, 'CS1001.01');
+  assert.deepEqual(first.teachers, ['张老师', '李老师']);
+  assert.equal(first.teacher, '张老师、李老师');
+  assert.equal(first.credits, 3);
+  assert.equal(first.startUnit, 5);
+  assert.equal(first.endUnit, 6);
+  assert.deepEqual(first.weeks, [1, 2]);
   assert.equal(first.kind, 'course');
   assert.equal(first.allDay, false);
   assert.equal(Number.isSafeInteger(first.start), true);
@@ -1006,8 +1034,8 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   assert.equal(serialized.includes('SECRET'), false);
   assert.equal(serialized.includes('studentId'), false);
   assert.equal(serialized.includes('semesterId'), false);
-  assert.equal(serialized.includes('startUnit'), false);
   assert.equal(serialized.includes('internalId'), false);
+  assert.equal(serialized.includes('courseKey'), false);
   assert.equal(serialized.includes('"id"'), false);
 
   const tooLong = await client.callTool({
@@ -1267,12 +1295,34 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   assert.equal(afterRemove.hidden[0].id, id);
   assert.equal(JSON.stringify(afterRemove).includes('school_hidden_1'), false);
 
+  const trash = parseText(await client.callTool({ name: 'calendar_trash', arguments: {} }));
+  assert.equal(trash.state, 'ok');
+  assert.equal(trash.items.length, 1);
+  assert.equal(trash.items[0].id, id);
+  assert.equal(trash.items[0].restorable, true);
+
   const restored = parseText(await client.callTool({
     name: 'calendar_edit',
     arguments: { action: 'restore', id }
   }));
   assert.equal(restored.status, 'restored');
   assert.equal(restored.item.title, '小组会议（改）');
+  assert.equal(parseText(await client.callTool({ name: 'calendar_trash', arguments: {} })).items.length, 0);
+
+  const allDay = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'update', id, startTime: null, endTime: null, allDay: true, endDate: '2026-12-06' }
+  }));
+  assert.equal(allDay.status, 'updated');
+  assert.equal(allDay.item.allDay, true);
+  assert.equal(allDay.item.endDate, '2026-12-06');
+  const cleared = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'update', id, allDay: null, endDate: '', startTime: '14:00', endTime: '15:00' }
+  }));
+  assert.equal(cleared.item.allDay, undefined);
+  assert.equal(cleared.item.endDate, undefined);
+  assert.equal(cleared.item.startTime, '14:00');
 
   const importedId = afterRemove.entries[0].id;
   const hiddenImported = parseText(await client.callTool({
@@ -1634,7 +1684,8 @@ test('campus_feed_feedback profile returns the original profile with a redacted 
   const client = await connect(t, registered);
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
-  assert.deepEqual(names, ['calendar_edit', 'calendar_list', 'campus_custom_feeds', 'campus_feed_feedback', 'campus_public_search',
+  assert.deepEqual(names, ['calendar_edit', 'calendar_list', 'calendar_trash', 'campus_custom_feeds',
+    'campus_feed_feedback', 'campus_public_search',
     'campus_tune_feed_topic', 'course_reviews', 'school_timetable', 'school_timetable_status']);
 
   const result = parseText(await client.callTool({ name: 'campus_feed_feedback', arguments: { action: 'profile' } }));
@@ -1891,8 +1942,11 @@ test('campus_agenda 经 stdio 端到端：只读、输入校验、分页与脱�
   assert.equal(agenda.complete, true);
   assert.deepEqual(agenda.items.map((row) => row.title), ['高等数学', '交报告', '数值作业']);
   assert.deepEqual(agenda.review, { kind: 'local', label: '打开本地日历', url: 'https://ustc-campus.invalid/result?date=2026-12-07' });
-  assert.equal(JSON.stringify(agenda).includes('PRIVATE'), false);
-  assert.equal(JSON.stringify(agenda).includes('school_1'), false);
+  assert.equal(JSON.stringify(agenda).includes('PRIVATE-TEACHER'), false);
+  assert.equal(JSON.stringify(agenda).includes('jw.ustc.edu.cn/private'), false);
+  assert.equal(JSON.stringify(agenda).includes('bb.ustc.edu.cn/private'), false);
+  assert.equal(agenda.items.find((row) => row.id === 'local_1').notes, 'PRIVATE-NOTE');
+  assert.equal(agenda.items[0].id, 'school_1');
 
   const page1 = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-08', limit: 2 } }));
   assert.deepEqual(page1.items.map((row) => row.title), ['高等数学', '交报告']);

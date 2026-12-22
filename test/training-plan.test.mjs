@@ -45,6 +45,43 @@ test('uses only the signed-in assignment and discovers its distinct module ID wi
   assert.doesNotMatch(JSON.stringify(result), /root-module-json|program\/info/);
 });
 
+test('planId selects a specific plan, hidden grades are counted and elective pools keep termTextZhs', async () => {
+  const root = { children: [{
+    type: { nameZh: '课程组' }, remark: '父模块',
+    requireInfo: { requiredCredits: 2, requiredCourseNum: 1 },
+    limitInfo: { creditsUpperLimit: 4, courseNumUpperLimit: 3 },
+    planCourses: [
+      { compulsory: true, termTextZhs: ['2027春'], course: { code: 'A1', nameZh: '必修课', credits: 2 } },
+      { compulsory: false, termTextZhs: ['2027秋', '2028春'], course: { code: 'E1', nameZh: '选修课', credits: 1 } }
+    ]
+  }] };
+  const grades = async () => ({
+    state: 'ok', trainTypeId: 1, complete: true, overview: { passedCredits: 2 },
+    grades: [row('A1', true, true), row('H1', true, false)]
+  });
+  const request = make({ root, grades });
+  const plan = await request.read({ planId: '123' });
+  assert.deepEqual(request.requested, [info, modules]);
+  assert.equal(plan.id, '123');
+  assert.equal(plan.hiddenGradeCount, 1);
+  const [module] = plan.modules;
+  assert.equal(module.requiredCredits, 2);
+  assert.equal(module.requiredCourseCount, 1);
+  assert.equal(module.creditsUpperLimit, 4);
+  assert.equal(module.courseUpperLimit, 3);
+  assert.equal(module.note, '父模块');
+  assert.deepEqual(module.requiredCourses.map((course) => course.code), ['A1']);
+  assert.deepEqual(module.electiveCourses.map((course) => course.code), ['E1']);
+  assert.deepEqual(module.electiveCourses[0].termTextZhs, ['2027秋', '2028春']);
+  assert.deepEqual(module.requiredCourses[0].termTextZhs, ['2027春']);
+
+  const invalid = make();
+  const rejected = await invalid.read({ planId: 'bad id' });
+  assert.equal(rejected.state, 'unavailable');
+  assert.match(rejected.message, /planId|ID/);
+  assert.deepEqual(invalid.requested, []);
+});
+
 test('official sports and elective subgroups keep their requirements, limits and order separate from the choices', async () => {
   const root = { children: [{ type: { nameZh: '通修课程' }, requireInfo: { requiredSubModuleNum: 2 }, children: [
     { type: { nameZh: '体育通修' }, requireInfo: { requiredCredits: 4, requiredCourseNum: 4 }, children: [
