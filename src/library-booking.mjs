@@ -23,15 +23,20 @@
  *   the plan stops in `manual_verification_required`, distinct from an
  *   authorization failure; nothing is submitted and the user completes the
  *   official page themselves.
- * - If the POST outcome is unknown, the plan becomes `uncertain` and is never
- *   re-posted. `status` may only read the official personal reservation list
- *   again. A visible matching record upgrades the result to `verified`; the
- *   platform's own review/active state is still reported only as `resvStatus`.
+ * - If the platform accepts the POST (code 0) but the official personal
+ *   reservation list does not yet show it, the plan becomes `reported`
+ *   (`accepted: true`) and is never re-posted. If the POST outcome is unknown
+ *   (network/HTTP/parse failure), the plan becomes `uncertain` (`accepted:
+ *   null`) and is never re-posted. In both cases `status` may only read the
+ *   official personal reservation list again. A visible matching record
+ *   upgrades the result to `verified`; the platform's own review/active state
+ *   is still reported only as `resvStatus`.
  * - A plan is bound to the signed-in account (`accNo`) that prepared it.
  *   Confirmation and status readback refuse to continue under another account.
  * - Before the POST is dispatched, an `executing` marker is written atomically
  *   under the plugin data directory. On restart it is restored as `uncertain`
- *   (never re-sent), so a crash cannot duplicate a booking. Ambiguous plans
+ *   (or `reported` when a code-0 receipt was persisted), never re-sent, so a
+ *   crash cannot duplicate a booking. Ambiguous plans
  *   are never removed automatically; only the explicit transition to a
  *   terminal state removes the durable marker. Only the fields needed for
  *   identity binding, duplicate detection and record readback are persisted.
@@ -48,7 +53,7 @@
  *   planId: string|null,
  *   digest: string|null,   // sha256 of the exact plan content
  *   requestSent: boolean,  // POST was dispatched (never true after a read)
- *   accepted: true|false|null, // platform code 0 / non-zero / unknown
+ *   accepted: true|false|null, // platform code 0 (reported/verified) / non-zero (rejected) / unknown (uncertain)
  *   requiresUserAction: boolean,
  *   untrustedContent: true,
  *   reason?: string,
@@ -69,7 +74,7 @@
  *   state: 'ok'|'not_connected'|'failure',
  *   campus, timeZone, complete, untrustedContent,
  *   items: [{
- *     planId, state: 'uncertain',
+ *     planId, state: 'uncertain'|'reported',
  *     resource: {devName,labName},
  *     begin, end, date, purpose,
  *     receiptCheck: 'available'
@@ -171,6 +176,7 @@ const MESSAGES = Object.freeze({
   manualVerification: '学校当前需要输入预约验证码，请前往西区图书馆官网完成预约。',
   captchaUnknown: '当前无法确认是否需要验证码，请前往西区图书馆官网完成预约。',
   rejected: '西区图书馆未接受该预约。',
+  reported: '西区图书馆已回复受理本次预约，但尚未在本人官方预约记录中复查；请先查询本人预约记录确认，避免重复预约。',
   uncertain: '提交结果暂未核实，请先查询本人预约记录，避免重复预约。',
   verified: '已在本人官方预约记录中查到该预约，审核与生效状态以官网为准。',
   busy: '此预约请求正在提交中，请稍候。',
@@ -195,6 +201,7 @@ export const LIBRARY_BOOKING_STATES = Object.freeze([
   'expired',
   'manual_verification_required',
   'rejected',
+  'reported',
   'verified',
   'uncertain',
   'busy'
@@ -270,7 +277,7 @@ function restoreDurablePlan(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const id = typeof raw.id === 'string' && /^[0-9a-f-]{36}$/i.test(raw.id) ? raw.id : null;
   if (!id) return null;
-  if (raw.state !== 'executing' && raw.state !== 'uncertain') return null;
+  if (raw.state !== 'executing' && raw.state !== 'uncertain' && raw.state !== 'reported') return null;
   if (raw.requestSent !== true) return null;
   if (typeof raw.digest !== 'string' || !/^[0-9a-f]{64}$/.test(raw.digest)) return null;
   const content = raw.content;
@@ -344,13 +351,13 @@ function restoreDurablePlan(raw) {
     digest: raw.digest,
     summary: { kindId, devId, devName, labName, minUser, maxUser },
     baselineIds,
-    state: 'uncertain',
+    state: raw.state === 'reported' ? 'reported' : 'uncertain',
     busy: false,
     requestSent: true,
-    accepted: null,
+    accepted: raw.state === 'reported' ? true : null,
     requiresUserAction: false,
     reason: raw.state === 'executing' ? 'interrupted' : 'restored',
-    message: MESSAGES.uncertain,
+    message: raw.state === 'reported' ? MESSAGES.reported : MESSAGES.uncertain,
     reservation: null
   };
 }
@@ -961,6 +968,7 @@ function planSummary(row) {
 }
 
 function bookingFaultFor(state, reason) {
+  if (state === 'reported') return makeFault('uncertain', 'library_receipt_reported');
   if (state === 'uncertain') return makeFault('uncertain', 'library_receipt_uncertain');
   if (state !== 'failure') return null;
   if (reason === 'persistence' || reason === 'durable_unreadable') return makeFault('storage', reason);
@@ -1101,7 +1109,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
   function ensureCapacity() {
     if (plans.size < MAX_PLANS) return true;
     const evictable = [...plans.entries()]
-      .filter(([, row]) => !row.busy && row.state !== 'uncertain' && row.state !== 'executing')
+      .filter(([, row]) => !row.busy && row.state !== 'uncertain' && row.state !== 'reported' && row.state !== 'executing')
       .sort((a, b) => a[1].createdAt - b[1].createdAt);
     for (const [id] of evictable) {
       if (plans.size < MAX_PLANS) break;
@@ -1117,7 +1125,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     if (!durableReadable()) return false;
     try {
       const rows = [...plans.values()]
-        .filter((row) => row.state === 'executing' || row.state === 'uncertain')
+        .filter((row) => row.state === 'executing' || row.state === 'uncertain' || row.state === 'reported')
         .map(serializeDurablePlan);
       if (rows.length > MAX_DURABLE_PLANS) return false;
       const file = durablePath(dataDir);
@@ -1335,7 +1343,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
     if (!context?.request || typeof context.request.post !== 'function') {
       return view(row, { state: 'failure', reason: 'no_post', message: MESSAGES.noPost });
     }
-    const pending = [...plans.values()].find(other => other !== row && ['executing','uncertain','verified'].includes(other.state)
+    const pending = [...plans.values()].find(other => other !== row && ['executing','uncertain','reported','verified'].includes(other.state)
       && String(other.content.appAccNo)===String(row.content.appAccNo)
       && other.content.devId===row.content.devId && other.content.date===row.content.date
       && other.content.begin<row.content.end && other.content.end>row.content.begin);
@@ -1389,7 +1397,12 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       syncDurable();
       return view(row);
     }
-    const readback = await verifyReservation(context, row);
+    let readback;
+    try {
+      readback = await verifyReservation(context, row);
+    } catch {
+      readback = { kind: 'uncertain', reason: 'readback' };
+    }
     if (readback.kind === 'verified') {
       finish(row, 'verified', {
         accepted: true,
@@ -1400,10 +1413,10 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       syncDurable();
       return view(row);
     }
-    finish(row, 'uncertain', {
-      accepted: null,
+    finish(row, 'reported', {
+      accepted: true,
       reason: readback.reason || 'readback',
-      message: MESSAGES.uncertain
+      message: MESSAGES.reported
     });
     syncDurable();
     return view(row);
@@ -1533,12 +1546,12 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
             });
           }
           const items = [...plans.values()]
-            .filter((row) => (row.state === 'uncertain' || row.state === 'executing')
+            .filter((row) => (row.state === 'uncertain' || row.state === 'reported' || row.state === 'executing')
               && String(row.content.appAccNo) === String(session.user.accNo))
             .sort((a, b) => a.content.begin.localeCompare(b.content.begin) || a.createdAt - b.createdAt)
             .map((row) => ({
               planId: row.id,
-              state: 'uncertain',
+              state: row.state === 'reported' ? 'reported' : 'uncertain',
               resource: { devName: row.summary.devName, labName: row.summary.labName },
               begin: row.content.begin,
               end: row.content.end,
@@ -1613,7 +1626,7 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       }
       if (row.busy) return minimalStatus(row, 'busy', 'busy', MESSAGES.busy);
       if(row.state==='ready') return view(row);
-      if(row.state!=='uncertain') {
+      if(row.state!=='uncertain' && row.state!=='reported') {
         const unavailable=state=>minimalStatus(row,state,state,MESSAGES.session);
         return scoped(async context=>{
           const session=await openBookingSession(context);
@@ -1623,16 +1636,22 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
       }
       row.busy = true;
       try {
+        const pendingState = row.state === 'reported' ? 'reported' : 'uncertain';
         return await scoped(
           async (context) => {
             const session = await openBookingSession(context);
             if (session.kind !== 'ok') {
-              return minimalStatus(row, 'uncertain', session.kind, MESSAGES.session);
+              return minimalStatus(row, pendingState, session.kind, MESSAGES.session);
             }
             if (String(session.user.accNo) !== String(row.content.appAccNo)) {
-              return minimalStatus(row, 'uncertain', 'identity_mismatch', MESSAGES.identityMismatch);
+              return minimalStatus(row, pendingState, 'identity_mismatch', MESSAGES.identityMismatch);
             }
-            const readback = await verifyReservation(context, row);
+            let readback;
+            try {
+              readback = await verifyReservation(context, row);
+            } catch {
+              readback = { kind: 'uncertain', reason: 'readback' };
+            }
             if (readback.kind === 'verified') {
               finish(row, 'verified', {
                 accepted: true,
@@ -1643,13 +1662,13 @@ export function createLibraryBooking({ withSchoolContext, now = () => Date.now()
               syncDurable();
             } else {
               row.reason = readback.reason || 'readback';
-              row.message = MESSAGES.uncertain;
+              row.message = pendingState === 'reported' ? MESSAGES.reported : MESSAGES.uncertain;
             }
             return view(row);
           },
           (state) => minimalStatus(
             row,
-            'uncertain',
+            pendingState,
             state,
             state === 'not_connected' ? MESSAGES.session : MESSAGES.failure
           )

@@ -1113,7 +1113,7 @@ function registerTools(server) {
     addHostTool('library_request_booking','library-booking-prepare','准备西区研讨室预约，须本人确认。\n准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间 YYYY-MM-DD HH:MM 起止、用途及同伴学号）。准备好后调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
       kindId:roomId,devId:roomId,begin:slot,end:slot,title:z.string().trim().min(1).max(100),participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional()
     }),false);
-    addHostTool('library_booking_status','library-booking-status','西区预约草稿及提交状态。',z.strictObject({planId:z.string().uuid()}));
+    addHostTool('library_booking_status','library-booking-status','西区预约草稿及提交状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只读查询本人预约记录核对，禁止自动重试或重复提交。',z.strictObject({planId:z.string().uuid()}));
     addHostTool('library_my_reservations','library-booking-reservations','查询指定日期本人西区图书馆的官方预约记录。',z.strictObject({date:dateField('北京时间 YYYY-MM-DD')}));
   }
   if(process.env.CAMPUS_MCP_HS_LIBRARY==='1') {
@@ -1147,7 +1147,7 @@ function registerTools(server) {
       date:dateField('预约日期 YYYY-MM-DD（未传 appointmentId 时与 roomCode 配合使用）').optional(),
       roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B）')
     }),false);
-    addHostTool('hs_library_booking_status','hs-library-booking-status','高新预约或取消草稿及提交状态。',z.strictObject({
+    addHostTool('hs_library_booking_status','hs-library-booking-status','高新预约或取消草稿及提交状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只读查询官方记录核对，禁止自动重试或重复提交。',z.strictObject({
       planId:z.string().uuid()
     }));
   }
@@ -1177,14 +1177,14 @@ function registerTools(server) {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
     addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。遇到 requires_portal_form 时没有提交；给出活动名称、需填资料、review（插件内该场详情）和 portal（官网「我要报名」列表，需按活动名查找）。准备好后调用 campus_submit_youth_action；hasForm 时由插件通过 Ask 收集本人回答，不在聊天里索要资料。提示用户先查看报名卡片的说明图。',{itemId},false);
     addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消二课报名，须本人确认。\n准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
-    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
+    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只通过只读查询核对，禁止自动重试或重复提交。',{planId:z.string().uuid()});
   }
   if(process.env.CAMPUS_MCP_BB==='1') {
     const schoolId=z.string().regex(/^_?\d+(?:_\d+)?$/);
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
     addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表、截止时间、要求正文（description）、教师附件（instructorAttachments）、满分（pointsPossible）与已提交摘要/次数。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
     addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间、要求正文、满分、教师附件、已交附件、提交摘要与历史提交次数。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；uncertain 表示结果不明，只查官方记录，禁止自动重试。',{
+    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；reported 表示校方已回复受理但官方回读尚未确认；uncertain 表示未收到明确回执、结果不明；rejected 表示校方明确拒绝。reported 与 uncertain 都只查官方记录核对，禁止自动重试或重复提交。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),

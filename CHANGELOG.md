@@ -6,6 +6,12 @@
 - 内容来自 [GitHub Releases](https://github.com/TwinJades/dsh-ustc-campus/releases)、[npm 发布记录](https://www.npmjs.com/package/dsh-ustc-campus?activeTab=versions) 和仓库提交历史；每节附来源链接。
 - 没有单独发布过的版本，在首次带上这些改动的版本下注明。
 
+## v1.0.1-beta.2 — 2026-12-23
+
+- 写入结果区分 `reported`（已收到校方成功回复但官方回读未确认）、`rejected`（校方明确业务拒绝）与 `uncertain`（无有效响应或响应不可解析）；已受理不再误报为未知，也不会自动重发。
+- 西区图书馆预约返回 `code:0` 后即使回读未命中，也保留已受理回执并只读核对本人记录。
+- MCP 工具描述、回执卡与诊断文案同步新状态。
+
 ## v1.0.1-beta.1 — 2026-12-21
 
 - 二课取消报名区分活动详情与本人报名记录，确认后重新核对取消资格（#10）。

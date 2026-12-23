@@ -1234,6 +1234,39 @@ function stripHtml(value) {
   return decodeEntities(String(value).replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
+function submitErrorMap(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const map = body.errorMap;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+  return Object.keys(map).length > 0 ? map : null;
+}
+
+function submitErrorDetail(errorMap) {
+  const parts = [];
+  for (const [key, value] of Object.entries(errorMap)) {
+    if (typeof value !== 'string') continue;
+    const cleanKey = cleanText(stripHtml(key), 80);
+    const cleanValue = cleanText(stripHtml(value), 200);
+    if (!cleanValue) continue;
+    parts.push(cleanKey ? `${cleanKey}：${cleanValue}` : cleanValue);
+    if (parts.length >= 3) break;
+  }
+  return parts.join('；');
+}
+
+async function submitResponseBody(response) {
+  try {
+    if (response && typeof response.json === 'function') return await response.json();
+    if (response && typeof response.text === 'function') {
+      const text = await response.text();
+      if (typeof text === 'string' && text.trim().startsWith('{')) return JSON.parse(text);
+    }
+  } catch {
+    /* HTML or empty responses are handled by HTTP status and official readback */
+  }
+  return null;
+}
+
 async function multipartFields(body, contentType) {
   if (!Buffer.isBuffer(body) || body.length > MAX_FILE_BYTES + 1024 * 1024 || !/^multipart\/form-data\s*;/i.test(contentType)) return null;
   try { return await new Response(body,{headers:{'content-type':contentType}}).formData(); }
@@ -1389,7 +1422,7 @@ async function sendForm(context, plan, current, signal, onPost, beforePost) {
     if(error) throw error;
     requireValue(state.posted, '未观察到最终提交请求；结果不明，请只读核实。', 'uncertain');
     requireValue(response, '提交请求已发出但未收到响应；结果不明，请只读核实。', 'uncertain');
-    return { httpStatus: statusOf(response) };
+    return { httpStatus: statusOf(response), body: await submitResponseBody(response) };
   } finally {
     page.off?.('dialog', dismiss);
     try { await page.close(); } catch { /* page may already be closed */ }
@@ -1515,6 +1548,15 @@ export function createBb({ withSchoolContext, withSchoolPage } = {}) {
             requireValue(context === owner && typeof context.newPage === 'function','账号会话已变化，未提交。');
             return sendForm(context,{assignment,files:materials,comment},current,signal,()=>{ posted=true; },beforePost);
           }, false, withSchoolPage);
+          const errorMap = submitErrorMap(response.body);
+          if (errorMap) {
+            const detail = submitErrorDetail(errorMap);
+            return {
+              state:'rejected',
+              assignment:target,
+              message: detail ? `Blackboard 拒绝提交：${detail}` : 'Blackboard 拒绝提交，请核对官方记录。'
+            };
+          }
           if (response.httpStatus >= 200 && response.httpStatus < 300) {
             return {state:'submitted',assignment:target,message:'已向 Blackboard 提交。'};
           }

@@ -212,6 +212,7 @@ export function classifyResultFault(result) {
   if (!state) return null;
   if (NON_REPORTABLE_RESULT_STATES.has(state)) return null;
 
+  if (state === 'reported') return makeFault('uncertain', 'receipt_reported');
   if (state === 'uncertain') return makeFault('uncertain', 'receipt_uncertain');
   if (state === 'fallback_manual') return makeFault('update', 'update_fallback_manual');
 
@@ -250,8 +251,11 @@ export function reportOffer(tool, faultOrCode) {
     kind = faultOrCode === 'timeout' ? 'timeout' : 'internal';
   }
   if (!kind || !FAULT_SET.has(kind)) return null;
+  const reported = typeof fault?.code === 'string' && /_reported$/.test(fault.code);
   const instruction = kind === 'uncertain'
-    ? '提交结果未核实。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。'
+    ? (reported
+      ? '校方已回复受理，但尚未在官方记录复查。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。'
+      : '提交结果未核实。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。')
     : '可在本对话中只读排查，并在用户愿意时提供报告草稿。报告不得包含个人信息、原请求或日志。';
   return {
     tool: 'campus_report_issue',

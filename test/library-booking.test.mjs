@@ -709,7 +709,7 @@ test('HTTP and body failures during POST are uncertain; a platform refusal is de
   assert.equal(posts(refusedRun.calls).length, 1);
 });
 
-test('an accepted POST with a failed readback stays uncertain until records show it', async () => {
+test('an accepted POST with a failed readback stays reported until records show it', async () => {
   const state = server();
   state.onPost = (current) => {
     current.fail['/ic-web/reserve/resvInfo'] = { status: 500 };
@@ -718,9 +718,15 @@ test('an accepted POST with a failed readback stays uncertain until records show
   const plan = await booking.prepare(input());
 
   const output = await booking.confirm({ planId: plan.planId, digest: plan.digest, authorized: true });
-  assert.equal(output.state, 'uncertain');
+  assert.equal(output.state, 'reported');
   assert.equal(output.requestSent, true);
-  assert.equal(output.accepted, null);
+  assert.equal(output.accepted, true);
+  assert.match(output.message, /受理/);
+  assert.equal(posts(calls).length, 1);
+
+  const pending = await booking.status({ planId: plan.planId });
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
   assert.equal(posts(calls).length, 1);
 
   delete state.fail['/ic-web/reserve/resvInfo'];
@@ -729,6 +735,39 @@ test('an accepted POST with a failed readback stays uncertain until records show
   assert.equal(status.state, 'verified');
   assert.equal(status.reservation.id, 'created-after-retry');
   assert.equal(posts(calls).length, 1);
+});
+
+test('a reported receipt persists across restart without confirming or resending', async () => {
+  const dir = tempDir();
+  try {
+    const state = server();
+    state.onPost = (current) => {
+      current.fail['/ic-web/reserve/resvInfo'] = { status: 500 };
+    };
+    const first = bookingFor(state, { dataDir: dir });
+    const plan = await first.booking.prepare(input());
+    const output = await first.booking.confirm({ planId: plan.planId, digest: plan.digest, authorized: true });
+    assert.equal(output.state, 'reported');
+    assert.equal(output.accepted, true);
+    const stored = JSON.parse(readFileSync(planFile(dir), 'utf8')).plans[0];
+    assert.equal(stored.state, 'reported');
+    assert.equal(stored.accepted, true);
+
+    delete state.fail['/ic-web/reserve/resvInfo'];
+    const second = bookingFor(state, { dataDir: dir });
+    const before = await second.booking.status({ planId: plan.planId });
+    assert.equal(before.state, 'reported');
+    assert.equal(before.accepted, true);
+    assert.equal(before.requestSent, true);
+
+    state.mineRows.push(reservation({ uuid: 'reported-record' }));
+    const after = await second.booking.status({ planId: plan.planId });
+    assert.equal(after.state, 'verified');
+    assert.equal(after.reservation.id, 'reported-record');
+    assert.equal(posts(second.calls).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('expired, unauthenticated and malformed sessions do not write', async () => {
@@ -1297,5 +1336,6 @@ test('the factory validates its accessor and clock', () => {
   assert.throws(() => createLibraryBooking(), TypeError);
   assert.throws(() => createLibraryBooking({ withSchoolContext: async () => {}, now: 1 }), TypeError);
   assert.ok(LIBRARY_BOOKING_STATES.includes('uncertain'));
+  assert.ok(LIBRARY_BOOKING_STATES.includes('reported'));
   assert.ok(LIBRARY_BOOKING_STATES.includes('manual_verification_required'));
 });

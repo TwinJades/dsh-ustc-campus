@@ -592,11 +592,15 @@ test('回读的附件与本人确认的不一致不能报告成功', async t => 
   const {bb,fake} = makeBb();
   const actions = createBbActions({bb,dataDir:dir,owner:()=> 'a'});
   const data = {courseId:COURSE,contentId:CONTENT,filePaths:[file]};
-  assert.equal((await actions.submitDirect(data,undefined,async()=>true)).state,'uncertain');
-  assert.equal((await actions.submitDirect(data)).state,'uncertain');
+  const first = await actions.submitDirect(data,undefined,async()=>true);
+  assert.equal(first.state,'reported');
+  assert.match(first.message, /受理|回读|核对/);
+  const second = await actions.submitDirect(data);
+  assert.equal(second.state,'reported');
   assert.equal(fake.sim.posts,1);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
 });
-test('提交返回 2xx 但官方回读未确认时仍报告 uncertain，不重复发送', async (t) => {
+test('提交返回 2xx 但官方回读未确认时报告 reported，不重复发送', async (t) => {
   const { file } = tempReport(t);
   const { bb, fake } = makeBb();
   const history = freezeHistory(fake);
@@ -605,16 +609,42 @@ test('提交返回 2xx 但官方回读未确认时仍报告 uncertain，不重�
   const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
   const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file] };
   const first = await actions.submitDirect(data, undefined, async () => true);
-  assert.equal(first.state, 'uncertain');
-  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(first.state, 'reported');
+  assert.match(first.message, /核对|未.*确认|受理/);
   assert.equal(fake.sim.posts, 1);
-  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
+  const stored = JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8'));
+  assert.equal(stored.rows.length, 1);
+  assert.equal(stored.rows[0].state, 'reported');
+
+  const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const pending = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not ask'); });
+  assert.equal(pending.state, 'reported');
+  assert.equal(fake.sim.posts, 1);
 
   history.unfreeze();
   fake.sim.history = true;
-  const second = await actions.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
+  const second = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
   assert.equal(second.state, 'submitted');
   assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
+});
+
+test('BB 提交响应含 errorMap 时明确拒绝且不保留未知标记', async (t) => {
+  const { file } = tempReport(t);
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { bb, fake } = makeBb();
+  fake.sim.postJson = { errorMap: { 'newFile_LocalFile0': '<b>附件为空</b>', global: '<i>请调整附件</i>' } };
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const result = await actions.submitDirect({
+    courseId: COURSE, contentId: CONTENT, filePaths: [file]
+  }, undefined, async () => true);
+  assert.equal(result.state, 'rejected');
+  assert.match(result.message, /Blackboard 拒绝提交/);
+  assert.match(result.message, /附件为空/);
+  assert.doesNotMatch(result.message, /[<>]/);
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
 });
 
 test('执行中标记重启后按未核实处理，只读回读不重试', async (t) => {
@@ -715,13 +745,13 @@ test('重交回读必须区分新的提交尝试，旧的提交历史不能算�
   const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], resubmit: true };
   const first = await actions.submitDirect(data, undefined, async () => true);
   assert.equal(sim.posts, 1);
-  assert.equal(first.state, 'uncertain', 'same previous history page must not confirm a resubmit');
-  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(first.state, 'reported', 'same previous history page must not confirm a resubmit');
+  assert.match(first.message, /核对|未.*确认|受理/);
   assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
 
   const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
   const stillOld = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
-  assert.equal(stillOld.state, 'uncertain');
+  assert.equal(stillOld.state, 'reported');
   assert.equal(sim.posts, 1);
 
   stamp = '26-12-3 上午11:00';

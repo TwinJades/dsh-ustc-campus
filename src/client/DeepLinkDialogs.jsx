@@ -4,7 +4,7 @@ import { MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 import { FaultReportButton } from './FaultReportButton.jsx';
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-const RESULT_TONES = { submitted: 'success', uncertain: 'warning', stopped_before_write: 'info' };
+const RESULT_TONES = { submitted: 'success', reported: 'warning', rejected: 'error', uncertain: 'warning', stopped_before_write: 'info' };
 
 export function BbUploadDialog({ open, bbId, onClose, onReportFault }) {
   const [items, setItems] = useState([]);
@@ -402,7 +402,7 @@ export function LibraryBookingDialog({ open, planId, onClose, onReportFault }) {
             <MdStatusBanner tone="info">
               请回到对话说「提交西区研讨室预约 {bookingView.planId}」，并在对话中确认提交。
             </MdStatusBanner>
-          ) : (bookingView.state === 'uncertain' || bookingView.state === 'busy') ? (
+          ) : (bookingView.state === 'reported' || bookingView.state === 'uncertain' || bookingView.state === 'busy') ? (
             <div>
               <MdButton variant="tonal" size="sm" disabled={busy} onClick={() => void checkBooking(bookingView.planId)}>
                 核对预约状态

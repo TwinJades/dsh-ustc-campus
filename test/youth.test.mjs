@@ -1935,11 +1935,12 @@ test('cancel policy reads the enrolled-list row and aligns detail, prepare, and 
   }
 });
 
-test('youth async queue leaves state uncertain without re-POSTing and recovers via read-only status()', async () => {
+test('youth async queue leaves state reported without re-POSTing and recovers via read-only status()', async () => {
   const { actions, state, posts } = fullYouthHarness({ verifyLag: 10 });
   const plan = await actions.prepareEnroll({ itemId: A_ID });
   const pending = await actions.confirm({ planId: plan.planId }, async () => 'approved');
-  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
   assert.equal(pending.requestSent, true);
   assert.equal(state.verifyPolls, 2, 'verification issues at most two first-page checks');
   assert.equal(posts.length, 1);
@@ -2021,19 +2022,20 @@ test('desktop youth plans are channel-bound, digest-gated, and deduplicate while
   assert.equal(posts.length, 0);
 
   const pending = await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' });
-  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
   assert.equal(pending.requestSent, true);
   assert.equal(posts.length, 1);
 
-  // An uncertain plan stays resumable by planId and never re-POSTs.
+  // A reported plan stays resumable by planId and never re-POSTs.
   const afterUncertain = await actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' });
   assert.equal(afterUncertain.planId, plan.planId);
-  assert.equal(afterUncertain.state, 'uncertain');
+  assert.equal(afterUncertain.state, 'reported');
   let asked = false;
   const blocked = await actions.confirm({ planId: chatPlan.planId }, async () => { asked = true; return 'approved'; });
   assert.equal(blocked.state, 'state_changed');
   assert.equal(asked, false);
-  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' })).state, 'uncertain');
+  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' })).state, 'reported');
   assert.equal(posts.length, 1);
 
   state.enrolled.add(A_ID);

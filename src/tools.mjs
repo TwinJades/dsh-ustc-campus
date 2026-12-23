@@ -70,7 +70,7 @@ export function apply(ctx) {
   ctx.inject(['userQuestions'], scope=>{
     if (ctx.ustcBb) scope.tools.register(defineTool({
       name: 'campus_submit_bb_assignment',
-      description: '按用户指定的绝对路径准备 Blackboard 作业，由本人在主对话核对一次后上传。不要再调用 MCP 提交；结果未核实只查官方记录，不自动重试。',
+      description: '按用户指定的绝对路径准备 Blackboard 作业，由本人在主对话核对一次后上传。不要再调用 MCP 提交。stopped_before_write 表示未提交；submitted 表示官方回读已核实；reported 表示校方已回复受理但官方回读尚未确认；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported 与 uncertain 都只查官方记录核对，不自动重试或重复提交。',
       parameters: {
         courseId: idParam('BB 课程 ID'), contentId: idParam('BB 作业 ID'),
         filePaths: idParam('本人指定的本机文件完整绝对路径，每行一个，1–10 个，总计最多 50 MiB'),
@@ -119,9 +119,9 @@ export function apply(ctx) {
         return JSON.stringify(await reporter.report(args, conversationApproval(scope,exec), exec.signal));
       }}));
     for(const [name,param,description,run] of [
-      ['campus_submit_library_booking','planId','提交已准备的西区研讨室预约（使用 library_request_booking 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。',async (args,approve,signal)=>libraryFeedback(await ctx.ustcLibraryBooking.confirm(args,approve,signal))],
-      ['campus_submit_hs_library','planId','提交已准备的高新园区图书馆预约或取消请求（使用 hs_library_request_booking 或 hs_library_request_cancel 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。',async (args,approve,signal)=>ctx.ustcHsLibrary.confirm(args,approve,signal)],
-      ['campus_submit_youth_action','planId','提交已准备的二课报名或取消请求（使用 youth_request_enroll 或 youth_request_cancel 返回的 planId）。需填表时由本人在 Ask 输入，禁止向模型提供答案；核对并确认后才提交，随后核对官方记录。',async (args,approve,signal)=>ctx.ustcYouthActions.confirm(args,approve,signal)]
+      ['campus_submit_library_booking','planId','提交已准备的西区研讨室预约（使用 library_request_booking 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。verified 表示官方回读已核实；reported 表示校方已回复受理但官方记录尚未复查；rejected 表示校方明确拒绝；uncertain 表示未收到明确回执。reported 与 uncertain 都只读核对官方记录，不自动重试或重复提交。',async (args,approve,signal)=>libraryFeedback(await ctx.ustcLibraryBooking.confirm(args,approve,signal))],
+      ['campus_submit_hs_library','planId','提交已准备的高新园区图书馆预约或取消请求（使用 hs_library_request_booking 或 hs_library_request_cancel 返回的 planId）。在对话中核对信息并经本人确认后提交，随后核对官方记录。verified 表示官方回读已核实；reported 表示校方已回复受理但官方记录尚未复查；rejected 表示校方明确拒绝；uncertain 表示未收到明确回执。reported 与 uncertain 都只读核对官方记录，不自动重试或重复提交。',async (args,approve,signal)=>ctx.ustcHsLibrary.confirm(args,approve,signal)],
+      ['campus_submit_youth_action','planId','提交已准备的二课报名或取消请求（使用 youth_request_enroll 或 youth_request_cancel 返回的 planId）。需填表时由本人在 Ask 输入，禁止向模型提供答案；核对并确认后才提交，随后核对官方记录。verified 表示官方回读已核实；reported 表示校方已回复受理但官方记录尚未复查；rejected 表示校方明确拒绝；uncertain 表示未收到明确回执。reported 与 uncertain 都只读核对官方记录，不自动重试或重复提交。',async (args,approve,signal)=>ctx.ustcYouthActions.confirm(args,approve,signal)]
     ]) {
       scope.tools.register(defineTool({name,description,parameters:{[param]:idParam('准备请求返回的准确编号')},output:toolOutput,
         async execute(args,exec) {
@@ -143,7 +143,7 @@ export function apply(ctx) {
     }
     scope.tools.register(defineTool({
       name: 'campus_submit_youth_work',
-      description: '查看、首次提交或修改本人已报名的二课作品。先用我的二课列表和详情定位活动 ID，不要让用户手抄；多场次、多文件歧义或缺少作品名时先用 DSH Ask 问清，不代填，只用用户指定目录中本人选定的普通文件。mode=view 只读查看已有作品，不触发提交确认；mode=create（省略默认）首次提交，必填作品名和 1–10 个本机文件完整绝对路径，已有作品会被拒绝，须先查看再明确修改；mode=edit 仅在用户明确要求覆盖已有作品时使用，必填作品名，省略 filePaths 表示只改名并保留全部原附件，提供 filePaths 表示用新附件替换全部原附件；核对原附件、最终附件和保留或替换方式，经本人确认后才上传。结果不明时仅传 planId 核对，不重复提交。',
+      description: '查看、首次提交或修改本人已报名的二课作品。先用我的二课列表和详情定位活动 ID，不要让用户手抄；多场次、多文件歧义或缺少作品名时先用 DSH Ask 问清，不代填，只用用户指定目录中本人选定的普通文件。mode=view 只读查看已有作品，不触发提交确认；mode=create（省略默认）首次提交，必填作品名和 1–10 个本机文件完整绝对路径，已有作品会被拒绝，须先查看再明确修改；mode=edit 仅在用户明确要求覆盖已有作品时使用，必填作品名，省略 filePaths 表示只改名并保留全部原附件，提供 filePaths 表示用新附件替换全部原附件；核对原附件、最终附件和保留或替换方式，经本人确认后才上传。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported 与 uncertain 都仅传 planId 只读核对，不自动重试或重复提交。',
       parameters: {
         mode: optional('操作方式：create 首次提交（省略默认）；view 只查看已有作品；edit 修改已有作品并重新提交。', ['create', 'view', 'edit']),
         itemId: optional('活动 ID；create/view/edit 必填，从我的二课列表和详情定位'),

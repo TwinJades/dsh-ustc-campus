@@ -280,7 +280,9 @@ test('BB MCP 仅回传结果与作业，手选准备单只回传校园页链接'
     listAssignments:async args=>{listCalls.push(args);return {courseId:args.courseId,assignments:[{contentId:'_2_1',submissionState:args.checkStatus?'not_submitted':'not_checked'}]};},
     inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
     request:async args=>{calls.push(args);return {id,assignment,state:'awaiting_materials',message:'尚未提交，请在校园页选择附件。',busy:false,filePaths:['D:/tmp/private.pdf']};},
-    submitDirect:async args=>{submitCalls.push(args);return {state:'submitted',message:'已提交到 Blackboard。',assignment,filePaths:args.filePaths,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00'}}};}
+    submitDirect:async args=>{submitCalls.push(args);return args.comment==='pending'
+      ? {state:'reported',message:'已收到受理回执，官方记录尚未复查。',assignment}
+      : {state:'submitted',message:'已提交到 Blackboard。',assignment,filePaths:args.filePaths,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00'}}};}
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
@@ -295,7 +297,17 @@ test('BB MCP 仅回传结果与作业，手选准备单只回传校园页链接'
     assignment,
     review:{kind:'official_record_page',label:'在 Blackboard 查看该作业和提交记录',url:assignment.reviewUrl}
   });
-  assert.deepEqual(submitCalls,[{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false}]);
+  const reported=parseText(await client.callTool({name:'bb_submit_assignment',arguments:{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'pending'}}));
+  assert.equal(reported.state,'reported');
+  assert.equal(reported.message,'已收到受理回执，官方记录尚未复查。');
+  assert.deepEqual(reported.assignment,assignment);
+  assert.deepEqual(reported.review,{kind:'official_record_page',label:'在 Blackboard 查看该作业和提交记录',url:assignment.reviewUrl});
+  assert.deepEqual(reported.report?.args,{mode:'automatic',tool:'bb_submit_assignment',kind:'uncertain'});
+  assert.match(reported.report.instruction,/已回复受理.*不要重交/);
+  assert.deepEqual(submitCalls,[
+    {courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false},
+    {courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'pending',resubmit:false,allowLate:false}
+  ]);
   const listed=parseText(await client.callTool({name:'bb_list_assignments',arguments:{courseId:'_1_1',checkStatus:true}}));
   assert.equal(listed.assignments[0].submissionState,'not_submitted');
   assert.deepEqual(listCalls,[{courseId:'_1_1',checkStatus:true}]);
@@ -361,6 +373,12 @@ test('venue chat requests only prepare, and report official records separately f
   assert.equal(draft.review.url,`https://ustc-campus.invalid/library/${planId}`);
   assert.doesNotMatch(JSON.stringify(draft),/private-digest|private-student/);
   const check=async()=>parseText(await client.callTool({name:'library_booking_status',arguments:{planId}}));
+  result={...ready,state:'reported',requestSent:true,accepted:true,review:portal};
+  const reported=await check();
+  assert.equal(reported.state,'reported');
+  assert.equal(reported.reservation,undefined);
+  assert.match(reported.message,/已回复受理/);
+  assert.match(reported.message,/预约记录/);
   result={...ready,state:'uncertain',requestSent:true,review:portal};
   const uncertain=await check();
   assert.equal(uncertain.reservation,undefined);

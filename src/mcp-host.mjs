@@ -723,7 +723,7 @@ function unavailableEdit() {
 /** Only Blackboard's own pages may be named as an assignment's review link. */
 const BB_REVIEW_URL = /^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\//;
 /** The only outcomes a direct submission may report; anything else is an unknown outcome. */
-const BB_SUBMIT_STATES = new Set(['submitted', 'uncertain', 'stopped_before_write']);
+const BB_SUBMIT_STATES = new Set(['submitted', 'reported', 'rejected', 'uncertain', 'stopped_before_write']);
 
 /**
  * The assignment a Blackboard result may name.  Attachment paths, file details,
@@ -749,7 +749,8 @@ export function libraryFeedback(result) {
     output.plan=summary;
   }
   if(result.state==='ready') output.review=libraryPlanLink(result.planId);
-  if(result.state==='uncertain') output.message='预约状态暂未核实，请先查询本人预约记录。';
+  if(result.state==='reported') output.message='西区图书馆已回复受理，尚未在本人官方预约记录中复查；请先查询本人预约记录确认，不要重复提交。';
+  if(result.state==='uncertain') output.message='预约状态暂未核实，请先查询本人预约记录，不要重复提交。';
   return output;
 }
 

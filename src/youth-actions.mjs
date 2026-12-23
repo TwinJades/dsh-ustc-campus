@@ -50,7 +50,7 @@ const DEFAULT_VERIFY_ATTEMPTS = 2;
 const DEFAULT_VERIFY_DELAY_MS = 300;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHANNELS = new Set(['chat', 'desktop']);
-const UNSETTLED_STATES = new Set(['ready', 'executing', 'uncertain']);
+const UNSETTLED_STATES = new Set(['ready', 'executing', 'uncertain', 'reported']);
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -217,7 +217,7 @@ export function createYouthActions({
       if (plan.state === 'ready' && plan.expiresAt <= t) {
         plan.state = 'expired';
       }
-      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain') {
+      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain' && plan.state !== 'reported') {
         plans.delete(id);
       }
     }
@@ -225,11 +225,13 @@ export function createYouthActions({
 
   function view(plan, extra = {}) {
     const resolvedState = extra.state ?? plan.state;
-    const fault = extra.fault ?? (resolvedState === 'uncertain'
-      ? makeFault('uncertain', 'youth_receipt_uncertain')
-      : resolvedState === 'failure'
-        ? makeFault('upstream', 'youth_action_failed')
-        : null);
+    const fault = extra.fault ?? (resolvedState === 'reported'
+      ? makeFault('uncertain', 'youth_receipt_reported')
+      : resolvedState === 'uncertain'
+        ? makeFault('uncertain', 'youth_receipt_uncertain')
+        : resolvedState === 'failure'
+          ? makeFault('upstream', 'youth_action_failed')
+          : null);
     return {
       state: plan.state,
       planId: plan.planId,
@@ -534,7 +536,7 @@ export function createYouthActions({
 
     for (const other of plans.values()) {
       if (other !== plan && other.content.itemId === plan.content.itemId
-        && (other.busy || other.state === 'executing' || other.state === 'uncertain')) {
+        && (other.busy || other.state === 'executing' || other.state === 'uncertain' || other.state === 'reported')) {
         return { state: 'state_changed', planId, action: plan.content.action, requestSent: false,
           message: '该活动已有另一笔操作处理中或待核实。请先在发起操作的页面核对结果。', untrustedContent: true };
       }
@@ -632,9 +634,10 @@ export function createYouthActions({
           return { kind: 'verified', serverMessage: post.message };
         }
         return {
-          kind: 'uncertain',
+          kind: 'reported',
           accepted: true,
-          message: '请求已受理，尚未在官方记录中核实，请稍后用 youth_action_status 查询。'
+          reason: 'readback',
+          message: '二课平台已回复受理，尚未在官方记录中复查，请稍后用 youth_action_status 查询，避免重复提交。'
         };
       });
       if (plans.get(planId) !== plan) return { state: 'expired', planId, requestSent: plan.requestSent,
@@ -674,8 +677,16 @@ export function createYouthActions({
           : '已向二课平台提交取消报名，并在官方记录中核实已取消。';
         return view(plan);
       }
+      if (execRes.kind === 'reported') {
+        plan.state = 'reported';
+        plan.accepted = true;
+        plan.reason = execRes.reason ?? 'readback';
+        plan.message = execRes.message;
+        return view(plan);
+      }
       plan.state = 'uncertain';
       plan.accepted = execRes.accepted ?? null;
+      plan.reason = execRes.reason ?? null;
       plan.message = execRes.message;
       return view(plan);
     } finally {
@@ -692,7 +703,7 @@ export function createYouthActions({
     if (!plan) {
       return { state: 'not_found', planId, message: '找不到此二课操作计划，或计划已过期。', untrustedContent: true };
     }
-    if (plan.state !== 'uncertain') {
+    if (plan.state !== 'uncertain' && plan.state !== 'reported') {
       return view(plan);
     }
 
@@ -709,6 +720,7 @@ export function createYouthActions({
     if (res.kind === 'verified') {
       plan.state = 'verified';
       plan.accepted = true;
+      plan.reason = null;
       plan.verifiedAt = now();
       plan.message = plan.content.action === 'enroll'
         ? '已在二课记录中确认报名成功。'

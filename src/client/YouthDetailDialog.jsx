@@ -5,7 +5,7 @@ import { MdBadge, MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx'
 import { YOUTH_SIGNUP_LINK } from '../result-links.mjs';
 import { formatYouthQuota, formatYouthTimeText, formatYouthTimeWindow } from './youth-format.mjs';
 
-const WAITING = new Set(['uncertain', 'busy', 'executing', 'processing']);
+const WAITING = new Set(['reported', 'uncertain', 'busy', 'executing', 'processing']);
 
 function quotaText(data) {
   return formatYouthQuota(data, { seriesFallback: '名额见各场次', unlimitedFallback: '名额不限' });

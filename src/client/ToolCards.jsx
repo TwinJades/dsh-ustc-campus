@@ -643,6 +643,7 @@ const RECEIPT_STATE_META = {
   stopped_before_write: { label: '未提交', tone: 'neutral' },
   awaiting_materials: { label: '待选附件', tone: 'neutral' },
   verified: { label: '已核验', tone: 'success' },
+  reported: { label: '已回复待复查', tone: 'warning' },
   uncertain: { label: '待核实', tone: 'warning' },
   executing: { label: '提交中', tone: 'primary' },
   ready: { label: '待确认', tone: 'primary' },
