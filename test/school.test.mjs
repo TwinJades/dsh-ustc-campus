@@ -334,6 +334,63 @@ test('summary verifies read-only fixed paths and returns only derived counts', a
   await school.close();
 });
 
+test('direct 200 course-table entry resolves the student id from inline scripts and ignores login notes', async (t) => {
+  const dir = tempDir(t);
+  const calls = [];
+  const entryHtml = `<!doctype html><html><body>
+<select id="allSemesters">
+  <option value="42" selected>2026 秋</option>
+</select>
+<script>
+// 换账号登录检测（旧接口 302→/ucas-sso/login→401）
+var dataId = 123456;
+var studentId = 123456;
+var currentURI = '/for-std/course-table/info/123456';
+window.config = { bizTypeId: 7 };
+</script>
+</body></html>`;
+  const request = routedRequest({
+    [SCHOOL_SOURCE]: response(SCHOOL_SOURCE, entryHtml),
+    [DATA_URL]: response(DATA_URL, LESSONS),
+    [PRINT_URL]: response(PRINT_URL, ACTIVITIES)
+  }, { calls });
+  const launcher = makeLauncher({ context: () => fakeContext({ request }) });
+  const school = createSchool({ dir, launcher });
+
+  const summary = await school.summary();
+  assert.equal(summary.state, 'connected');
+  assert.equal(summary.count, 2);
+  assert.equal(summary.scheduleAvailable, true);
+  assert.deepEqual(calls, [SCHOOL_SOURCE, DATA_URL, PRINT_URL]);
+  summaryLeakCheck(summary);
+  await school.close();
+});
+
+test('direct course-table entry can resolve the student id from currentURI alone', async (t) => {
+  const dir = tempDir(t);
+  const calls = [];
+  const entryHtml = `<!doctype html><html><body>
+<select id="allSemesters"><option value="42" selected>2026 秋</option></select>
+<script>
+var currentURI = '/for-std/course-table/info/123456';
+window.config = { bizTypeId: 7 };
+</script>
+</body></html>`;
+  const request = routedRequest({
+    [SCHOOL_SOURCE]: response(SCHOOL_SOURCE, entryHtml),
+    [DATA_URL]: response(DATA_URL, LESSONS),
+    [PRINT_URL]: response(PRINT_URL, ACTIVITIES)
+  }, { calls });
+  const launcher = makeLauncher({ context: () => fakeContext({ request }) });
+  const school = createSchool({ dir, launcher });
+
+  const summary = await school.summary();
+  assert.equal(summary.state, 'connected');
+  assert.equal(summary.count, 2);
+  assert.deepEqual(calls, [SCHOOL_SOURCE, DATA_URL, PRINT_URL]);
+  await school.close();
+});
+
 test('a restored official session serves dependent operations without opening another browser', async t => {
   const dir = tempDir(t);
   mkdirSync(join(dir, SCHOOL_PROFILE_DIR), { recursive:true });
@@ -671,6 +728,25 @@ test('same-host login page markup is signed_out, not unavailable', async (t) => 
   assert.equal(summary.state, 'signed_out');
   assert.equal(summary.authenticated, false);
   assert.equal(summary.reason, null);
+  await school.close();
+});
+
+test('same-host unified login title is signed_out without a password input', async (t) => {
+  const dir = tempDir(t);
+  const launcher = makeLauncher({
+    context: () => fakeContext({
+      request: mockRequest({
+        contextUrl: SCHOOL_SOURCE,
+        contextHtml: '<!doctype html><html><head><title>统一身份认证登录</title></head><body><p>请登录</p></body></html>'
+      })
+    })
+  });
+  const school = createSchool({ dir, launcher });
+
+  const summary = await school.summary();
+  assert.equal(summary.state, 'signed_out');
+  assert.equal(summary.authenticated, false);
+  assert.equal(summary.count, null);
   await school.close();
 });
 

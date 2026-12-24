@@ -1,5 +1,6 @@
 import { load } from './html.mjs';
 import { sanitizeText } from './public-fetch.mjs';
+import { extractProgramId, looksLikeLoginHtml } from './eams-entry.mjs';
 import {
   FOUR_HISTORY_CODES, catalogKind, fourHistoryCandidates, frozenFourHistoryCandidates, readCourseCatalog
 } from './course-catalog.mjs';
@@ -71,7 +72,7 @@ async function readAssignedPlan(context, planId = null) {
   }
   const page = await get(context, entryUrl, MAX_HTML_BYTES, { allowEntryRedirect: true });
   const $ = load(page.body);
-  if ($('input[type=password]').length) throw expired();
+  if (looksLikeLoginHtml($)) throw expired();
   const infoMatch = /^\/for-std\/program\/info\/(\d{1,12})$/.exec(page.url.pathname);
   if ((!infoMatch && page.url.pathname !== ROOT) || (!infoMatch && page.url.search && planId === null)) {
     throw incomplete();
@@ -79,14 +80,23 @@ async function readAssignedPlan(context, planId = null) {
   const credits = $('#requiredTotalCredits');
   const year = text(credits.closest('tr').children('td').first().text(), 16);
   const rawCredits = credits.text().trim();
-  // The info page embeds the module ID; it is not the ID in the info-page URL.
+  // New entry pages expose `var programId = <id>`; older info pages embed a
+  // relative `../root-module-json/<id>` URL instead.
   let moduleUrl;
-  for (const script of $('script:not([src])').toArray()) {
-    const match = /\burl\s*:\s*['"](\.\.\/root-module-json\/\d{1,12})['"]/.exec($(script).html());
-    if (!match) continue;
-    const candidate = resolveUrl(match[1], page.url);
-    if (!MODULE.test(candidate.pathname) || (moduleUrl && moduleUrl.href !== candidate.href)) throw incomplete();
+  const programId = extractProgramId($);
+  if (programId.conflict) throw incomplete();
+  if (programId.id) {
+    const candidate = resolveUrl(`${ROOT}/root-module-json/${programId.id}`, ORIGIN);
+    if (!MODULE.test(candidate.pathname)) throw incomplete();
     moduleUrl = candidate;
+  } else {
+    for (const script of $('script:not([src])').toArray()) {
+      const match = /\burl\s*:\s*['"](\.\.\/root-module-json\/\d{1,12})['"]/.exec($(script).html());
+      if (!match) continue;
+      const candidate = resolveUrl(match[1], page.url);
+      if (!MODULE.test(candidate.pathname) || (moduleUrl && moduleUrl.href !== candidate.href)) throw incomplete();
+      moduleUrl = candidate;
+    }
   }
   if (credits.length !== 1 || !moduleUrl) throw incomplete();
   const moduleIdMatch = /root-module-json\/(\d{1,12})$/.exec(moduleUrl.pathname);
