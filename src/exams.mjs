@@ -9,9 +9,11 @@
  * Upstream contract (cross-checked against USTC-XeF2/pyustc@62c02d8, 2026-11-22,
  * and Life-USTC/client-core@00b699f):
  *   GET /for-std/course-table
- *       -> redirects to a course-table URL whose final path segment is the
- *          authenticated student's numeric EAMS id.  The id is used locally for
- *          the next fixed request and is never exported.
+ *       -> normally returns 200 at the entry path and embeds the authenticated
+ *          student's numeric EAMS id in inline scripts (`dataId`/`studentId` or
+ *          `currentURI`).  Older sessions redirect to `/for-std/course-table/info/<id>`,
+ *          whose final numeric segment is kept as a fallback.  The id is used
+ *          locally for the next fixed request and is never exported.
  *   GET /for-std/exam-arrange/info/<student id>
  *       -> HTML fragment containing `table#exams` with the columns
  *          课堂号 | 考试类型 | 课程名称 | 日期时间 | 考场 | 教学楼 |
@@ -36,6 +38,7 @@ import { classifyError } from './faults.mjs';
 
 import { load } from './html.mjs';
 import { localMidnight } from './calendar.mjs';
+import { extractStudentId, looksLikeLoginHtml } from './eams-entry.mjs';
 
 export const EXAM_ORIGIN = 'https://jw.ustc.edu.cn';
 export const EXAM_SOURCE = `${EXAM_ORIGIN}/for-std/exam-arrange`;
@@ -142,11 +145,6 @@ async function dispose(response) {
   }
 }
 
-function looksLikeLogin(text) {
-  return /(?:type\s*=\s*["']?password|ucas-sso\/login|passport\.ustc\.edu\.cn\/login|统一身份认证登录)/i
-    .test(text);
-}
-
 function officialUrl(value) {
   let url;
   try {
@@ -251,7 +249,7 @@ async function requestText(context, path, allowPath, label) {
       if (contentType && !/html|xhtml/i.test(contentType)) {
         fail(`教务${label}接口返回的内容不是 HTML。`, 'incompatible');
       }
-      if (looksLikeLogin(text)) {
+      if (looksLikeLoginHtml(text)) {
         fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
       }
       return { text, url: finalUrl };
@@ -295,6 +293,18 @@ function studentIdFromUrl(url) {
   return candidate;
 }
 
+function studentIdFromHtml(html) {
+  const parsed = extractStudentId(html);
+  if (parsed.conflict) {
+    fail('无法从教务课表页面确认本人编号，考试安排未读取。', 'incompatible');
+  }
+  if (!parsed.id) return null;
+  if (!STUDENT_ID.test(parsed.id)) {
+    fail('无法从教务课表页面确认本人编号，考试安排未读取。', 'incompatible');
+  }
+  return parsed.id;
+}
+
 async function discoverStudentId(context) {
   const page = await requestText(
     context,
@@ -302,7 +312,7 @@ async function discoverStudentId(context) {
     courseTablePath,
     '课表'
   );
-  return studentIdFromUrl(page.url);
+  return studentIdFromHtml(page.text) ?? studentIdFromUrl(page.url);
 }
 
 function normalizeTimeText(value) {

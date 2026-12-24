@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { load } from './html.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
+import { extractStudentId, looksLikeLoginHtml } from './eams-entry.mjs';
 import { makeFault } from './faults.mjs';
 import { JW_HOST, SCHOOL_ORIGIN, SCHOOL_SOURCE, isLoginPath, officialHost, parseUrl } from './school-url.mjs';
 
@@ -161,12 +162,6 @@ function collectCustomDates(value, out) {
     }
   }
   return false;
-}
-
-function looksLikeLoginHtml(html) {
-  return /<input[^>]+type\s*=\s*["']?password/i.test(html)
-    || /<title[^>]*>[^<]*登录/i.test(html)
-    || /统一身份认证|统一认证|用户登录|账号登录/i.test(html);
 }
 
 function notConnected(priorConnected) {
@@ -335,21 +330,24 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
       return { kind: 'unavailable', reason: 'incompatible' };
     }
 
+    const $ = load(html);
+    const parsedId = extractStudentId($);
+    if (parsedId.conflict) return { kind: 'unavailable', reason: 'incompatible' };
     const info = INFO_PATH.exec(source.url.pathname);
-    if (!info) {
-      return looksLikeLoginHtml(html)
+    const rawStudentId = parsedId.id ?? info?.[1] ?? null;
+    if (!rawStudentId) {
+      return looksLikeLoginHtml($)
         ? notConnected(priorConnected)
         : { kind: 'unavailable', reason: 'incompatible' };
     }
-    const studentId = Number(info[1]);
+    const studentId = Number(rawStudentId);
     if (!Number.isSafeInteger(studentId) || studentId <= 0) {
       return { kind: 'unavailable', reason: 'incompatible' };
     }
 
-    const $ = load(html);
     const select = $('#allSemesters');
     if (!select.length) {
-      return looksLikeLoginHtml(html)
+      return looksLikeLoginHtml($)
         ? notConnected(priorConnected)
         : { kind: 'unavailable', reason: 'incompatible' };
     }

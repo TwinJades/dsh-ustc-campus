@@ -158,6 +158,28 @@ test('read discovers the student id, requests only the fixed exam fragment and e
   assert.equal(serialized.includes('course table'), false, 'course-table body leaked');
 });
 
+test('direct 200 course-table entry reads the student id from inline scripts and ignores login notes', async () => {
+  const entryHtml = `<!doctype html><html><head><script>
+// 换账号登录检测（旧接口 302→/ucas-sso/login→401）
+var dataId = ${STUDENT_ID};
+var studentId = ${STUDENT_ID};
+var currentURI = '/for-std/course-table/info/${STUDENT_ID}';
+</script></head><body>课表</body></html>`;
+  const { exams, calls } = makeExams(fixture({
+    courseTable: (url) => htmlResponse(url.href, entryHtml)
+  }));
+
+  const result = await exams.read({ from: '2026-11-01', through: '2026-11-30' });
+
+  assert.equal(result.state, 'ok');
+  assert.equal(result.count, 1);
+  assert.deepEqual(
+    calls.map((call) => call.url.pathname),
+    [COURSE_TABLE_PATH, EXAM_INFO_PATH]
+  );
+  assert.equal(JSON.stringify(result).includes(STUDENT_ID), false, 'student id leaked');
+});
+
 test('read keeps the same-date and full-date end formats and includes interval boundaries', async () => {
   const { exams } = makeExams();
 
@@ -381,6 +403,12 @@ test('login, permission and server failures are classified', async () => {
     info: (url) => htmlResponse(url.href, '<html><body><input type="password"></body></html>')
   })).exams;
   await expectCode(loginHtml.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');
+
+  const loginTitle = makeExams(fixture({
+    courseTable: (url) => htmlResponse(url.href,
+      '<html><head><title>统一身份认证登录</title></head><body>请登录</body></html>')
+  })).exams;
+  await expectCode(loginTitle.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');
 
   const unauthorized = makeExams(() => response('https://jw.ustc.edu.cn/', { status: 401 })).exams;
   await expectCode(unauthorized.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');
