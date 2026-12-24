@@ -32,7 +32,6 @@ import { TrainingPlanDialog } from './TrainingPlanDialog.jsx';
 
 import gradesMark from './marks/grades.png';
 import planMark from './marks/plan.png';
-import mineMark from './marks/mine.png';
 import reviewsMark from './marks/reviews.png';
 import shelfMark from './marks/shelf.png';
 import timetableMark from './marks/timetable.png';
@@ -40,7 +39,6 @@ import blackboardMark from './marks/blackboard.png';
 import youthMark from './marks/youth.png';
 import westMark from './marks/west.png';
 import hightechMark from './marks/high-tech.png';
-import officeMark from './marks/office.png';
 
 const LINK_MARKS = Object.freeze({
   jw: timetableMark,
@@ -49,9 +47,7 @@ const LINK_MARKS = Object.freeze({
   westLib: westMark,
   hsLib: hightechMark,
   icourse: reviewsMark,
-  materials: shelfMark,
-  wdkd: mineMark,
-  teach: officeMark
+  materials: shelfMark
 });
 
 function formatCountdown(diffMin) {
@@ -365,7 +361,7 @@ function ShuttleSection({ active, onReportFault }) {
       {errorMsg ? (
         <MdStatusBanner
           tone="error"
-          action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+          action={<FaultReportButton fault={errorFault} tool="desktop_campus_shuttle" onReportFault={onReportFault} />}
         >
           {errorMsg}
         </MdStatusBanner>
@@ -406,7 +402,7 @@ function ShuttleSection({ active, onReportFault }) {
       {data && data.state !== 'ok' ? (
         <MdStatusBanner
           tone={data.state === 'unavailable' ? 'error' : 'info'}
-          action={<FaultReportButton fault={faultOf(data)} tool="desktop_services" onReportFault={onReportFault} />}
+          action={<FaultReportButton fault={faultOf(data)} tool="desktop_campus_shuttle" onReportFault={onReportFault} />}
         >
           {data.message ?? '暂无匹配班次'}
         </MdStatusBanner>
@@ -523,8 +519,8 @@ function GradesDialog({ open, onClose, accountVersion, recoveryVersion, schoolSt
     setLoading(true);
     setErrorMsg('');
     setErrorFault(null);
+    let currentTerms = force ? null : termsData;
     try {
-      let currentTerms = force ? null : termsData;
       if (!currentTerms) {
         currentTerms = await readAcademic('grade-terms', { force }, controller.signal, onSyncSchoolStatus);
         if (!currentTerms || controller.signal.aborted || seq !== seqRef.current) return;
@@ -543,7 +539,7 @@ function GradesDialog({ open, onClose, accountVersion, recoveryVersion, schoolSt
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
       setErrorMsg(err.message);
-      setErrorFault(faultOf(err));
+      setErrorFault({fault:faultOf(err),tool:currentTerms ? 'desktop_grade_read' : 'desktop_grade_terms'});
     } finally {
       if (!controller.signal.aborted && seq === seqRef.current) setLoading(false);
     }
@@ -622,7 +618,7 @@ function GradesDialog({ open, onClose, accountVersion, recoveryVersion, schoolSt
           {errorMsg ? (
             <MdStatusBanner
               tone="error"
-              action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+              action={<FaultReportButton fault={errorFault?.fault} tool={errorFault?.tool} onReportFault={onReportFault} />}
             >
               {errorMsg}
             </MdStatusBanner>
@@ -764,7 +760,7 @@ function ExamsSection({ active, accountVersion, recoveryVersion, schoolStatus, o
           {errorMsg ? (
             <MdStatusBanner
               tone="error"
-              action={<FaultReportButton fault={errorFault} tool="desktop_services" onReportFault={onReportFault} />}
+              action={<FaultReportButton fault={errorFault} tool="desktop_school_exams" onReportFault={onReportFault} />}
             >
               {errorMsg}
             </MdStatusBanner>

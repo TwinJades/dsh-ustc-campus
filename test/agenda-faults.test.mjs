@@ -32,6 +32,10 @@ test('BB and each library report independently, keep usable rows and clear on re
     ['assignments','parse','bb_term_unrecognized'],['hs','timeout','library_timeout'],['west','degraded','library_not_connected']]);
   hs=empty;bb={...empty,items:[],term:'2026FA'};west={...empty,state:'failure',complete:false};
   assert.deepEqual((await account.agenda(range)).faults.map(f=>f.code),['library_upstream']);
+  for (const code of ['library_session_timeout','library_records_timeout']) {
+    west = {...empty,state:'failure',complete:false,reason:'timeout',fault:{category:'timeout',code,reportable:true}};
+    assert.deepEqual((await account.agenda(range)).faults.map(f=>f.code),[code]);
+  }
   west=empty;
   assert.equal((await account.agenda(range)).faults,undefined);
 });

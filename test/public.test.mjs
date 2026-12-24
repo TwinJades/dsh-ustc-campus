@@ -485,12 +485,26 @@ test('materials returns metadata from the index and course documents', async () 
   assert.deepEqual(Object.keys(result).sort(), [
     'cached',
     'courses',
+    'coursesReturned',
+    'coursesTotal',
+    'coursesTruncated',
+    'coursesWithResources',
+    'locationsTruncated',
     'message',
     'resources',
+    'resourcesTruncated',
     'source',
     'status'
   ]);
   assert.equal(result.status, 'ok');
+  assert.equal(result.coursesTotal, 2);
+  assert.equal(result.coursesWithResources, 1);
+  assert.equal(result.coursesReturned, 2);
+  assert.equal(result.coursesTruncated, false);
+  const summary = result.courses.find((course) => course.code === '001046');
+  assert.equal(summary.kind, 'professional');
+  assert.deepEqual(summary.tags, ['math']);
+  assert.equal(summary.verifiedAt, '2026-11-18');
   assert.deepEqual(
     result.courses.map((course) => course.code).sort(),
     ['001046', 'MATH3014']
@@ -532,6 +546,24 @@ test('materials returns metadata from the index and course documents', async () 
   const invalid = await materials.lookup('   ');
   assert.equal(invalid.status, 'invalid');
 
+  materials.close();
+});
+
+test('materials marks course truncation beyond the returned course limit', async () => {
+  const store = createStore();
+  const courses = Array.from({ length: 31 }, (_, index) => ({
+    code: `C${index}`, name: `匹配课程${index}`, has_resources: false
+  }));
+  const fetchImpl = makeFetch({
+    [MATERIALS_INDEX]: { body: JSON.stringify({ schema_version: 1, courses }), contentType: 'application/json' }
+  });
+  const materials = createMaterials({ read: store.read, write: store.write, fetch: fetchImpl, now: () => NOW });
+  const result = await materials.lookup('匹配课程');
+  assert.equal(result.status, 'no-resources');
+  assert.equal(result.coursesTotal, 31);
+  assert.equal(result.coursesReturned, 30);
+  assert.equal(result.coursesTruncated, true);
+  assert.equal(result.courses.length, 30);
   materials.close();
 });
 

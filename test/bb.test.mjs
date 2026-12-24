@@ -592,11 +592,15 @@ test('回读的附件与本人确认的不一致不能报告成功', async t => 
   const {bb,fake} = makeBb();
   const actions = createBbActions({bb,dataDir:dir,owner:()=> 'a'});
   const data = {courseId:COURSE,contentId:CONTENT,filePaths:[file]};
-  assert.equal((await actions.submitDirect(data,undefined,async()=>true)).state,'uncertain');
-  assert.equal((await actions.submitDirect(data)).state,'uncertain');
+  const first = await actions.submitDirect(data,undefined,async()=>true);
+  assert.equal(first.state,'reported');
+  assert.match(first.message, /受理|回读|核对/);
+  const second = await actions.submitDirect(data);
+  assert.equal(second.state,'reported');
   assert.equal(fake.sim.posts,1);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
 });
-test('提交返回 2xx 但官方回读未确认时仍报告 uncertain，不重复发送', async (t) => {
+test('提交返回 2xx 但官方回读未确认时报告 reported，不重复发送', async (t) => {
   const { file } = tempReport(t);
   const { bb, fake } = makeBb();
   const history = freezeHistory(fake);
@@ -605,16 +609,42 @@ test('提交返回 2xx 但官方回读未确认时仍报告 uncertain，不重�
   const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
   const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file] };
   const first = await actions.submitDirect(data, undefined, async () => true);
-  assert.equal(first.state, 'uncertain');
-  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(first.state, 'reported');
+  assert.match(first.message, /核对|未.*确认|受理/);
   assert.equal(fake.sim.posts, 1);
-  assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
+  const stored = JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8'));
+  assert.equal(stored.rows.length, 1);
+  assert.equal(stored.rows[0].state, 'reported');
+
+  const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const pending = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not ask'); });
+  assert.equal(pending.state, 'reported');
+  assert.equal(fake.sim.posts, 1);
 
   history.unfreeze();
   fake.sim.history = true;
-  const second = await actions.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
+  const second = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
   assert.equal(second.state, 'submitted');
   assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
+});
+
+test('BB 提交响应含 errorMap 时明确拒绝且不保留未知标记', async (t) => {
+  const { file } = tempReport(t);
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bb-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { bb, fake } = makeBb();
+  fake.sim.postJson = { errorMap: { 'newFile_LocalFile0': '<b>附件为空</b>', global: '<i>请调整附件</i>' } };
+  const actions = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
+  const result = await actions.submitDirect({
+    courseId: COURSE, contentId: CONTENT, filePaths: [file]
+  }, undefined, async () => true);
+  assert.equal(result.state, 'rejected');
+  assert.match(result.message, /Blackboard 拒绝提交/);
+  assert.match(result.message, /附件为空/);
+  assert.doesNotMatch(result.message, /[<>]/);
+  assert.equal(fake.sim.posts, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows, []);
 });
 
 test('执行中标记重启后按未核实处理，只读回读不重试', async (t) => {
@@ -715,13 +745,13 @@ test('重交回读必须区分新的提交尝试，旧的提交历史不能算�
   const data = { courseId: COURSE, contentId: CONTENT, filePaths: [file], resubmit: true };
   const first = await actions.submitDirect(data, undefined, async () => true);
   assert.equal(sim.posts, 1);
-  assert.equal(first.state, 'uncertain', 'same previous history page must not confirm a resubmit');
-  assert.match(first.message, /核对|未.*核实/);
+  assert.equal(first.state, 'reported', 'same previous history page must not confirm a resubmit');
+  assert.match(first.message, /核对|未.*确认|受理/);
   assert.equal(JSON.parse(readFileSync(join(dir, 'bb-submissions.json'), 'utf8')).rows.length, 1);
 
   const restarted = createBbActions({ bb, dataDir: dir, owner: () => 'owner-a', accountLabel: () => '账号甲' });
   const stillOld = await restarted.submitDirect(data, undefined, async () => { throw new Error('must not send'); });
-  assert.equal(stillOld.state, 'uncertain');
+  assert.equal(stillOld.state, 'reported');
   assert.equal(sim.posts, 1);
 
   stamp = '26-12-3 上午11:00';
@@ -824,14 +854,113 @@ test('BB agenda reports exact todo deadlines and only confirmed submissions as s
   assert.equal(result.complete, false);
   assert.deepEqual(result.items.map(({ title, date, time, courseTitle, submitted, status }) =>
     [title, date, time, courseTitle, submitted, status]), [
-    ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'historical_attempt_present'],
+    ['凌晨截止', '2026-12-07', '00:01', '课程 A 2026FA', true, 'submitted'],
     ['多时间歧义', '2026-12-07', '05:00', '课程 A 2026FA', false, 'not_submitted']
   ]);
   assert.equal(result.items[0].submittedAt, '26-12-3 上午10:00');
   assert.equal(result.items[0].submittedAtMs, Date.parse('2026-12-03T10:00:00+08:00'));
   assert.equal(result.items.filter((row) => row.submitted).length, 1);
+  assert.equal(result.items[1].pointsPossible, 100);
+  assert.equal(result.items[0].submissionAttemptCount, 1);
+  assert.equal(result.items[0].lateLabelPresent, false);
   assert.deepEqual(reviewPaths.sort(), ['_20_1', '_20_2', '_20_3', '_20_4']);
   assert.equal(new URL(result.items[0].url).searchParams.get('content_id'), '_20_1');
+});
+
+test('BB exposes course instructors/state and assignment requirements, points and attachments', async () => {
+  const html = (text = '') => ({
+    status: () => 200,
+    headers: () => ({ 'content-type': 'text/html' }),
+    text: async () => text
+  });
+  const context = {
+    request: {
+      async get(url) {
+        const parsed = new URL(url);
+        if (parsed.pathname.includes('/portal/')) {
+          return html(`<ul><li class="course-entry">
+            <a href="/webapps/blackboard/execute/launcher?type=Course&id=${COURSE}">CS101.01.2026FA: 算法设计</a>
+            <span class="instructor">张老师, 李老师</span><span class="course-status">已关闭</span>
+          </li></ul>`);
+        }
+        if (parsed.pathname.endsWith('/launcher')) {
+          return html(`<ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
+          </ul>`);
+        }
+        if (parsed.pathname.endsWith('/listContent.jsp')) {
+          return html(`<ul><li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=${CONTENT}&amp;mode=view">合成作业</a></h3>
+            <div>写实验报告</div><div>满分 100</div>
+            <a class="attachment" href="/bbcswebdav/pid-1-dt-content-rid-2_1/courses/x.pdf">实验说明.pdf</a>
+          </li></ul>`);
+        }
+        return html('');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
+  const courses = await bb.listCourses({ term: '2026FA' });
+  assert.equal(courses.courses.length, 1);
+  assert.equal(courses.courses[0].title, 'CS101.01.2026FA: 算法设计');
+  assert.deepEqual(courses.courses[0].instructors, ['张老师', '李老师']);
+  assert.equal(courses.courses[0].status, '已关闭');
+  assert.equal(courses.courses[0].available, false);
+  assert.match(courses.courses[0].url, /\/webapps\/blackboard\/execute\/launcher\?type=Course&id=_1_1$/);
+  const listing = await bb.listAssignments({ courseId: COURSE });
+  const item = listing.assignments[0];
+  assert.match(item.description, /写实验报告/);
+  assert.equal(item.description.includes('合成作业'), false);
+  assert.equal(item.pointsPossible, 100);
+  assert.equal(item.instructorAttachmentCount, 1);
+  assert.equal(item.instructorAttachments[0].name, '实验说明.pdf');
+  assert.match(item.instructorAttachments[0].url, /bbcswebdav/);
+});
+
+test('BB inspect reports requirement, points, instructor attachments, submission summary and attempt count', async () => {
+  const html = (text = '') => ({
+    status: () => 200,
+    headers: () => ({ 'content-type': 'text/html' }),
+    text: async () => text
+  });
+  const context = {
+    request: {
+      async get(url) {
+        const parsed = new URL(url);
+        if (parsed.pathname.endsWith('/launcher')) {
+          return html(`<ul id="courseMenuPalette_contents">
+            <li><a href="/webapps/blackboard/content/listContent.jsp?course_id=${COURSE}&amp;content_id=_9_1">课程内容</a></li>
+          </ul>`);
+        }
+        if (parsed.pathname.endsWith('/listContent.jsp')) {
+          return html(`<ul><li><h3><a href="/webapps/assignment/uploadAssignment?course_id=${COURSE}&amp;content_id=${CONTENT}&amp;mode=view">合成作业</a></h3></li></ul>`);
+        }
+        if (parsed.pathname.endsWith('/uploadAssignment')) {
+          return html(`<html><body>
+            <h1 id="pageTitleHeader">复查提交历史记录: 合成作业</h1>
+            <div id="contentPanel"><div id="assignmentDescription">请提交实验报告</div><div>满分 50</div></div>
+            <div id="assignmentInfo"><h3>截止日期</h3><p>2099年1月1日 下午11:59</p></div>
+            <h3 id="currentAttempt_label"><span class="mainLabel">逾期提交</span><span class="dateStamp">26-12-2 上午10:00</span></h3>
+            <div id="currentAttempt_submission">我的回答<a class="attachment">draft.pdf</a></div>
+            <select id="currentAttempt_attemptList"><option>1</option><option>2</option></select>
+            <a class="attachment" href="/bbcswebdav/pid-1-dt-content-rid-2_1/courses/guide.pdf">教师说明.pdf</a>
+            <ul id="currentAttempt_submissionList"><li><a class="attachment">submitted.pdf</a></li></ul>
+          </body></html>`);
+        }
+        return html('');
+      }
+    }
+  };
+  const bb = createBb({ withSchoolContext: callback => callback({ request: context.request }), withSchoolPage: async (cb) => cb(context) });
+  const result = await bb.inspectAssignment({ courseId: COURSE, contentId: CONTENT });
+  assert.equal(result.pageKind, 'submission_history');
+  assert.equal(result.description, '请提交实验报告');
+  assert.equal(result.pointsPossible, 50);
+  assert.equal(result.instructorAttachmentCount, 1);
+  assert.equal(result.instructorAttachments[0].name, '教师说明.pdf');
+  assert.equal(result.submissionTextSummary, '我的回答');
+  assert.equal(result.submissionAttemptCount, 2);
+  assert.equal(result.lateLabelPresent, true);
+  assert.equal(result.attachmentCount, 1);
 });
 
 function termAgendaContext(portal) {

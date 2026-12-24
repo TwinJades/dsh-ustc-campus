@@ -480,9 +480,16 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
     for (let hop = 0; ; hop++) {
       const target = publicHttps(current);
       if (!target) throw new UpdaterError('更新地址不是可用的 HTTPS 地址');
-      const left = deadline - Date.now();
-      if (left <= 0) throw new UpdaterError('网络请求超时，请重试');
-      const response = await attempt(() => request(target.href, options, left));
+      const response = await attempt(async () => {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new UpdaterError('网络请求超时，请重试');
+        const reply = await request(target.href, options, left);
+        if ([502,503,504].includes(reply.status)) {
+          await discard(reply);
+          throw new TypeError(`GitHub 返回 HTTP ${reply.status}`);
+        }
+        return reply;
+      });
       if (!REDIRECTS.has(response.status)) return { response, url: target, deadline };
       const location = response.headers.get('location');
       await discard(response);
@@ -900,7 +907,9 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
       mkdirSync(updatesDir, { recursive: true });
       await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(part, { flags: 'wx' }), { signal: AbortSignal.any([expiry, response.signal]) });
       // Only a verified package takes the final name; anything else is removed before the caller hears of it.
-      const info = await inspectTgz(part, version);
+      const info = await inspectTgz(part, version).catch(error => {
+        throw Object.assign(error, { fault: makeFault('update', 'update_verify_failed') });
+      });
       renameSync(part, target);
       return info;
     } catch (error) {
@@ -949,13 +958,13 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
   }
 
   async function runApply(targetVersion) {
-    let version = targetVersion, touching = false;
+    let version = targetVersion, touching = false, failureCode = 'update_check_failed';
     try {
       await ready;
       if (await diskSourceMismatch()) {
         return job('failed', {
           toVersion: targetVersion && compareVersions(targetVersion, manifest.version) > 0 ? targetVersion : null,
-          fault: makeFault('update', 'update_failed'),
+          fault: makeFault('update', 'update_source_mismatch'),
           message: '磁盘安装源与当前运行版本不一致，请先重启 DSH 或恢复安装来源后再试。'
         });
       }
@@ -972,10 +981,12 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
         version = check.latestVersion; tgzUrl = check.tgzUrl;
       }
       const localTgzPath = cachePath(version);
+      failureCode = 'update_download_failed';
       const staged = await stage(tgzUrl, version);
       if (!host()) return job('fallback_manual', { toVersion: version, localTgzPath, localSha256: staged.sha256, copyHint: localTgzPath,
         message: `已下载新版安装包，当前宿主不支持自动替换。${MANUAL}` });
       touching = true;
+      failureCode = 'update_install_failed';
       const result = await replace(version, localTgzPath, { sha256: staged.sha256 });
       if (result.state === 'fallback_manual' && result.localTgzPath === localTgzPath) {
         const saved = { ...result, localSha256: staged.sha256 };
@@ -989,7 +1000,7 @@ export function createUpdater({ ctx, dir, now = Date.now, fetch = globalThis.fet
       const target = version && compareVersions(version, manifest.version) > 0 ? version : null;
       return job('failed', {
         toVersion: target,
-        fault: makeFault('update', 'update_failed'),
+        fault: makeFault('update', error?.fault?.code === 'update_verify_failed' ? 'update_verify_failed' : failureCode),
         message: `更新失败，${touching ? '插件可能已被移除，请手动重新安装' : '旧版未受影响'}：${messageOf(error)}`
       });
     }

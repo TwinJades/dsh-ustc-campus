@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { load } from './html.mjs';
 import { parseStudentInfoPage } from './campus-identity.mjs';
+import { extractStudentId, looksLikeLoginHtml } from './eams-entry.mjs';
 import { makeFault } from './faults.mjs';
 import { JW_HOST, SCHOOL_ORIGIN, SCHOOL_SOURCE, isLoginPath, officialHost, parseUrl } from './school-url.mjs';
 
@@ -57,14 +58,110 @@ function periodNumber(raw) {
 }
 
 function boundedText(raw, max = 200) {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+  if (typeof raw === 'string') return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw).slice(0, max);
+  return '';
 }
 
-function looksLikeLoginHtml(html) {
-  return /<input[^>]+type\s*=\s*["']?password/i.test(html)
-    || /<title[^>]*>[^<]*登录/i.test(html)
-    || /统一身份认证|统一认证|用户登录|账号登录/i.test(html);
+function teacherList(raw) {
+  const collect = (value) => {
+    if (typeof value === 'string') {
+      const text = boundedText(value, 300);
+      if (!text) return [];
+      return text.split(/[,，、;；]/).map((part) => boundedText(part, 100)).filter(Boolean);
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) return [String(value)];
+    if (Array.isArray(value)) return value.flatMap(collect);
+    if (value && typeof value === 'object') {
+      const name = boundedText(value.nameZh ?? value.name ?? value.teacherName ?? value.teacher ?? value.label, 100);
+      return name ? collect(name) : [];
+    }
+    return [];
+  };
+  for (const key of ['teachers', 'teacherList', 'teacherNames', 'teacher', 'teacherName', 'instructor', 'lecturer']) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const names = [...new Set(collect(raw[key]))];
+    if (names.length > 0) return names.slice(0, 20);
+  }
+  return [];
+}
+
+function creditValue(raw) {
+  const value = typeof raw === 'number' ? raw
+    : typeof raw === 'string' && raw.trim() ? Number(raw.trim()) : NaN;
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+}
+
+function tableWeeks(raw) {
+  if (Array.isArray(raw.weeksArray) && raw.weeksArray.length > 0) {
+    if (raw.weeksArray.some((week) => !Number.isSafeInteger(week) || week <= 0)) return null;
+    return [...new Set(raw.weeksArray)].sort((a, b) => a - b);
+  }
+  const value = raw.weeks;
+  let candidates = [];
+  if (Array.isArray(value)) {
+    if (value.some((week) => !Number.isSafeInteger(week) || week <= 0)) return null;
+    candidates = value;
+  } else if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    candidates = [value];
+  } else if (typeof value === 'string') {
+    candidates = (value.match(/\d+/g) ?? []).map(Number).filter((week) => Number.isSafeInteger(week) && week > 0);
+  }
+  return [...new Set(candidates)].sort((a, b) => a - b);
+}
+
+function normalizeDateText(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1e11) {
+    const date = new Date(value + 8 * 60 * 60_000).toISOString().slice(0, 10);
+    return dayStart(date) !== null ? date : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  if (/T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const epoch = Date.parse(text);
+    if (Number.isFinite(epoch)) {
+      const date = new Date(epoch + 8 * 60 * 60_000).toISOString().slice(0, 10);
+      if (dayStart(date) !== null) return date;
+    }
+  }
+  const match = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:$|[T\s])/.exec(text);
+  if (!match) return null;
+  const date = `${match[1]}-${String(Number(match[2])).padStart(2, '0')}-${String(Number(match[3])).padStart(2, '0')}`;
+  return dayStart(date) !== null ? date : null;
+}
+
+function collectCustomDates(value, out) {
+  if (value === undefined || value === null || value === false || value === true) return false;
+  if (typeof value === 'string') {
+    const matches = value.match(/\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s][0-9:.+\-Z]+)?/g) ?? [];
+    let found = false;
+    for (const match of matches) {
+      const date = normalizeDateText(match);
+      if (date && !out.includes(date)) {
+        out.push(date);
+        found = true;
+      }
+    }
+    return found;
+  }
+  if (typeof value === 'number') {
+    const date = normalizeDateText(value);
+    if (!date || out.includes(date)) return false;
+    out.push(date);
+    return true;
+  }
+  if (Array.isArray(value)) {
+    let found = false;
+    for (const item of value) if (collectCustomDates(item, out)) found = true;
+    return found;
+  }
+  if (value && typeof value === 'object') {
+    for (const key of ['date', 'startDate', 'selfDefineDate', 'value', 'day']) {
+      if (Object.hasOwn(value, key) && collectCustomDates(value[key], out)) return true;
+    }
+  }
+  return false;
 }
 
 function notConnected(priorConnected) {
@@ -233,21 +330,24 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
       return { kind: 'unavailable', reason: 'incompatible' };
     }
 
+    const $ = load(html);
+    const parsedId = extractStudentId($);
+    if (parsedId.conflict) return { kind: 'unavailable', reason: 'incompatible' };
     const info = INFO_PATH.exec(source.url.pathname);
-    if (!info) {
-      return looksLikeLoginHtml(html)
+    const rawStudentId = parsedId.id ?? info?.[1] ?? null;
+    if (!rawStudentId) {
+      return looksLikeLoginHtml($)
         ? notConnected(priorConnected)
         : { kind: 'unavailable', reason: 'incompatible' };
     }
-    const studentId = Number(info[1]);
+    const studentId = Number(rawStudentId);
     if (!Number.isSafeInteger(studentId) || studentId <= 0) {
       return { kind: 'unavailable', reason: 'incompatible' };
     }
 
-    const $ = load(html);
     const select = $('#allSemesters');
     if (!select.length) {
-      return looksLikeLoginHtml(html)
+      return looksLikeLoginHtml($)
         ? notConnected(priorConnected)
         : { kind: 'unavailable', reason: 'incompatible' };
     }
@@ -429,33 +529,23 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
     const seen = new Set();
     const courseKeys = new Map();
     let missing = 0;
-    let custom = 0;
     let invalid = 0;
     for (const activity of activities) {
       if (!activity || typeof activity !== 'object') {
         invalid += 1;
         continue;
       }
-      if (activity.selfDefineDate) {
-        custom += 1;
-        continue;
-      }
-      const weekday = Number(activity.weekday);
-      const weeksArray = Array.isArray(activity.weeksArray) ? activity.weeksArray : null;
-      if (!Number.isSafeInteger(weekday) || weekday < 1 || weekday > 7 || !weeksArray
-        || weeksArray.some((week) => !Number.isSafeInteger(week) || week <= 0)) {
-        invalid += 1;
-        continue;
-      }
-
       const title = boundedText(activity.courseName);
       const code = boundedText(activity.courseCode, 64);
       let courseKey = courseKeys.get(code);
       if (code && !courseKey) {
-        // Keep the school code and account identifier out of every projected agenda row.
+        // Keep the account identifier out of every projected agenda row.
         courseKey = createHmac('sha256', courseColorSeed()).update(`${studentId}\0${code}`).digest('hex').slice(0, 24);
         courseKeys.set(code, courseKey);
       }
+      const teachers = teacherList(activity);
+      const lessonCode = boundedText(activity.lessonCode ?? activity.classCode, 64);
+      const credits = creditValue(activity.credits ?? activity.credit ?? activity.creditHours);
       const room = boundedText(activity.room, 120);
       const building = boundedText(activity.building, 120);
       const campus = boundedText(activity.campus, 120);
@@ -463,6 +553,48 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
       const end = clockTime(activity.endDate);
       const startUnit = periodNumber(activity.startUnit);
       const endUnit = periodNumber(activity.endUnit);
+      const base = {
+        title,
+        ...(code && { courseCode: code }),
+        ...(lessonCode && { lessonCode }),
+        ...(teachers.length > 0 && { teachers, teacher: teachers.join('、') }),
+        ...(credits !== null && { credits }),
+        start,
+        end,
+        startUnit,
+        endUnit,
+        ...(courseKey && { courseKey }),
+        room,
+        building,
+        campus,
+        source: SCHOOL_SOURCE
+      };
+      const add = (date, week, weeksArray) => {
+        const key = [date, start, end, startUnit, endUnit, title, campus, building, room, courseKey, activity.lessonId].join('|');
+        if (seen.has(key)) return;
+        seen.add(key);
+        events.push({
+          ...base,
+          date,
+          ...(week !== null && { week }),
+          ...(weeksArray && weeksArray.length > 0 && { weeks: weeksArray })
+        });
+      };
+      if (activity.selfDefineDate !== undefined && activity.selfDefineDate !== null && activity.selfDefineDate !== false) {
+        const customDates = [];
+        if (!collectCustomDates(activity.selfDefineDate, customDates) || customDates.length === 0) {
+          invalid += 1;
+          continue;
+        }
+        for (const date of customDates) add(date, null, null);
+        continue;
+      }
+      const weekday = Number(activity.weekday);
+      const weeksArray = tableWeeks(activity);
+      if (!Number.isSafeInteger(weekday) || weekday < 1 || weekday > 7 || !weeksArray || weeksArray.length === 0) {
+        invalid += 1;
+        continue;
+      }
       for (const week of weeksArray) {
         if (week < firstWeek || week > lastWeek) continue;
         const date = allDates.get(`${week}:${weekday}`);
@@ -470,23 +602,7 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
           missing += 1;
           continue;
         }
-        const key = [date, start, end, startUnit, endUnit, title, campus, building, room, courseKey, activity.lessonId].join('|');
-        if (seen.has(key)) continue;
-        seen.add(key);
-        events.push({
-          date,
-          week,
-          start,
-          end,
-          startUnit,
-          endUnit,
-          title,
-          ...(courseKey && { courseKey }),
-          room,
-          building,
-          campus,
-          source: SCHOOL_SOURCE
-        });
+        add(date, week, weeksArray);
       }
     }
 
@@ -504,7 +620,6 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
     const warnings = [];
     if (missing) warnings.push(`date_mapping_missing:${missing}`);
     if (unmappedWeeks) warnings.push(`week_date_mapping_missing:${unmappedWeeks}`);
-    if (custom) warnings.push(`custom_dates_not_expanded:${custom}`);
     if (invalid) warnings.push(`activity_shape_unverified:${invalid}`);
     const codes = new Set(), names = new Set();
     let courseCodesComplete = true;
@@ -517,13 +632,13 @@ export function createSchoolReader({ requestTimeoutMs, courseColorSeed, now = Da
     }
     return {
       kind: 'ok',
-      complete: missing === 0 && unmappedWeeks === 0 && custom === 0 && invalid === 0,
+      complete: missing === 0 && unmappedWeeks === 0 && invalid === 0,
       count: countLessons(data.lessons),
       accountKey: feedOwnerKey(studentId),
       semesterName,
       selectedCourses: { codes: [...codes], names: [...names], complete: courseCodesComplete },
       entries: events,
-      mappedDates: [...new Set(allDates.values())].sort(),
+      mappedDates: [...new Set([...allDates.values(), ...events.map((entry) => entry.date)])].sort(),
       warnings,
       checkedAt: now()
     };

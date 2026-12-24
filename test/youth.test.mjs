@@ -1247,6 +1247,68 @@ function fullYouthHarness({ nowMs = Date.parse('2026-12-03T10:00:00+08:00'), ver
   return { youth, actions, state, posts };
 }
 
+function cancelPolicyHarness({ detail = {}, rows = [] } = {}) {
+  const posts = [];
+  let listCalls = 0;
+  const state = {
+    detail: {
+      id: B_ID,
+      itemName: '合成可取消活动',
+      itemCategory: '0',
+      applyStatus: 26,
+      examineStatus: 10,
+      signInfo: 0,
+      cancelSign: '0',
+      needSignInfo: '0',
+      marathon: 0,
+      st: '2026-12-06 19:00:00',
+      et: '2026-12-06 20:30:00',
+      ...detail
+    },
+    rows
+  };
+  const context = {
+    request: {
+      async get(rawUrl) {
+        const url = new URL(rawUrl);
+        if (url.hostname === 'passport.ustc.edu.cn') return redirect('https://id.ustc.edu.cn/cas/login?service=example');
+        if (url.hostname === 'id.ustc.edu.cn') return redirect(`${YOUTH_SERVICE}?ticket=${encodeURIComponent(TICKET)}`);
+        if (url.pathname.endsWith('/cas/client/checkSsoLogin')) {
+          return reply(rawUrl, { body: { success: true, result: { token: ACCESS_TOKEN } } });
+        }
+        if (url.pathname.endsWith('/item/scItem/queryById')) {
+          return reply(rawUrl, { body: { success: true, result: { ...state.detail } } });
+        }
+        if (url.pathname.endsWith('/item/scParticipateItem/list')) {
+          listCalls += 1;
+          return reply(rawUrl, { body: { success: true, result: { records: state.rows, total: state.rows.length } } });
+        }
+        assert.fail(`unexpected GET ${rawUrl}`);
+      },
+      async post(rawUrl, options = {}) {
+        const url = new URL(rawUrl);
+        const bodyObj = typeof options.data === 'string' ? JSON.parse(options.data) : options.data;
+        const payload = decryptEnvelope(bodyObj.requestParams, ACCESS_TOKEN);
+        posts.push({ path: url.pathname, payload });
+        if (url.pathname.endsWith(`/item/scItemRegistration/cancellRegistration/${B_ID}`)) {
+          state.detail.booleanRegistration = 0;
+          state.rows = state.rows.filter(row => (row.id ?? row.itemId) !== B_ID);
+          return reply(rawUrl, { body: { success: true, message: '取消成功' } });
+        }
+        return reply(rawUrl, { body: { success: false, message: '未知操作' } });
+      }
+    }
+  };
+  const youth = createYouth({ withSchoolContext: async (cb) => cb(context), now: () => NOW });
+  const actions = createYouthActions({
+    withSchoolContext: async (cb) => cb(context),
+    now: () => NOW,
+    verifyAttempts: 2,
+    verifyDelayMs: 0
+  });
+  return { youth, actions, state, posts, listCalls: () => listCalls };
+}
+
 test('the feed reader incorporates public activities beyond the first upstream page', async () => {
   const publicRows = Array.from({ length: 123 }, (_, i) => ({ id: `event${i}`, itemName: `公开活动 ${i}` }));
   const { youth } = fullYouthHarness({ publicRows });
@@ -1326,7 +1388,7 @@ test('quota summaries report cached counts without inventing absent values', () 
   assert.equal('capacity' in seriesSummary, false);
 });
 
-test('enrollingFeed replaces placeholder list zeros with detail counts and drops unconfirmed zeros', async () => {
+test('enrollingFeed enriches list zeros with detail counts and keeps real list counts when detail fails', async () => {
   const { youth } = fullYouthHarness();
   const feed = await youth.enrollingFeed();
   assert.equal(feed.state, 'ok');
@@ -1339,11 +1401,11 @@ test('enrollingFeed replaces placeholder list zeros with detail counts and drops
   assert.equal(zero.verifiedAt, Date.parse('2026-12-03T10:00:00+08:00'));
 
   const missing = feed.items.find((item) => item.id === 'detail_missing');
-  assert.equal(missing.enrolledCount, null);
+  assert.equal(missing.enrolledCount, 0);
   assert.equal(missing.capacity, 80);
-  assert.equal(missing.remainingSlots, null);
-  assert.equal(missing.enrollmentRatio, null);
-  assert.equal(missing.countUnverified, true);
+  assert.equal(missing.remainingSlots, 80);
+  assert.equal(missing.enrollmentRatio, '0/80');
+  assert.equal('countUnverified' in missing, false);
 
   const team = feed.items.find((item) => item.id === 'team_item');
   assert.equal(team.unit, 'team');
@@ -1355,7 +1417,7 @@ test('enrollingFeed replaces placeholder list zeros with detail counts and drops
   const series = feed.items.find((item) => item.id === 'series_parent');
   assert.equal(series.isSeries, true);
   assert.equal(series.enrolledCount, null);
-  assert.equal(series.enrollmentRatio, '系列活动（看子场次）');
+  assert.equal(series.enrollmentRatio, null);
   assert.equal('verifiedAt' in series, false);
 });
 
@@ -1535,11 +1597,70 @@ test('an old cached youth feed gains safe cached counts without changing its ite
   assert.equal('enrollment' in items.find((item) => item.id === 'youth-enrolling:legacy-missing'), false);
   const legacyZero = items.find((item) => item.id === 'youth-enrolling:legacy-zero');
   assert.equal(legacyZero.enrollment.capacity, 130);
-  assert.equal('enrolledCount' in legacyZero.enrollment, false);
-  assert.equal('remainingSlots' in legacyZero.enrollment, false);
-  assert.match(legacyZero.enrollment.note, /未证实/);
+  assert.equal(legacyZero.enrollment.enrolledCount, 0);
+  assert.equal(legacyZero.enrollment.remainingSlots, 130);
+  assert.equal(legacyZero.enrollment.ratio, '0/130');
 });
 
+
+test('youth enrolled rows expose cancel rules/deadlines and detail extracts media without erasing zero counts', async () => {
+  const { youth, state } = fullYouthHarness();
+  state.items[A_ID].cancelEt = '2026-12-05 12:00:00';
+  state.enrolled.add(A_ID);
+  const listed = await youth.listActivities({ mode: 'enrolled' });
+  const allowed = listed.items.find((item) => item.id === A_ID);
+  assert.equal(allowed.cancelSign, '1');
+  assert.equal(allowed.activityAllowsCancel, true);
+  assert.equal(allowed.userCanCancel, true);
+  assert.equal(allowed.cancelAllowed, true);
+  assert.equal(allowed.cancelDeadline, '2026-12-05 12:00:00');
+  assert.equal(allowed.cancelDeadlineEpoch, Date.parse('2026-12-05T12:00:00+08:00'));
+  assert.equal(allowed.countsSource, 'list');
+  const blocked = listed.items.find((item) => item.id === 'no_cancel');
+  assert.equal(blocked.activityAllowsCancel, false);
+  assert.equal(blocked.cancelAllowed, false);
+  assert.match(blocked.cancelRuleNote, /不可取消报名/);
+
+  state.items[A_ID].pic = '/login/group1/M00/AB/CD/poster.png';
+  state.items[A_ID].conceive = '<p>活动说明</p><img src="/login/group1/M00/AB/CD/poster.png">'
+    + '<img src="/uploads/2026/a.png"><img src="https://evil.example/a.png">'
+    + '<a href="https://young.ustc.edu.cn/files/notice.pdf">通知 PDF</a>'
+    + '<a href="https://example.org/join?x=1">报名入口</a>'
+    + '<a href="javascript:alert(1)">bad</a>';
+  const detail = await youth.getActivityDetail({ itemId: A_ID });
+  assert.equal(detail.activityAllowsCancel, true);
+  assert.equal(detail.userCanCancel, true);
+  assert.equal(detail.cancelAllowed, true);
+  assert.equal(detail.cancelDeadline, '2026-12-05 12:00:00');
+  assert.equal(detail.imageUrl, 'https://young.ustc.edu.cn/login/group1/M00/AB/CD/poster.png');
+  assert.deepEqual(detail.images, [
+    'https://young.ustc.edu.cn/login/group1/M00/AB/CD/poster.png',
+    'https://young.ustc.edu.cn/uploads/2026/a.png'
+  ]);
+  assert.deepEqual(detail.attachments, [
+    { label: '通知 PDF', url: 'https://young.ustc.edu.cn/files/notice.pdf' },
+    { label: '报名入口', url: 'https://example.org/join?x=1' }
+  ]);
+
+  state.items[A_ID].applyNum = 0;
+  state.items[A_ID].peopleNum = 30;
+  const zeroDetail = await youth.getActivityDetail({ itemId: A_ID });
+  assert.equal(zeroDetail.enrolledCount, 0);
+  assert.equal(zeroDetail.remainingSlots, 30);
+  assert.equal(zeroDetail.enrollmentRatio, '0/30');
+  assert.equal(zeroDetail.countsSource, 'detail');
+
+  const NOW_2026 = Date.parse('2026-12-03T10:00:00+08:00');
+  const expired = deriveCancelPolicy({ signInfo: 0, cancelEt: '2026-12-02 12:00:00' }, { now: NOW_2026 });
+  assert.equal(expired.cancelAllowed, false);
+  assert.match(expired.cancelRuleNote, /已过取消截止时间/);
+  const rowBlocked = deriveCancelPolicy(
+    { signInfo: 0, cancelSign: '1', cancelEt: '2026-12-05 12:00:00' },
+    { enrolledRow: { cancelSign: '0', cancelEt: '2026-12-05 12:00:00' }, enrolledRowSource: 'enrolled-list', now: NOW_2026 }
+  );
+  assert.equal(rowBlocked.cancelAllowed, false);
+  assert.match(rowBlocked.cancelRuleNote, /当前不可取消报名.*截止/);
+});
 
 function endedList(handler) {
   const auth = connectedHandler();
@@ -1612,10 +1733,12 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   assert.equal(unlimited.enrollmentRatio, '12/不限');
   assert.equal(unlimited.remainingSlots, null);
 
-  const placeholder = allEnrolling.items.find((x) => x.id === 'zero_list_item');
-  assert.equal(placeholder.enrolledCount, null, 'ordinary list queries suppress provisional zeros');
-  assert.equal(placeholder.enrollmentRatio, null);
-  assert.equal(placeholder.capacity, 130);
+  const zeroList = allEnrolling.items.find((x) => x.id === 'zero_list_item');
+  assert.equal(zeroList.enrolledCount, 0, 'an explicit list zero is kept');
+  assert.equal(zeroList.remainingSlots, 130);
+  assert.equal(zeroList.enrollmentRatio, '0/130');
+  assert.equal(zeroList.capacity, 130);
+  assert.equal(zeroList.countsSource, 'list');
 
   const team = allEnrolling.items.find((x) => x.id === 'team_item');
   assert.equal(team.unit, 'team');
@@ -1627,14 +1750,17 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
   const seriesList = allEnrolling.items.find((x) => x.id === 'series_parent');
   assert.equal(seriesList.isSeries, true);
   assert.equal(seriesList.enrolledCount, null);
-  assert.equal(seriesList.enrollmentRatio, '系列活动（看子场次）');
+  assert.equal(seriesList.enrollmentRatio, null);
 
   const detail = await youth.getActivityDetail({ itemId: A_ID });
   assert.equal(detail.state, 'ok');
   assert.equal(detail.holdStart, '2026-12-06 15:00:00');
   assert.equal(detail.enrollmentRatio, '50/130');
   assert.equal(detail.remainingSlots, 80);
-  assert.equal(detail.cancelAllowed, true);
+  assert.equal(detail.activityAllowsCancel, true);
+  assert.equal(detail.userCanCancel, false);
+  assert.equal(detail.cancelAllowed, false);
+  assert.match(detail.cancelRuleNote, /活动规则允许取消/);
   assert.equal(detail.signInRequired, true);
   assert.equal(detail.signOutRequired, false);
   assert.match(detail.checkInNote, /签到/);
@@ -1656,12 +1782,16 @@ test('youth lists activities, fetches detail with check-in/cancel info, and read
 
   const series = await youth.getActivityDetail({ itemId: 'series_parent' });
   assert.equal(series.isSeries, true);
-  assert.equal(series.enrollmentRatio, '系列活动（看子场次）');
+  assert.equal(series.enrollmentRatio, null);
   assert.equal(series.children.length, 1);
 
   assert.equal(deriveCancelPolicy({ signInfo: 0, cancelSign: '0', examineStatus: 10 }).cancelAllowed, true);
   assert.equal(deriveCancelPolicy({ signInfo: 1, examineStatus: 10 }).cancelAllowed, false);
   assert.equal(deriveCancelPolicy({ signInfo: 0, examineStatus: 10 }, { enrolledRow: { cancelSign: '0' } }).cancelAllowed, false);
+  assert.equal(deriveCancelPolicy({ signInfo: 0, examineStatus: 10 }, {
+    enrolledRow: { cancelSign: '0' },
+    enrolledRowSource: 'detail'
+  }).cancelAllowed, true);
 
   const credits = await youth.readCredits();
   assert.equal(credits.state, 'ok');
@@ -1730,14 +1860,87 @@ test('youth enroll & cancel enforce fail-closed checks, in-chat approval, single
   });
   assert.equal(uncancelled.state, 'verified');
   assert.equal(posts.length, 2);
-  assert.equal(state.verifyPolls, 0, 'current detail makes personal-list scanning unnecessary');
+  assert.equal(state.verifyPolls, 2, 'cancel prepare and final preflight read the authoritative enrolled row');
 });
 
-test('youth async queue leaves state uncertain without re-POSTing and recovers via read-only status()', async () => {
+test('cancel policy reads the enrolled-list row and aligns detail, prepare, and final preflight', async () => {
+  const allowedRow = { id: B_ID, itemName: '合成可取消活动', cancelSign: '1', booleanRegistration: 1 };
+
+  const detailZero = cancelPolicyHarness({
+    detail: { booleanRegistration: 1, cancelSign: '0' },
+    rows: [{ ...allowedRow }]
+  });
+  assert.equal((await detailZero.youth.getActivityDetail({ itemId: B_ID })).cancelAllowed, true);
+  const allowedPlan = await detailZero.actions.prepareCancel({ itemId: B_ID });
+  assert.equal(allowedPlan.state, 'ready');
+  let approvals = 0;
+  const allowed = await detailZero.actions.confirm({ planId: allowedPlan.planId }, async (op, details) => {
+    approvals += 1;
+    assert.equal(op, 'youth_cancel');
+    assert.match(details, /合成可取消活动/);
+    return 'approved';
+  });
+  assert.equal(allowed.state, 'verified');
+  assert.equal(approvals, 1, 'the owner confirms once');
+  assert.equal(detailZero.posts.length, 1);
+
+  const nullStatus = cancelPolicyHarness({
+    detail: { booleanRegistration: null, cancelSign: '1' },
+    rows: [{ ...allowedRow, cancelSign: '0', booleanRegistration: null }]
+  });
+  assert.equal((await nullStatus.youth.getActivityDetail({ itemId: B_ID })).cancelAllowed, false);
+  const nullPlan = await nullStatus.actions.prepareCancel({ itemId: B_ID });
+  assert.equal(nullPlan.state, 'not_cancellable');
+  assert.match(nullPlan.message, /当前不可取消/);
+  assert.equal(nullStatus.posts.length, 0);
+
+  const ownBlocked = cancelPolicyHarness({
+    detail: { booleanRegistration: 1, cancelSign: '1' },
+    rows: [{ ...allowedRow, cancelSign: '0' }]
+  });
+  assert.equal((await ownBlocked.youth.getActivityDetail({ itemId: B_ID })).cancelAllowed, false);
+  assert.equal((await ownBlocked.actions.prepareCancel({ itemId: B_ID })).state, 'not_cancellable');
+
+  const changed = cancelPolicyHarness({
+    detail: { booleanRegistration: 1, cancelSign: '0' },
+    rows: [{ ...allowedRow }]
+  });
+  const changedPlan = await changed.actions.prepareCancel({ itemId: B_ID });
+  assert.equal(changedPlan.state, 'ready');
+  changed.state.rows[0].cancelSign = '0';
+  let confirmations = 0;
+  const blockedAtConfirm = await changed.actions.confirm({ planId: changedPlan.planId }, async () => {
+    confirmations += 1;
+    return 'approved';
+  });
+  assert.equal(blockedAtConfirm.state, 'state_changed');
+  assert.equal(blockedAtConfirm.reason, 'not_cancellable');
+  assert.equal(blockedAtConfirm.requestSent, false);
+  assert.equal(confirmations, 1);
+  assert.equal(changed.posts.length, 0);
+
+  for (const block of [{ signInfo: 1, message: /设置为不可取消报名/ }, { examineStatus: -3, message: /已终止/ }]) {
+    const { message, ...fields } = block;
+    const explicit = cancelPolicyHarness({
+      detail: { booleanRegistration: 1, cancelSign: '1', ...fields },
+      rows: [{ ...allowedRow }]
+    });
+    const explicitDetail = await explicit.youth.getActivityDetail({ itemId: B_ID });
+    assert.equal(explicitDetail.cancelAllowed, false);
+    assert.match(explicitDetail.cancelRuleNote, message);
+    const explicitPlan = await explicit.actions.prepareCancel({ itemId: B_ID });
+    assert.equal(explicitPlan.state, 'not_cancellable');
+    assert.match(explicitPlan.message, message);
+    assert.equal(explicit.listCalls(), 0);
+  }
+});
+
+test('youth async queue leaves state reported without re-POSTing and recovers via read-only status()', async () => {
   const { actions, state, posts } = fullYouthHarness({ verifyLag: 10 });
   const plan = await actions.prepareEnroll({ itemId: A_ID });
   const pending = await actions.confirm({ planId: plan.planId }, async () => 'approved');
-  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
   assert.equal(pending.requestSent, true);
   assert.equal(state.verifyPolls, 2, 'verification issues at most two first-page checks');
   assert.equal(posts.length, 1);
@@ -1819,19 +2022,20 @@ test('desktop youth plans are channel-bound, digest-gated, and deduplicate while
   assert.equal(posts.length, 0);
 
   const pending = await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' });
-  assert.equal(pending.state, 'uncertain');
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
   assert.equal(pending.requestSent, true);
   assert.equal(posts.length, 1);
 
-  // An uncertain plan stays resumable by planId and never re-POSTs.
+  // A reported plan stays resumable by planId and never re-POSTs.
   const afterUncertain = await actions.prepareEnroll({ itemId: A_ID, channel: 'desktop' });
   assert.equal(afterUncertain.planId, plan.planId);
-  assert.equal(afterUncertain.state, 'uncertain');
+  assert.equal(afterUncertain.state, 'reported');
   let asked = false;
   const blocked = await actions.confirm({ planId: chatPlan.planId }, async () => { asked = true; return 'approved'; });
   assert.equal(blocked.state, 'state_changed');
   assert.equal(asked, false);
-  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' })).state, 'uncertain');
+  assert.equal((await actions.confirm({ planId: plan.planId, digest: plan.digest, channel: 'desktop' })).state, 'reported');
   assert.equal(posts.length, 1);
 
   state.enrolled.add(A_ID);

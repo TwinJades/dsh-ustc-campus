@@ -73,6 +73,21 @@ function normalizeDraft(draft) {
   if (startTime && !date) throw new LocalItemError('填写时间前请先选择日期');
   if (endTime && !startTime) throw new LocalItemError('填写结束时间前请先填写开始时间');
   if (startTime && endTime && endTime <= startTime) throw new LocalItemError('结束时间须晚于开始时间');
+  let endDate = dateValue(draft.endDate, '结束日期');
+  if (endDate !== undefined) {
+    if (!date) throw new LocalItemError('填写结束日期前请先填写日期');
+    if (endDate < date) throw new LocalItemError('结束日期不能早于开始日期');
+    if (endDate === date) endDate = undefined;
+  }
+  let allDay;
+  if (draft.allDay !== undefined && draft.allDay !== null) {
+    if (typeof draft.allDay !== 'boolean') throw new LocalItemError('全天状态须为布尔值');
+    if (draft.allDay === true) allDay = true;
+  }
+  if (allDay === true) {
+    if (!date) throw new LocalItemError('全天事项须选择日期');
+    if (startTime || endTime) throw new LocalItemError('全天事项不能填写具体时间');
+  }
   const location = textValue(draft.location, '地点', MAX_LOCATION);
   const notes = textValue(draft.notes, '备注', MAX_NOTES, { multiline: true });
   let done;
@@ -81,7 +96,7 @@ function normalizeDraft(draft) {
     done = draft.done;
   }
   done = kind === 'task' ? Boolean(done) : undefined;
-  return { kind, title, date, startTime, endTime, location, notes, done };
+  return { kind, title, date, startTime, endTime, endDate, allDay, location, notes, done };
 }
 
 function signature(item) {
@@ -91,6 +106,8 @@ function signature(item) {
     item.date ?? null,
     item.startTime ?? null,
     item.endTime ?? null,
+    item.endDate ?? null,
+    item.allDay === true ? true : null,
     item.location ?? null,
     item.notes ?? null,
     item.done ?? null
@@ -116,18 +133,23 @@ function entryOf(item) {
   if (item.done !== undefined) entry.done = item.done;
   if (Number.isFinite(item.completedAt)) entry.completedAt = item.completedAt;
   if (!item.date) return entry;
+  if (item.endDate) entry.endDate = item.endDate;
   const midnight = localMidnight(item.date);
   if (!item.startTime) {
-    return { ...entry, start: midnight, end: midnight, time: null, allDay: true };
+    const end = item.endDate ? localMidnight(item.endDate) + 86_400_000 : midnight;
+    return { ...entry, start: midnight, end, time: null, allDay: true };
   }
   const start = midnight + minutesOf(item.startTime) * 60_000;
-  const end = item.endTime ? midnight + minutesOf(item.endTime) * 60_000 : start;
+  const end = item.endTime
+    ? (item.endDate ? localMidnight(item.endDate) + minutesOf(item.endTime) * 60_000 : midnight + minutesOf(item.endTime) * 60_000)
+    : start;
   return {
     ...entry,
     start,
-    end,
+    end: Math.max(end, start),
     time: item.endTime ? `${item.startTime}–${item.endTime}` : item.startTime,
-    allDay: false
+    allDay: item.allDay === true,
+    ...(item.allDay === true ? { time: null } : {})
   };
 }
 
@@ -189,7 +211,8 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
         unscheduled.push(copy(item));
         continue;
       }
-      if (item.date >= from && item.date <= through) entries.push(entryOf(item));
+      const endDate = item.endDate && item.endDate > item.date ? item.endDate : item.date;
+      if (item.date <= through && endDate >= from) entries.push(entryOf(item));
     }
     unscheduled.sort(comparePersonal);
     return { entries, unscheduled };
@@ -226,7 +249,7 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     const needle = String(keyword ?? '').trim().slice(0, 120).toLowerCase();
     const matches = item => {
       if (!needle) return true;
-      return `${item.title ?? ''} ${item.location ?? ''} ${item.notes ?? ''} ${item.date ?? ''} ${item.source ?? ''}`
+      return `${item.title ?? ''} ${item.location ?? ''} ${item.notes ?? ''} ${item.date ?? ''} ${item.endDate ?? ''} ${item.source ?? ''}`
         .toLowerCase().includes(needle);
     };
     const items = Object.values(store.items)
@@ -280,6 +303,8 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
         ...(data.date !== undefined ? { date: data.date } : {}),
         ...(data.startTime !== undefined ? { startTime: data.startTime } : {}),
         ...(data.endTime !== undefined ? { endTime: data.endTime } : {}),
+        ...(data.endDate !== undefined ? { endDate: data.endDate } : {}),
+        ...(data.allDay !== undefined ? { allDay: data.allDay } : {}),
         ...(data.location !== undefined ? { location: data.location } : {}),
         ...(data.notes !== undefined ? { notes: data.notes } : {}),
         ...(data.done !== undefined ? { done: data.done } : {})
@@ -374,6 +399,15 @@ export function createLocalItems({ read, write, now = Date.now } = {}) {
     };
   }
 
-  return { mutate, findItems, entriesIn, taskBoard, hiddenIds, warnings: warning,
+  function trash() {
+    const items = Object.values(store.hidden)
+      .filter(item => isObject(item) && item.removed === true && item.imported !== true
+        && item.school !== true)
+      .map(item => ({ ...copy(item), restorable: true }))
+      .sort((a, b) => (b.hiddenAt ?? 0) - (a.hiddenAt ?? 0));
+    return { items, total: items.length, warnings: warning() };
+  }
+
+  return { mutate, findItems, entriesIn, taskBoard, hiddenIds, trash, warnings: warning,
     setOwner(key) { owner = key; } };
 }

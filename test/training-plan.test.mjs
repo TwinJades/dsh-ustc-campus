@@ -14,7 +14,7 @@ const sheet = {state:'ok',trainTypeId:1,complete:true,overview:{passedCredits:11
   row('001001',true),row('001001',false),row('001002',false),row('001003',false),row('001004',true,false)
 ]};
 const shape = (status, url, value, headers={}) => ({status:()=>status,url:()=>url,headers:()=>headers,text:async()=>typeof value==='string'?value:JSON.stringify(value)});
-function make({entry = shape(302,PERSONAL_PLAN_URL,'',{location:info}), html = page, root=tree,
+function make({entry = shape(302,PERSONAL_PLAN_URL,'',{location:info}), html = page, root=tree, moduleUrl = modules,
   grades=async()=>sheet, selection=async()=>({codes:['001002'],complete:true}), epoch=()=>0,
   catalog=async()=>new Map()}={}) {
   const requested=[];
@@ -23,8 +23,8 @@ function make({entry = shape(302,PERSONAL_PLAN_URL,'',{location:info}), html = p
     assert.equal(options.maxRedirects,0);
     if(url===PERSONAL_PLAN_URL)return typeof entry==='function'?entry():entry;
     if(url===info)return shape(200,url,html);
-    assert.equal(url,modules);
-    return shape(200,url,root);
+    if(url===moduleUrl)return shape(200,url,root);
+    assert.fail(`unexpected URL ${url}`);
   }};
   const service=createTrainingPlan({withSchoolContext:operation=>operation({request}),readGrades:grades,
     readSelectedCourses:selection,currentEpoch:epoch,readCourseCatalog:catalog});
@@ -43,6 +43,63 @@ test('uses only the signed-in assignment and discovers its distinct module ID wi
     ['001004','unknown','2027春'],['001005','unmatched','2027春']
   ]);
   assert.doesNotMatch(JSON.stringify(result), /root-module-json|program\/info/);
+});
+
+test('direct 200 program entry resolves programId from inline script without a redirect', async () => {
+  const directPage = `<table><tr><td>2026</td><td id="requiredTotalCredits"></td></tr></table>
+<script>
+// 换账号登录检测（旧接口 302→/ucas-sso/login→401）
+var programId = 789;
+window.__PROGRAM_ROOT_MODULE_BASE__ = '/for-std/program/root-module-json/';
+</script>`;
+  const moduleUrl = `${PERSONAL_PLAN_URL}/root-module-json/789`;
+  const request = make({ entry: shape(200, PERSONAL_PLAN_URL, directPage), moduleUrl });
+  const result = await request.read();
+
+  assert.deepEqual(request.requested, [PERSONAL_PLAN_URL, moduleUrl]);
+  assert.equal(result.state, 'ok');
+  assert.equal(result.id, '789');
+  assert.equal(result.year, '2026');
+  assert.equal(result.requiredCredits, 164.5);
+  assert.equal(result.modules[0].children[0].courses.length, 5);
+  assert.doesNotMatch(JSON.stringify(result), /root-module-json|program\/info/);
+});
+
+test('planId selects a specific plan, hidden grades are counted and elective pools keep termTextZhs', async () => {
+  const root = { children: [{
+    type: { nameZh: '课程组' }, remark: '父模块',
+    requireInfo: { requiredCredits: 2, requiredCourseNum: 1 },
+    limitInfo: { creditsUpperLimit: 4, courseNumUpperLimit: 3 },
+    planCourses: [
+      { compulsory: true, termTextZhs: ['2027春'], course: { code: 'A1', nameZh: '必修课', credits: 2 } },
+      { compulsory: false, termTextZhs: ['2027秋', '2028春'], course: { code: 'E1', nameZh: '选修课', credits: 1 } }
+    ]
+  }] };
+  const grades = async () => ({
+    state: 'ok', trainTypeId: 1, complete: true, overview: { passedCredits: 2 },
+    grades: [row('A1', true, true), row('H1', true, false)]
+  });
+  const request = make({ root, grades });
+  const plan = await request.read({ planId: '123' });
+  assert.deepEqual(request.requested, [info, modules]);
+  assert.equal(plan.id, '123');
+  assert.equal(plan.hiddenGradeCount, 1);
+  const [module] = plan.modules;
+  assert.equal(module.requiredCredits, 2);
+  assert.equal(module.requiredCourseCount, 1);
+  assert.equal(module.creditsUpperLimit, 4);
+  assert.equal(module.courseUpperLimit, 3);
+  assert.equal(module.note, '父模块');
+  assert.deepEqual(module.requiredCourses.map((course) => course.code), ['A1']);
+  assert.deepEqual(module.electiveCourses.map((course) => course.code), ['E1']);
+  assert.deepEqual(module.electiveCourses[0].termTextZhs, ['2027秋', '2028春']);
+  assert.deepEqual(module.requiredCourses[0].termTextZhs, ['2027春']);
+
+  const invalid = make();
+  const rejected = await invalid.read({ planId: 'bad id' });
+  assert.equal(rejected.state, 'unavailable');
+  assert.match(rejected.message, /planId|ID/);
+  assert.deepEqual(invalid.requested, []);
 });
 
 test('official sports and elective subgroups keep their requirements, limits and order separate from the choices', async () => {

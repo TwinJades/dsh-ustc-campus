@@ -32,6 +32,7 @@ import {
   cleanId,
   cleanText,
   deriveCancelPolicy,
+  findYouthEnrollmentRow,
   formatEnrollmentRatio,
   localTime,
   locationOf,
@@ -49,7 +50,7 @@ const DEFAULT_VERIFY_ATTEMPTS = 2;
 const DEFAULT_VERIFY_DELAY_MS = 300;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHANNELS = new Set(['chat', 'desktop']);
-const UNSETTLED_STATES = new Set(['ready', 'executing', 'uncertain']);
+const UNSETTLED_STATES = new Set(['ready', 'executing', 'uncertain', 'reported']);
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -116,32 +117,41 @@ function validAnswer(key, text) {
   return key !== 'remarks' || text.length <= 50;
 }
 
-async function findInOwnList(context, token, itemId, title, opts) {
-  const res = await youthQuery(context, token, 'item/scParticipateItem/list', {
-    queryCatelog: 0, pageNo: 1, pageSize: 100, ...(title ? { itemName: title } : {})
-  }, opts);
-  if (res.kind !== 'ok') return res;
-  if (!Array.isArray(res.value.records)) return { kind: 'failure' };
-  const record = res.value.records.find(row => cleanId(row?.id ?? row?.itemId) === itemId);
-  return { kind: 'ok', record: record ?? null };
-}
-
 async function readItemState(context, token, itemId, opts, { target, title, checkCancelPolicy } = {}) {
   const result = await youthQuery(context, token, 'item/scItem/queryById', { id: itemId }, opts);
   const detail = result.kind === 'ok' && cleanId(result.value.id ?? result.value.itemId) === itemId ? result.value : null;
   const reg = registration(detail);
   if (target !== undefined && reg === target) return { kind: 'verified' };
   if (target === undefined && !detail) return { kind: result.kind === 'ok' ? 'failure' : result.kind };
-  if (target === undefined && reg !== null && (!checkCancelPolicy || !reg || detail.cancelSign != null)) {
-    return { kind: 'ok', detail, ownFound: reg, ownRecord: reg ? detail : null };
+
+  // Detail rows answer enrollment and activity-level blocks; they are never
+  // themselves the authoritative per-enrollment cancelSign row.
+  if (target === undefined && !checkCancelPolicy && reg !== null) {
+    return { kind: 'ok', detail, ownFound: reg, ownRecord: null, ownRecordSource: reg ? 'detail' : null };
   }
+  if (target === undefined && checkCancelPolicy && reg === false) {
+    return { kind: 'ok', detail, ownFound: false, ownRecord: null, ownRecordSource: null };
+  }
+  const nowMs = typeof opts.now === 'function' ? Number(opts.now()) : undefined;
+  if (target === undefined && checkCancelPolicy && reg === true
+    && !deriveCancelPolicy(detail, { now: Number.isFinite(nowMs) ? nowMs : undefined }).cancelAllowed) {
+    return { kind: 'ok', detail, ownFound: true, ownRecord: null, ownRecordSource: null };
+  }
+
   // Absence from a filtered or truncated list does not prove cancellation.
   if (target === false) return { kind: 'uncertain' };
-  const own = await findInOwnList(context, token, itemId, title || cleanText(detail?.itemName ?? detail?.title, 100), opts);
-  const found = Boolean(own.record && registration(own.record) !== false);
+  const own = await findYouthEnrollmentRow(context, token, itemId, title || cleanText(detail?.itemName ?? detail?.title, 100), opts);
+  const ownRecord = own.kind === 'ok' ? own.record ?? null : null;
+  const found = Boolean(ownRecord && registration(ownRecord) !== false);
   if (target === true) return { kind: found ? 'verified' : 'uncertain' };
   if (own.kind !== 'ok') return { kind: own.kind };
-  return { kind: 'ok', detail, ownFound: reg === true || found, ownRecord: own.record };
+  const enrolledRow = ownRecord && (reg === true || found) ? ownRecord : null;
+  return {
+    kind: 'ok', detail,
+    ownFound: reg === true || found,
+    ownRecord: enrolledRow,
+    ownRecordSource: enrolledRow ? 'enrolled-list' : null
+  };
 }
 
 function summarizePlanContent(action, itemId, detail) {
@@ -207,7 +217,7 @@ export function createYouthActions({
       if (plan.state === 'ready' && plan.expiresAt <= t) {
         plan.state = 'expired';
       }
-      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain') {
+      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain' && plan.state !== 'reported') {
         plans.delete(id);
       }
     }
@@ -215,11 +225,13 @@ export function createYouthActions({
 
   function view(plan, extra = {}) {
     const resolvedState = extra.state ?? plan.state;
-    const fault = extra.fault ?? (resolvedState === 'uncertain'
-      ? makeFault('uncertain', 'youth_receipt_uncertain')
-      : resolvedState === 'failure'
-        ? makeFault('upstream', 'youth_action_failed')
-        : null);
+    const fault = extra.fault ?? (resolvedState === 'reported'
+      ? makeFault('uncertain', 'youth_receipt_reported')
+      : resolvedState === 'uncertain'
+        ? makeFault('uncertain', 'youth_receipt_uncertain')
+        : resolvedState === 'failure'
+          ? makeFault('upstream', 'youth_action_failed')
+          : null);
     return {
       state: plan.state,
       planId: plan.planId,
@@ -429,7 +441,11 @@ export function createYouthActions({
       if (!stateRes.ownFound && reg !== true) {
         return { kind: 'blocked', state: 'not_enrolled', message: '当前账号未报名该活动，无需取消。' };
       }
-      const policy = deriveCancelPolicy(stateRes.detail, { enrolledRow: stateRes.ownRecord });
+      const policy = deriveCancelPolicy(stateRes.detail, {
+        enrolledRow: stateRes.ownRecord,
+        enrolledRowSource: stateRes.ownRecordSource,
+        now: clockMs()
+      });
       if (!policy.cancelAllowed) {
         return { kind: 'blocked', state: 'not_cancellable', message: policy.cancelRuleNote };
       }
@@ -520,7 +536,7 @@ export function createYouthActions({
 
     for (const other of plans.values()) {
       if (other !== plan && other.content.itemId === plan.content.itemId
-        && (other.busy || other.state === 'executing' || other.state === 'uncertain')) {
+        && (other.busy || other.state === 'executing' || other.state === 'uncertain' || other.state === 'reported')) {
         return { state: 'state_changed', planId, action: plan.content.action, requestSent: false,
           message: '该活动已有另一笔操作处理中或待核实。请先在发起操作的页面核对结果。', untrustedContent: true };
       }
@@ -585,7 +601,11 @@ export function createYouthActions({
           if (!preflight.ownFound && reg !== true) {
             return { kind: 'state_changed', reason: 'not_enrolled', message: '该活动已不在本人报名列表中，未重复取消。' };
           }
-          const policy = deriveCancelPolicy(preflight.detail, { enrolledRow: preflight.ownRecord });
+          const policy = deriveCancelPolicy(preflight.detail, {
+            enrolledRow: preflight.ownRecord,
+            enrolledRowSource: preflight.ownRecordSource,
+            now: clockMs()
+          });
           if (!policy.cancelAllowed) {
             return { kind: 'state_changed', reason: 'not_cancellable', message: policy.cancelRuleNote };
           }
@@ -614,9 +634,10 @@ export function createYouthActions({
           return { kind: 'verified', serverMessage: post.message };
         }
         return {
-          kind: 'uncertain',
+          kind: 'reported',
           accepted: true,
-          message: '请求已受理，尚未在官方记录中核实，请稍后用 youth_action_status 查询。'
+          reason: 'readback',
+          message: '二课平台已回复受理，尚未在官方记录中复查，请稍后用 youth_action_status 查询，避免重复提交。'
         };
       });
       if (plans.get(planId) !== plan) return { state: 'expired', planId, requestSent: plan.requestSent,
@@ -656,8 +677,16 @@ export function createYouthActions({
           : '已向二课平台提交取消报名，并在官方记录中核实已取消。';
         return view(plan);
       }
+      if (execRes.kind === 'reported') {
+        plan.state = 'reported';
+        plan.accepted = true;
+        plan.reason = execRes.reason ?? 'readback';
+        plan.message = execRes.message;
+        return view(plan);
+      }
       plan.state = 'uncertain';
       plan.accepted = execRes.accepted ?? null;
+      plan.reason = execRes.reason ?? null;
       plan.message = execRes.message;
       return view(plan);
     } finally {
@@ -674,7 +703,7 @@ export function createYouthActions({
     if (!plan) {
       return { state: 'not_found', planId, message: '找不到此二课操作计划，或计划已过期。', untrustedContent: true };
     }
-    if (plan.state !== 'uncertain') {
+    if (plan.state !== 'uncertain' && plan.state !== 'reported') {
       return view(plan);
     }
 
@@ -691,6 +720,7 @@ export function createYouthActions({
     if (res.kind === 'verified') {
       plan.state = 'verified';
       plan.accepted = true;
+      plan.reason = null;
       plan.verifiedAt = now();
       plan.message = plan.content.action === 'enroll'
         ? '已在二课记录中确认报名成功。'

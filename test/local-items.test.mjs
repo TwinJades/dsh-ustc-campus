@@ -273,6 +273,48 @@ test('local item validation rejects unsafe values, guessed edits and removes, an
   assert.equal(readFileSync(join(shaped, 'items.json'), 'utf8'), JSON.stringify({ version: 2 }));
 });
 
+test('local items support all-day spans, field clearing and a read-only trash list', t => {
+  const dir = directory(t);
+  const campus = openCampus(dir, { fetch: offline, now: () => FIXED });
+  t.after(() => campus.close());
+  const created = campus.mutateItem({
+    action: 'create', kind: 'event', title: '出差', date: '2026-12-04', endDate: '2026-12-06', allDay: true
+  });
+  assert.equal(created.status, 'created');
+  assert.equal(created.item.allDay, true);
+  assert.equal(created.item.endDate, '2026-12-06');
+  assert.equal(created.item.startTime, undefined);
+  const view = campus.agenda({ from: '2026-12-05', through: '2026-12-05' });
+  const entry = view.entries.find((item) => item.id === created.item.id);
+  assert.equal(entry.date, '2026-12-04');
+  assert.equal(entry.endDate, '2026-12-06');
+  assert.equal(entry.allDay, true);
+  assert.equal(entry.time, null);
+
+  const updated = campus.mutateItem({
+    action: 'update', id: created.item.id, title: '改单日', endDate: '', allDay: null,
+    startTime: '09:00', endTime: '10:00'
+  });
+  assert.equal(updated.status, 'updated');
+  assert.equal(updated.item.endDate, undefined);
+  assert.equal(updated.item.allDay, undefined);
+  assert.equal(updated.item.startTime, '09:00');
+  assert.equal(campus.agenda(FRIDAY).entries.find((item) => item.id === created.item.id).time, '09:00–10:00');
+
+  assert.throws(() => campus.mutateItem({ action: 'create', kind: 'event', title: '冲突', date: '2026-12-04', allDay: true, startTime: '09:00' }), /全天/);
+  assert.throws(() => campus.mutateItem({ action: 'create', kind: 'event', title: '倒序', date: '2026-12-04', endDate: '2026-12-03' }), /早于/);
+  assert.throws(() => campus.mutateItem({ action: 'update', id: created.item.id, endDate: '2026-12-01' }), /早于/);
+
+  assert.equal(campus.mutateItem({ action: 'remove', id: created.item.id }).status, 'removed');
+  const trash = campus.trash();
+  assert.equal(trash.items.length, 1);
+  assert.equal(trash.items[0].id, created.item.id);
+  assert.equal(trash.items[0].restorable, true);
+  assert.equal(trash.items[0].kind, 'event');
+  assert.equal(campus.mutateItem({ action: 'restore', id: created.item.id }).status, 'restored');
+  assert.equal(campus.trash().items.length, 0);
+});
+
 test('completed local tasks record a real completion time that survives edits and restarts', t => {
   let now = FIXED;
   const dir = directory(t);

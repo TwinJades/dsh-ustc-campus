@@ -19,6 +19,12 @@ export const FAULT_CATEGORIES = Object.freeze([
   'internal'
 ]);
 
+export const LIBRARY_TIMEOUT_CODES = Object.freeze(['library_session_timeout','library_records_timeout','library_timeout']);
+
+export function isLibraryTimeout(tool, kind, code) {
+  return tool === 'library_my_reservations' && kind === 'timeout' && LIBRARY_TIMEOUT_CODES.includes(code);
+}
+
 export function timedOut(error) {
   return error?.name === 'TimeoutError' || ['ETIMEDOUT','timeout','IPC_TIMEOUT'].includes(error?.code)
     || /\btimeout\b.*exceeded|timed out/i.test(error?.message ?? '');
@@ -36,6 +42,8 @@ const AGENDA_CODES = Object.freeze({
   bb_agenda_unavailable:'未能读取作业列表。',
   library_not_connected:'预约平台未连接，请打开平台核对登录状态后刷新。',
   library_timeout:'读取预约超时，请稍后刷新。',
+  library_session_timeout:'连接西区图书馆超时，请检查登录状态后刷新。',
+  library_records_timeout:'读取西区预约记录超时，请稍后刷新。',
   library_upstream:'预约平台未返回有效记录，请稍后刷新。',
   library_incomplete:'只读到了部分预约，请核对官方记录。',
   invalid_json:'日程接口未返回有效 JSON。', invalid_payload:'日程响应格式异常。',
@@ -123,6 +131,7 @@ const NON_REPORTABLE_RESULT_STATES = new Set([
 
 export const DESKTOP_FAULT_TOOLS = Object.freeze([
   'desktop_school_login', 'desktop_agenda', 'desktop_feed', 'desktop_services',
+  'desktop_grade_terms', 'desktop_grade_read', 'desktop_school_exams', 'desktop_campus_shuttle',
   'desktop_training_plan', 'desktop_updater', 'desktop_youth', 'desktop_bb_upload', 'desktop_library_booking'
 ]);
 
@@ -203,6 +212,7 @@ export function classifyResultFault(result) {
   if (!state) return null;
   if (NON_REPORTABLE_RESULT_STATES.has(state)) return null;
 
+  if (state === 'reported') return makeFault('uncertain', 'receipt_reported');
   if (state === 'uncertain') return makeFault('uncertain', 'receipt_uncertain');
   if (state === 'fallback_manual') return makeFault('update', 'update_fallback_manual');
 
@@ -241,8 +251,11 @@ export function reportOffer(tool, faultOrCode) {
     kind = faultOrCode === 'timeout' ? 'timeout' : 'internal';
   }
   if (!kind || !FAULT_SET.has(kind)) return null;
+  const reported = typeof fault?.code === 'string' && /_reported$/.test(fault.code);
   const instruction = kind === 'uncertain'
-    ? '提交结果未核实。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。'
+    ? (reported
+      ? '校方已回复受理，但尚未在官方记录复查。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。'
+      : '提交结果未核实。先提醒用户查看官方记录，不要重交；可只读排查，并在用户愿意时提供报告草稿。')
     : '可在本对话中只读排查，并在用户愿意时提供报告草稿。报告不得包含个人信息、原请求或日志。';
   return {
     tool: 'campus_report_issue',

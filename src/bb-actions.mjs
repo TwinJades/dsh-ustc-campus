@@ -36,7 +36,8 @@ function requireId(value, label) {
 }
 
 function safeMessage(error, fallback = '未提交。') {
-  const text = error instanceof BbError || error?.state === 'stopped_before_write' ? error.message : fallback;
+  const text = error instanceof BbError || error?.state === 'stopped_before_write' || error?.state === 'rejected'
+    ? error.message : fallback;
   return cleanText(text, 300) || fallback;
 }
 
@@ -279,7 +280,8 @@ function restoreDurableRow(raw, rowKeyFor) {
   const courseId = typeof raw.courseId === 'string' && ID_PATTERN.test(raw.courseId) ? raw.courseId : null;
   const contentId = typeof raw.contentId === 'string' && ID_PATTERN.test(raw.contentId) ? raw.contentId : null;
   if (!courseId || !contentId) return null;
-  const state = raw.state === 'executing' || raw.state === 'uncertain' ? 'uncertain' : null;
+  const state = raw.state === 'reported' ? 'reported'
+    : (raw.state === 'executing' || raw.state === 'uncertain' ? 'uncertain' : null);
   if (!state) return null;
   const previous = raw.previousAttempt && typeof raw.previousAttempt === 'object'
     ? {
@@ -334,7 +336,7 @@ function createUnknownStore(dataDir, clock) {
   function sync() {
     if (!file) return true;
     if (unreadable) return false;
-    const list = Array.from(rows.values()).filter((row) => row.state === 'executing' || row.state === 'uncertain');
+    const list = Array.from(rows.values()).filter((row) => row.state === 'executing' || row.state === 'uncertain' || row.state === 'reported');
     if (list.length > MAX_DURABLE_ROWS) return false;
     let temporary = null;
     try {
@@ -390,6 +392,18 @@ function createUnknownStore(dataDir, clock) {
       const row = rows.get(key);
       if (!row) return true;
       const next = { ...row, state: 'uncertain', updatedAt: clock() };
+      rows.set(key, next);
+      if (!sync()) {
+        // The earlier executing marker (if any) already suppresses a resend.
+        return false;
+      }
+      return true;
+    },
+    markReported(owner, courseId, contentId) {
+      const key = rowKey(owner, courseId, contentId);
+      const row = rows.get(key);
+      if (!row) return true;
+      const next = { ...row, state: 'reported', updatedAt: clock() };
       rows.set(key, next);
       if (!sync()) {
         // The earlier executing marker (if any) already suppresses a resend.
@@ -461,21 +475,27 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
     const fallback = safeAssignment(row.assignment) ?? {
       courseId: row.courseId, contentId: row.contentId, title: cleanText(row.assignment?.title, 300), reviewUrl: null
     };
+    const pending = row.state === 'reported' ? 'reported' : 'uncertain';
+    const reported = pending === 'reported';
     let info;
     try {
       info = await bb.inspectAssignment({ courseId: row.courseId, contentId: row.contentId, includeAttachmentNames: true });
     } catch {
       return {
-        state: 'uncertain',
-        message: '提交结果不确定，且暂时无法读取官方记录；请先打开 Blackboard 核对，不要重复提交。',
+        state: pending,
+        message: reported
+          ? '提交请求已收到校方回复，但暂时无法读取官方记录；请先打开 Blackboard 核对，不要重复提交。'
+          : '提交结果不确定，且暂时无法读取官方记录；请先打开 Blackboard 核对，不要重复提交。',
         assignment: fallback
       };
     }
     const assignment = safeAssignment(info) ?? fallback;
     if (epoch !== generation || ownerKey() !== ownerAtStart) {
       return {
-        state: 'uncertain',
-        message: '提交结果未核实（学校账号或会话已变化）；请先在 Blackboard 官方记录中核对。',
+        state: pending,
+        message: reported
+          ? '提交请求已收到校方回复（学校账号或会话已变化），尚未回读官方记录；请先在 Blackboard 官方记录中核对。'
+          : '提交结果未核实（学校账号或会话已变化）；请先在 Blackboard 官方记录中核对。',
         assignment
       };
     }
@@ -486,12 +506,21 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
     if (info.pageKind === 'submission_history' || info.submissionState === 'historical_attempt_present') {
       // An old history page alone is not proof that this resubmission was sent.
       return {
-        state: 'uncertain',
-        message: '官方记录中的提交历史无法确认是本次提交；请先在 Blackboard 核对官方记录，不要重复提交。',
+        state: pending,
+        message: reported
+          ? '校方已回复受理，但官方记录中的提交历史尚未确认是本次提交；请先在 Blackboard 核对官方记录，不要重复提交。'
+          : '官方记录中的提交历史无法确认是本次提交；请先在 Blackboard 核对官方记录，不要重复提交。',
         assignment
       };
     }
     if (info.pageKind === 'upload_form' && info.submissionState === 'not_submitted') {
+      if (reported) {
+        return {
+          state: 'reported',
+          message: '校方已回复受理，但官方记录暂未显示本次提交；请先在 Blackboard 核对，不要重复提交。',
+          assignment
+        };
+      }
       if (clearOnNotSubmitted) store.remove(row.owner, row.courseId, row.contentId);
       return {
         state: 'uncertain',
@@ -500,8 +529,10 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
       };
     }
     return {
-      state: 'uncertain',
-      message: '提交结果仍不确定；请先在 Blackboard 官方记录中核对，不要重复提交。',
+      state: pending,
+      message: reported
+        ? '校方已回复受理，但官方提交记录尚未确认本次提交；请先在 Blackboard 官方记录中核对，不要重复提交。'
+        : '提交结果仍不确定；请先在 Blackboard 官方记录中核对，不要重复提交。',
       assignment
     };
   }
@@ -560,6 +591,14 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
         assignment: resultAssignment
       };
     }
+    if (result?.state === 'rejected') {
+      if (markerWritten) store.remove(writeOwner, assignment.courseId, assignment.contentId);
+      return {
+        state: 'rejected',
+        message: safeMessage(result, 'Blackboard 拒绝了本次提交。'),
+        assignment: resultAssignment
+      };
+    }
     if (result?.state === 'uncertain') {
       store.markUncertain(writeOwner, assignment.courseId, assignment.contentId);
       return {
@@ -570,10 +609,10 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
     }
     if (result?.state === 'submitted') {
       if (epoch !== generation || ownerKey() !== writeOwner) {
-        store.markUncertain(writeOwner, assignment.courseId, assignment.contentId);
+        store.markReported(writeOwner, assignment.courseId, assignment.contentId);
         return {
-          state: 'uncertain',
-          message: '提交结果未核实（学校账号或会话已变化）；请先在 Blackboard 官方记录中核对。',
+          state: 'reported',
+          message: '提交请求已收到校方回复（学校账号或会话已变化），尚未回读官方记录；请先在 Blackboard 官方记录中核对。',
           assignment: resultAssignment
         };
       }
@@ -585,18 +624,18 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
           includeAttachmentNames: true
         });
       } catch {
-        store.markUncertain(writeOwner, assignment.courseId, assignment.contentId);
+        store.markReported(writeOwner, assignment.courseId, assignment.contentId);
         return {
-          state: 'uncertain',
-          message: '提交请求已发出，但暂时无法回读官方记录；请先在 Blackboard 核对，不要重复提交。',
+          state: 'reported',
+          message: '提交请求已收到校方回复，但暂时无法回读官方记录；请先在 Blackboard 核对，不要重复提交。',
           assignment: resultAssignment
         };
       }
       if (epoch !== generation || ownerKey() !== writeOwner) {
-        store.markUncertain(writeOwner, assignment.courseId, assignment.contentId);
+        store.markReported(writeOwner, assignment.courseId, assignment.contentId);
         return {
-          state: 'uncertain',
-          message: '提交结果未核实（学校账号或会话已变化）；请先在 Blackboard 官方记录中核对。',
+          state: 'reported',
+          message: '提交请求已收到校方回复（学校账号或会话已变化），尚未回读官方记录；请先在 Blackboard 官方记录中核对。',
           assignment: safeAssignment(after) ?? resultAssignment
         };
       }
@@ -609,10 +648,10 @@ export function createBbActions({ bb, dataDir = null, now = Date.now, owner = ()
           assignment: afterAssignment
         };
       }
-      store.markUncertain(writeOwner, assignment.courseId, assignment.contentId);
+      store.markReported(writeOwner, assignment.courseId, assignment.contentId);
       return {
-        state: 'uncertain',
-        message: '提交请求已发出，但官方提交记录尚未确认本次提交；请先在 Blackboard 核对，不要重复提交。',
+        state: 'reported',
+        message: '提交请求已收到校方回复，但官方提交记录尚未确认本次提交；请先在 Blackboard 核对，不要重复提交。',
         assignment: afterAssignment
       };
     }

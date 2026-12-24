@@ -7,8 +7,9 @@ const range = { from: date, through: date, refresh: z.boolean().optional() };
 const page = { offset: z.number().int().min(0).max(100000).optional(), limit: z.number().int().min(1).max(50).optional() };
 const keyword = z.string().trim().min(1).max(80);
 export const queries = {
-  campus_agenda: ['综合日程首选：课表、考试、已报名二课、预约、本地事项和作业截止。\n查今天、本周等综合安排时优先用此工具，不要分别查各来源。',
-    { ...range, ...page, keyword:keyword.optional(), includeUnscheduled:z.boolean().optional() }]
+  campus_agenda: ['综合日程首选：课表、考试、已报名二课、预约、本地事项和作业截止（含已交状态，可用 includeSubmitted 筛选）。\n查今天、本周等综合安排时优先用此工具，不要分别查各来源。',
+    { ...range, ...page, keyword:keyword.optional(), includeUnscheduled:z.boolean().optional(),
+      includeSubmitted:z.boolean().optional() }]
 };
 
 const schemas = Object.fromEntries(Object.entries(queries).map(([name,[,fields]]) => [name,z.strictObject(fields)]));
@@ -20,17 +21,56 @@ function paginate(rows, { offset = 0, limit = 25 }) {
 }
 
 function display(entry) {
-  const { title, kind, source, location, date, start, end, allDay } = entry;
+  const { id, title, kind, source, location, date, start, end, allDay, endDate: rawEndDate,
+    notes, description, courseId, contentId, courseCode,
+    activityId, activitySource, sessionId, submittedAt } = entry;
   const timed = !allDay && Number.isFinite(start);
-  return { title, kind, source, date:date ?? null, location:location || undefined,
-    ...(timed && { startTime:time(start), ...(end > start && { endTime:time(end), endDate:shDate(end) }) }),
-    ...(kind === 'task' && { status:timed && !(end > start) ? '截止' : '待完成' }) };
+  const endDate = rawEndDate ?? (timed && end > start ? shDate(end) : undefined);
+  return {
+    ...(typeof id === 'string' && id && { id }),
+    title,
+    kind,
+    source,
+    date: date ?? null,
+    location: location || undefined,
+    ...(endDate && { endDate }),
+    ...(timed && { startTime: time(start), ...(end > start && { endTime: time(end) }) }),
+    ...(kind === 'task' && { status: timed && !(end > start) ? '截止' : '待完成' }),
+    ...(typeof notes === 'string' && notes && { notes }),
+    ...(typeof description === 'string' && description && { description }),
+    ...(typeof courseId === 'string' && courseId && { courseId }),
+    ...(typeof contentId === 'string' && contentId && { contentId }),
+    ...(typeof courseCode === 'string' && courseCode && { courseCode }),
+    ...(typeof activityId === 'string' && activityId && { activityId }),
+    ...(typeof activitySource === 'string' && activitySource && { activitySource }),
+    ...(typeof sessionId === 'string' && sessionId && { sessionId }),
+    ...(typeof submittedAt === 'string' && submittedAt && { submittedAt })
+  };
 }
 function assignment(row) {
-  const { title, courseTitle, date, time, status, doneReason } = row;
-  return { title, courseTitle, date, startTime:time, kind:'assignment', source:'Blackboard',
-    status:doneReason === 'submitted' ? '校方已提交' : doneReason === 'local' ? '本地完成，未核实提交'
-      : status === 'draft_present' ? '已有草稿' : status === 'not_submitted' ? '待提交' : '提交待核对' };
+  const { id, title, courseTitle, date, time, status, doneReason,
+    notes, description, courseId, contentId, courseCode, submittedAt,
+    attachmentCount, lateLabelPresent } = row;
+  return {
+    ...(typeof id === 'string' && id && { id }),
+    title,
+    courseTitle,
+    date,
+    startTime: time,
+    kind: 'assignment',
+    source: 'Blackboard',
+    status: doneReason === 'submitted' || status === 'submitted' ? '校方已提交'
+      : doneReason === 'local' ? '本地完成，未核实提交'
+        : status === 'draft_present' ? '已有草稿' : status === 'not_submitted' ? '待提交' : '提交待核对',
+    ...(typeof notes === 'string' && notes && { notes }),
+    ...(typeof description === 'string' && description && { description }),
+    ...(typeof courseId === 'string' && courseId && { courseId }),
+    ...(typeof contentId === 'string' && contentId && { contentId }),
+    ...(typeof courseCode === 'string' && courseCode && { courseCode }),
+    ...(typeof submittedAt === 'string' && submittedAt && { submittedAt }),
+    ...(Number.isSafeInteger(attachmentCount) && attachmentCount >= 0 && { attachmentCount }),
+    ...(typeof lateLabelPresent === 'boolean' && { lateLabelPresent })
+  };
 }
 function summary(agenda, keys) {
   const localIncomplete = Boolean(agenda.truncated || agenda.warnings?.length);
@@ -71,7 +111,16 @@ export function createPlanner({ readAgenda }) {
     for (const extTask of agenda.extTasks ?? []) {
       if (!extTask.done && extTask.date >= opts.from && extTask.date <= opts.through) rows.push(display(extTask));
     }
-    for (const task of agenda.assignments.open) if (task.date>=opts.from && task.date<=opts.through) rows.push(assignment(task));
+    const includeSubmitted = opts.includeSubmitted !== false;
+    const assignmentRows = [
+      ...agenda.assignments.open,
+      ...(includeSubmitted
+        ? (agenda.assignments.completed ?? []).filter(row => row.doneReason === 'submitted' || row.status === 'submitted')
+        : [])
+    ];
+    for (const task of assignmentRows) {
+      if (task.date >= opts.from && task.date <= opts.through) rows.push(assignment(task));
+    }
     rows.sort((a,b) => a.date.localeCompare(b.date) || (a.startTime ?? '').localeCompare(b.startTime ?? ''));
     if (opts.includeUnscheduled) rows.push(...agenda.unscheduled.filter(e=>e.kind==='task' && !e.done).map(display));
     return { ...summary(agenda,['school','exams','youth','reservations','assignments']),

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { openLocalStore } from './local-store.mjs';
 import { isReportableKind, isReportableTool, REPOSITORY, runGh } from './issue-report.mjs';
-import { CampusInputError, sanitizeFault } from './faults.mjs';
+import { CampusInputError, LIBRARY_TIMEOUT_CODES, sanitizeFault } from './faults.mjs';
 
 export const COMPATIBILITY_ISSUE = 9;
 const repo = `github.com/${REPOSITORY}`;
@@ -10,7 +10,14 @@ const commentPrefix = `https://${repo}/issues/${COMPATIBILITY_ISSUE}#issuecommen
 const keys = ['autoFaults', 'compatibility'];
 const checks = ['browser','login','mfa','resume','vault','logout','timetable','grades','exams','assignments','youth','west','hs'];
 const sources = ['chrome','msedge','chromium','firefox','firefox-snap','chromium-snap','managed'];
-const codes = new Set(['browser_module_failed','browser_launch_failed','browser_page_unavailable','parse_error','storage_error','request_timeout','network_error','upstream_error','host_error','incompatible','date_mapping']);
+const codes = new Set([
+  'browser_module_failed','browser_launch_failed','browser_page_unavailable','parse_error','storage_error',
+  'request_timeout','network_error','upstream_error','host_error','incompatible','date_mapping',
+  ...LIBRARY_TIMEOUT_CODES,
+  'update_check_failed','update_download_failed','update_verify_failed','update_source_mismatch',
+  'update_state_write_failed','update_release_timeout','update_release_failed','update_remove_failed',
+  'update_install_failed','update_unrecovered','update_failed','rollback_failed'
+]);
 const outcomes = new Set(['pass','fail','untested','na']);
 const hash = text => createHash('sha256').update(text).digest('hex');
 const isId = id => Number.isSafeInteger(id) && id > 0;

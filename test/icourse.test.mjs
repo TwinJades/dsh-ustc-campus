@@ -38,7 +38,7 @@ function row({ courseId, name, teachers = null, terms = '2024秋', code = '01112
 </div></div></div>`;
 }
 
-function review({ id, author, stars = 5, term = '2021秋', body, attachments = 0, loginOnly = false }) {
+function review({ id, author, stars = 5, term = '2021秋', body, attachments = 0, loginOnly = false, replies = [] }) {
   const starsHtml = Array.from({ length: 5 }, (_, index) =>
     `<span class="glyphicon glyphicon-${index < stars ? 'star' : 'star-empty'}"></span>`
   ).join('');
@@ -48,6 +48,10 @@ function review({ id, author, stars = 5, term = '2021秋', body, attachments = 0
   const content = loginOnly
     ? ''
     : `<div class="review-content ck-content" id="review-content-${id}"><p><div><p>${body}</p>${attachmentHtml}</div></p></div>`;
+  const repliesHtml = replies.map((reply, index) => `<div class="review-comment ud-pd-sm solid" id="review-comment-${reply.id ?? 9000 + index}">
+    <a href="/user/4496"><bdi class="comment-author">${reply.author}</bdi></a>：<span>${reply.body}</span>
+    <span class="small text-muted float-right"><span class="localtime" style="display: none;">${reply.localtime ?? '07/20/2023 08:15:57'}</span></span>
+  </div>`).join('');
   return `<div class="ud-pd-md dashed review" id="review-${id}">
   <div class="blue ud-pd-sm">
     <span class="right-pd-sm px16"><a href=/user/1><bdi>${author}</bdi></a></span>
@@ -68,7 +72,7 @@ function review({ id, author, stars = 5, term = '2021秋', body, attachments = 0
     <span class="review-links" data-clipboard-text="https://icourse.club/course/1/#review-${id}">复制链接</span>
   </div>
   <div id="review-${id}-comments" class="review-comments panel panel-default" style="display:none">
-    <div class="panel-body"><div class="ud-pd-sm">立即<a href="#" data-toggle="modal" data-target="#signin">登录</a>，说说你的看法</div></div>
+    <div class="panel-body">${repliesHtml}<div class="ud-pd-sm">立即<a href="#" data-toggle="modal" data-target="#signin">登录</a>，说说你的看法</div></div>
   </div>
 </div>`;
 }
@@ -167,6 +171,53 @@ test('parseCoursePage reads co-teaching, code, rating and public review excerpt'
   assert.equal(JSON.stringify(course).includes('IMG_0.jpg'), false);
   assert.equal(course.description.includes('重要的专业基础课'), true);
   assert.equal(course.aiSummaryNote.length > 0, true);
+});
+
+test('parseCoursePage extracts public replies and paginates reviews', async () => {
+  const html = coursePage({
+    reviews: [
+      review({ id: 70091, author: '甲', body: '点评一', replies: [
+        { id: 14110, author: 'Flurry', body: '回复正文内容', localtime: '07/20/2023 08:15:57' }
+      ] }),
+      review({ id: 70092, author: '乙', body: '点评二' }),
+      review({ id: 70093, author: '丙', body: '点评三' })
+    ]
+  });
+  const first = parseCoursePage(html, { courseId: 20657, reviewLimit: 2, excerptChars: 200 });
+  assert.equal(first.ok, true);
+  assert.equal(first.course.reviewPage, 1);
+  assert.equal(first.course.reviewPageCount, 2);
+  assert.equal(first.course.reviewTotalShown, 3);
+  assert.equal(first.course.reviewsReturned, 2);
+  assert.equal(first.course.reviewsTruncated, true);
+  assert.equal(first.course.hasMoreReviews, true);
+  assert.equal(first.course.nextReviewPage, 2);
+  const [firstReview] = first.course.reviews;
+  assert.equal(firstReview.replyCount, 1);
+  assert.deepEqual(firstReview.replies, [{
+    replyId: 14110,
+    author: 'Flurry',
+    excerpt: '回复正文内容',
+    publishedAt: '2023-07-20'
+  }]);
+  assert.equal(firstReview.repliesTruncated, false);
+  const second = parseCoursePage(html, { courseId: 20657, reviewLimit: 2, excerptChars: 200, reviewPage: 2 });
+  assert.deepEqual(second.course.reviews.map((item) => item.reviewId), [70093]);
+  assert.equal(second.course.reviewPage, 2);
+  assert.equal(second.course.hasMoreReviews, false);
+  assert.equal(second.course.nextReviewPage, null);
+  const client = createICourse({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/html; charset=utf-8' },
+      text: async () => html
+    })
+  });
+  const pageTwo = await client.course({ courseId: 20657, page: 2, reviewLimit: 2, excerptChars: 200 });
+  assert.equal(pageTwo.state, 'ok');
+  assert.equal(pageTwo.course.reviewPage, 2);
+  assert.deepEqual(pageTwo.course.reviews.map((item) => item.reviewId), [70093]);
 });
 
 test('parseCoursePage marks a review without public content as login_required', () => {

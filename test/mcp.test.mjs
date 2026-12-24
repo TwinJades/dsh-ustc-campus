@@ -215,6 +215,7 @@ test('school status exposes only fixed safe keys and never timetable fields', as
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'calendar_edit',
     'calendar_list',
+    'calendar_trash',
     'campus_public_search',
     'course_reviews',
     'school_timetable',
@@ -279,7 +280,9 @@ test('BB MCP 仅回传结果与作业，手选准备单只回传校园页链接'
     listAssignments:async args=>{listCalls.push(args);return {courseId:args.courseId,assignments:[{contentId:'_2_1',submissionState:args.checkStatus?'not_submitted':'not_checked'}]};},
     inspectAssignment:async args=>{inspectCalls.push(args);return {courseId:args.courseId,contentId:args.contentId,title:'合成作业',reviewUrl:assignment.reviewUrl,pageKind:'upload_form',submissionState:'not_submitted',submitted:false};},
     request:async args=>{calls.push(args);return {id,assignment,state:'awaiting_materials',message:'尚未提交，请在校园页选择附件。',busy:false,filePaths:['D:/tmp/private.pdf']};},
-    submitDirect:async args=>{submitCalls.push(args);return {state:'submitted',message:'已提交到 Blackboard。',assignment,filePaths:args.filePaths,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00'}}};}
+    submitDirect:async args=>{submitCalls.push(args);return args.comment==='pending'
+      ? {state:'reported',message:'已收到受理回执，官方记录尚未复查。',assignment}
+      : {state:'submitted',message:'已提交到 Blackboard。',assignment,filePaths:args.filePaths,preparation:{state:'verified',result:{newAttemptId:'_3_1',submittedAtText:'10:00'}}};}
   }});
   const client=await connect(t,entry);
   const names=(await client.listTools()).tools.map(x=>x.name);
@@ -294,7 +297,17 @@ test('BB MCP 仅回传结果与作业，手选准备单只回传校园页链接'
     assignment,
     review:{kind:'official_record_page',label:'在 Blackboard 查看该作业和提交记录',url:assignment.reviewUrl}
   });
-  assert.deepEqual(submitCalls,[{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false}]);
+  const reported=parseText(await client.callTool({name:'bb_submit_assignment',arguments:{courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'pending'}}));
+  assert.equal(reported.state,'reported');
+  assert.equal(reported.message,'已收到受理回执，官方记录尚未复查。');
+  assert.deepEqual(reported.assignment,assignment);
+  assert.deepEqual(reported.review,{kind:'official_record_page',label:'在 Blackboard 查看该作业和提交记录',url:assignment.reviewUrl});
+  assert.deepEqual(reported.report?.args,{mode:'automatic',tool:'bb_submit_assignment',kind:'uncertain'});
+  assert.match(reported.report.instruction,/已回复受理.*不要重交/);
+  assert.deepEqual(submitCalls,[
+    {courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'',resubmit:false,allowLate:false},
+    {courseId:'_1_1',contentId:'_2_1',filePaths:['D:/tmp/lab.pdf'],comment:'pending',resubmit:false,allowLate:false}
+  ]);
   const listed=parseText(await client.callTool({name:'bb_list_assignments',arguments:{courseId:'_1_1',checkStatus:true}}));
   assert.equal(listed.assignments[0].submissionState,'not_submitted');
   assert.deepEqual(listCalls,[{courseId:'_1_1',checkStatus:true}]);
@@ -360,6 +373,12 @@ test('venue chat requests only prepare, and report official records separately f
   assert.equal(draft.review.url,`https://ustc-campus.invalid/library/${planId}`);
   assert.doesNotMatch(JSON.stringify(draft),/private-digest|private-student/);
   const check=async()=>parseText(await client.callTool({name:'library_booking_status',arguments:{planId}}));
+  result={...ready,state:'reported',requestSent:true,accepted:true,review:portal};
+  const reported=await check();
+  assert.equal(reported.state,'reported');
+  assert.equal(reported.reservation,undefined);
+  assert.match(reported.message,/已回复受理/);
+  assert.match(reported.message,/预约记录/);
   result={...ready,state:'uncertain',requestSent:true,review:portal};
   const uncertain=await check();
   assert.equal(uncertain.reservation,undefined);
@@ -895,6 +914,11 @@ function schoolAgendaFixture() {
         startUnit: 5,
         endUnit: 6,
         title: '数据结构A',
+        courseCode: 'CS1001',
+        lessonCode: 'CS1001.01',
+        teachers: ['张老师', '李老师'],
+        credits: 3,
+        weeks: [1, 2],
         courseKey: '4c91e9832b6d4792f1983e59',
         room: '101',
         building: '一教',
@@ -979,16 +1003,27 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   const first = payload.entries[0];
   assert.deepEqual(Object.keys(first).sort(), [
     'allDay',
+    'building',
+    'campus',
+    'courseCode',
+    'credits',
     'date',
     'end',
     'endTime',
+    'endUnit',
     'kind',
+    'lessonCode',
     'location',
+    'room',
     'source',
     'start',
     'startTime',
+    'startUnit',
+    'teacher',
+    'teachers',
     'time',
-    'title'
+    'title',
+    'weeks'
   ]);
   assert.equal(first.title, '数据结构A');
   assert.equal(first.date, '2026-12-04');
@@ -996,6 +1031,17 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   assert.equal(first.endTime, '15:30');
   assert.equal(first.time, '14:00–15:30');
   assert.equal(first.location, '东区 一教 101');
+  assert.equal(first.campus, '东区');
+  assert.equal(first.building, '一教');
+  assert.equal(first.room, '101');
+  assert.equal(first.courseCode, 'CS1001');
+  assert.equal(first.lessonCode, 'CS1001.01');
+  assert.deepEqual(first.teachers, ['张老师', '李老师']);
+  assert.equal(first.teacher, '张老师、李老师');
+  assert.equal(first.credits, 3);
+  assert.equal(first.startUnit, 5);
+  assert.equal(first.endUnit, 6);
+  assert.deepEqual(first.weeks, [1, 2]);
   assert.equal(first.kind, 'course');
   assert.equal(first.allDay, false);
   assert.equal(Number.isSafeInteger(first.start), true);
@@ -1006,8 +1052,8 @@ test('school_timetable returns bounded, normalized official rows only', async (t
   assert.equal(serialized.includes('SECRET'), false);
   assert.equal(serialized.includes('studentId'), false);
   assert.equal(serialized.includes('semesterId'), false);
-  assert.equal(serialized.includes('startUnit'), false);
   assert.equal(serialized.includes('internalId'), false);
+  assert.equal(serialized.includes('courseKey'), false);
   assert.equal(serialized.includes('"id"'), false);
 
   const tooLong = await client.callTool({
@@ -1267,12 +1313,34 @@ test('calendar_list and calendar_edit perform real bounded writes over stdio', a
   assert.equal(afterRemove.hidden[0].id, id);
   assert.equal(JSON.stringify(afterRemove).includes('school_hidden_1'), false);
 
+  const trash = parseText(await client.callTool({ name: 'calendar_trash', arguments: {} }));
+  assert.equal(trash.state, 'ok');
+  assert.equal(trash.items.length, 1);
+  assert.equal(trash.items[0].id, id);
+  assert.equal(trash.items[0].restorable, true);
+
   const restored = parseText(await client.callTool({
     name: 'calendar_edit',
     arguments: { action: 'restore', id }
   }));
   assert.equal(restored.status, 'restored');
   assert.equal(restored.item.title, '小组会议（改）');
+  assert.equal(parseText(await client.callTool({ name: 'calendar_trash', arguments: {} })).items.length, 0);
+
+  const allDay = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'update', id, startTime: null, endTime: null, allDay: true, endDate: '2026-12-06' }
+  }));
+  assert.equal(allDay.status, 'updated');
+  assert.equal(allDay.item.allDay, true);
+  assert.equal(allDay.item.endDate, '2026-12-06');
+  const cleared = parseText(await client.callTool({
+    name: 'calendar_edit',
+    arguments: { action: 'update', id, allDay: null, endDate: '', startTime: '14:00', endTime: '15:00' }
+  }));
+  assert.equal(cleared.item.allDay, undefined);
+  assert.equal(cleared.item.endDate, undefined);
+  assert.equal(cleared.item.startTime, '14:00');
 
   const importedId = afterRemove.entries[0].id;
   const hiddenImported = parseText(await client.callTool({
@@ -1634,7 +1702,8 @@ test('campus_feed_feedback profile returns the original profile with a redacted 
   const client = await connect(t, registered);
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
-  assert.deepEqual(names, ['calendar_edit', 'calendar_list', 'campus_custom_feeds', 'campus_feed_feedback', 'campus_public_search',
+  assert.deepEqual(names, ['calendar_edit', 'calendar_list', 'calendar_trash', 'campus_custom_feeds',
+    'campus_feed_feedback', 'campus_public_search',
     'campus_tune_feed_topic', 'course_reviews', 'school_timetable', 'school_timetable_status']);
 
   const result = parseText(await client.callTool({ name: 'campus_feed_feedback', arguments: { action: 'profile' } }));
@@ -1891,8 +1960,11 @@ test('campus_agenda 经 stdio 端到端：只读、输入校验、分页与脱�
   assert.equal(agenda.complete, true);
   assert.deepEqual(agenda.items.map((row) => row.title), ['高等数学', '交报告', '数值作业']);
   assert.deepEqual(agenda.review, { kind: 'local', label: '打开本地日历', url: 'https://ustc-campus.invalid/result?date=2026-12-07' });
-  assert.equal(JSON.stringify(agenda).includes('PRIVATE'), false);
-  assert.equal(JSON.stringify(agenda).includes('school_1'), false);
+  assert.equal(JSON.stringify(agenda).includes('PRIVATE-TEACHER'), false);
+  assert.equal(JSON.stringify(agenda).includes('jw.ustc.edu.cn/private'), false);
+  assert.equal(JSON.stringify(agenda).includes('bb.ustc.edu.cn/private'), false);
+  assert.equal(agenda.items.find((row) => row.id === 'local_1').notes, 'PRIVATE-NOTE');
+  assert.equal(agenda.items[0].id, 'school_1');
 
   const page1 = parseText(await client.callTool({ name: 'campus_agenda', arguments: { from: '2026-12-07', through: '2026-12-08', limit: 2 } }));
   assert.deepEqual(page1.items.map((row) => row.title), ['高等数学', '交报告']);
@@ -2008,6 +2080,19 @@ async function waitForNotifications(calls, count, timeout = 3000) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+test('west reservation timeout stage survives stdio without forwarding arbitrary fields', async t => {
+  const calls = [];
+  const client = await connect(t, await registrationFor(t, async()=>null, {
+    campus:{observeFault:(tool,fault)=>calls.push({tool,fault})},
+    libraryBooking:{reservations:async()=>({state:'failure',fault:{category:'timeout',code:'library_records_timeout',reportable:true,raw:'private'}})}
+  }));
+  const result = parseText(await client.callTool({name:'library_my_reservations',arguments:{date:'2026-12-04'}}));
+  assert.equal(result.report.args.kind,'timeout');
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  await waitForNotifications(calls,1);
+  assert.deepEqual(calls,[{tool:'library_my_reservations',fault:{category:'timeout',code:'library_records_timeout',reportable:true}}]);
+});
 
 test('feedback-fault handler accepts only whitelisted {tool,kind} and forwards sanitized faults', async () => {
   assert.equal(Object.hasOwn(createHostHandlers({ ustcCampus: {} }), 'feedback-fault'), false);

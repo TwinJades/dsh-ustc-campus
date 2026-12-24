@@ -559,7 +559,7 @@ export function createHsLibrary({
       if (plan.state === 'ready' && plan.expiresAt <= t) {
         plan.state = 'expired';
       }
-      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain') {
+      if (plans.size > MAX_PLANS && plan.state !== 'executing' && plan.state !== 'uncertain' && plan.state !== 'reported') {
         plans.delete(id);
       }
     }
@@ -578,11 +578,13 @@ export function createHsLibrary({
 
   function view(plan, extra = {}) {
     const resolvedState = extra.state ?? plan.state;
-    const fault = extra.fault ?? (resolvedState === 'uncertain'
-      ? makeFault('uncertain', 'hs_library_receipt_uncertain')
-      : resolvedState === 'failure'
-        ? makeFault('upstream', 'hs_library_action_failed')
-        : null);
+    const fault = extra.fault ?? (resolvedState === 'reported'
+      ? makeFault('uncertain', 'hs_library_receipt_reported')
+      : resolvedState === 'uncertain'
+        ? makeFault('uncertain', 'hs_library_receipt_uncertain')
+        : resolvedState === 'failure'
+          ? makeFault('upstream', 'hs_library_action_failed')
+          : null);
     return {
       state: plan.state,
       campus: CAMPUS,
@@ -1433,7 +1435,12 @@ export function createHsLibrary({
         if (verified.kind === 'verified') {
           return { kind: 'verified', reservation: verified.reservation };
         }
-        return { kind: 'uncertain', accepted: true, message: '请求已发送，记录尚未刷新，请稍后用 hs_library_booking_status 查询。' };
+        return {
+          kind: 'reported',
+          accepted: true,
+          reason: 'readback',
+          message: '高新园区图书馆已回复受理，尚未在官方记录中复查；请稍后用 hs_library_booking_status 查询最新状态，避免重复提交。'
+        };
       });
 
       if (generation !== epoch || plans.get(planId) !== plan) {
@@ -1473,9 +1480,17 @@ export function createHsLibrary({
           : '已在高新园区图书馆官方预约记录中核实取消成功。';
         return view(plan);
       }
+      if (execRes.kind === 'reported') {
+        plan.state = 'reported';
+        plan.accepted = true;
+        plan.reason = execRes.reason ?? 'readback';
+        plan.message = execRes.message;
+        return view(plan);
+      }
 
       plan.state = 'uncertain';
       plan.accepted = execRes.accepted ?? null;
+      plan.reason = execRes.reason ?? null;
       plan.message = execRes.message;
       return view(plan);
     } finally {
@@ -1492,7 +1507,7 @@ export function createHsLibrary({
     if (!plan) {
       return { state: 'not_found', campus: CAMPUS, planId, message: '找不到此预约计划，或计划已过期。', untrustedContent: true };
     }
-    if (plan.state !== 'uncertain') {
+    if (plan.state !== 'uncertain' && plan.state !== 'reported') {
       return view(plan);
     }
 
@@ -1510,6 +1525,7 @@ export function createHsLibrary({
     if (res.kind === 'verified') {
       plan.state = 'verified';
       plan.accepted = true;
+      plan.reason = null;
       plan.reservation = res.reservation ?? null;
       plan.message = plan.content.action === 'book'
         ? '已在预约记录中确认预约成功。'

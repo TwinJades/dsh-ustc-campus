@@ -84,8 +84,8 @@ test('plugin market loads registry, deduplicates GitHub topic discovery, and fal
   const first = await market.load();
   assert.equal(first.stale, false);
   assert.equal(first.builtin.length, BUILTIN_PLUGINS.length);
-  assert.equal(first.builtin.length, 10);
-  assert.ok(first.builtin.some(item => item.id === 'campus-guides'));
+  assert.equal(first.builtin.length, 9);
+  assert.equal(first.builtin.some(item => item.id === 'campus-guides'), false);
   assert.ok(first.builtin.some(item => item.id === 'materials'));
   assert.ok(first.builtin.some(item => item.id === 'reviews'));
   assert.equal(first.connected.length, 1);

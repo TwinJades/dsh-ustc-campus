@@ -24,7 +24,8 @@ const SEARCH_PATH = '/search/';
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 8;
 const DEFAULT_REVIEW_LIMIT = 3;
-const MAX_REVIEW_LIMIT = 10;
+const MAX_REVIEW_LIMIT = 20;
+const MAX_REPLY_ITEMS = 5;
 const DEFAULT_EXCERPT = 320;
 const MIN_EXCERPT = 80;
 const MAX_EXCERPT = 1_000;
@@ -269,11 +270,37 @@ function readCount(scope, id) {
   return Number.isSafeInteger(value) ? value : null;
 }
 
+function parseReplies($, node, reviewId) {
+  const container = node.find(`#review-${reviewId}-comments`).first();
+  if (!container.length) return { replies: [], total: 0 };
+  const comments = container.find('div.review-comment');
+  const total = comments.length;
+  const replies = [];
+  comments.slice(0, MAX_REPLY_ITEMS).each((_, element) => {
+    const comment = $(element);
+    const idMatch = /^review-comment-(\d+)$/.exec(comment.attr('id') || '');
+    const author = clean(comment.find('.comment-author').first().text(), 80)
+      || clean(comment.find('a').first().text(), 80)
+      || null;
+    const localtime = clean(comment.find('.localtime').first().text(), 40);
+    const copy = comment.clone();
+    copy.find('.comment-author, .localtime, a[data-target="#signin"]').remove();
+    const body = sanitizeText(copy.text().replace(/^[\s:：]+/, ''), 500);
+    replies.push({
+      replyId: idMatch ? Number(idMatch[1]) : null,
+      author,
+      excerpt: body || null,
+      publishedAt: publishedDate(localtime)
+    });
+  });
+  return { replies, total };
+}
+
 /**
  * Parse one anonymous course page.  Only public review text is projected;
  * attachments served behind the sign-in modal are counted, never linked.
  */
-export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_LIMIT, excerptChars = DEFAULT_EXCERPT } = {}) {
+export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_LIMIT, excerptChars = DEFAULT_EXCERPT, reviewPage = 1 } = {}) {
   if (typeof html !== 'string' || !html) return { ok: false, reason: 'unrecognized' };
   const $ = load(html);
   const title = clean($('title').text(), 240);
@@ -288,6 +315,7 @@ export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_L
   if (!Number.isSafeInteger(id) || id <= 0) return { ok: false, reason: 'invalid' };
   const limit = boundedInt(reviewLimit, DEFAULT_REVIEW_LIMIT, 1, MAX_REVIEW_LIMIT);
   const chars = boundedInt(excerptChars, DEFAULT_EXCERPT, MIN_EXCERPT, MAX_EXCERPT);
+  const pageNumber = boundedInt(reviewPage, 1, 1, 10_000);
   const courseUrl = `${ICOURSE_ORIGIN}/course/${id}/`;
   const main = $('.col-md-8').first();
 
@@ -352,9 +380,10 @@ export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_L
 
   const nodes = $('div.review[id]').filter((_, element) => REVIEW_ID_RE.test($(element).attr('id') || ''));
   const reviewTotalShown = nodes.length;
+  const reviewStart = (pageNumber - 1) * limit;
   const reviews = [];
 
-  nodes.slice(0, limit).each((_, element) => {
+  nodes.slice(reviewStart, reviewStart + limit).each((_, element) => {
     const node = $(element);
     const idMatch = REVIEW_ID_RE.exec(node.attr('id') || '');
     if (!idMatch) return;
@@ -380,6 +409,9 @@ export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_L
       (!fullText && /登录|注册/.test(contentText)) ||
       /^(?:请)?(?:登录|注册)[^。]{0,20}(?:查看|可见)|仅[^。]{0,10}(?:登录|选课)[^。]{0,10}可见/.test(fullText);
     const localtime = clean(node.find('.localtime').first().text(), 40);
+    const parsedReplies = parseReplies($, node, reviewId);
+    const replyCount = readCount(node, `review-comment-count-${reviewId}`)
+      ?? (parsedReplies.total > 0 ? parsedReplies.total : null);
 
     reviews.push({
       reviewId,
@@ -394,7 +426,9 @@ export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_L
       attachmentCount,
       attachmentsRequireSignIn: attachmentCount > 0,
       upvotes: readCount(node, `review-upvote-count-${reviewId}`),
-      replyCount: readCount(node, `review-comment-count-${reviewId}`),
+      replyCount,
+      replies: parsedReplies.replies,
+      repliesTruncated: parsedReplies.total > parsedReplies.replies.length,
       publishedAt: publishedDate(localtime)
     });
   });
@@ -417,9 +451,13 @@ export function parseCoursePage(html, { courseId, reviewLimit = DEFAULT_REVIEW_L
       aiSummary: aiSummary || null,
       aiSummaryNote: aiSummary ? 'AI 总结由站点根据点评自动生成，仅供参考。' : null,
       displayedReviewCount,
+      reviewPage: pageNumber,
+      reviewPageCount: Math.ceil(reviewTotalShown / limit),
       reviewTotalShown,
       reviewsReturned: reviews.length,
-      reviewsTruncated: reviewTotalShown > reviews.length,
+      reviewsTruncated: reviewTotalShown > reviewStart + reviews.length,
+      hasMoreReviews: reviewStart + reviews.length < reviewTotalShown,
+      nextReviewPage: reviewStart + reviews.length < reviewTotalShown ? pageNumber + 1 : null,
       reviewsNote:
         displayedReviewCount !== null && reviewTotalShown < displayedReviewCount
           ? `页面显示 ${displayedReviewCount} 条点评，本次匿名页面可解析 ${reviewTotalShown} 条；差异可能来自分页或需登录内容，未推断原因。`
@@ -737,7 +775,7 @@ export function createICourse({
     }
   }
 
-  async function course({ courseId, reviewLimit = DEFAULT_REVIEW_LIMIT, excerptChars = DEFAULT_EXCERPT } = {}) {
+  async function course({ courseId, reviewLimit = DEFAULT_REVIEW_LIMIT, excerptChars = DEFAULT_EXCERPT, page = 1 } = {}) {
     const id = Number(courseId);
     if (!Number.isSafeInteger(id) || id <= 0 || id > 100_000_000) {
       return {
@@ -749,6 +787,7 @@ export function createICourse({
     }
     const limit = boundedInt(reviewLimit, DEFAULT_REVIEW_LIMIT, 1, MAX_REVIEW_LIMIT);
     const chars = boundedInt(excerptChars, DEFAULT_EXCERPT, MIN_EXCERPT, MAX_EXCERPT);
+    const pageNumber = boundedInt(page, 1, 1, 10_000);
     const courseUrl = `${ICOURSE_ORIGIN}/course/${id}/`;
     const base = {
       mode: 'course',
@@ -764,7 +803,7 @@ export function createICourse({
 
     try {
       const html = await get(courseUrl);
-      const parsed = parseCoursePage(html, { courseId: id, reviewLimit: limit, excerptChars: chars });
+      const parsed = parseCoursePage(html, { courseId: id, reviewLimit: limit, excerptChars: chars, reviewPage: pageNumber });
       if (!parsed.ok) {
         if (parsed.reason === 'login_required') {
           return {

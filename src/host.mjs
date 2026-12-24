@@ -335,7 +335,7 @@ export function apply(ctx, config) {
     if (op === 'grade-terms') return readForAccount(() => grades.terms({ force: data.force === true }));
     if (op === 'grade-read') return readForAccount(() => grades.read(data));
     if(op==='plan-read') {
-      const opened = trainingPlan.read();
+      const opened = trainingPlan.read({ planId: data?.planId });
       refreshIdentity(() => opened);
       return opened;
     }

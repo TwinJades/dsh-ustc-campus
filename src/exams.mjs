@@ -9,9 +9,11 @@
  * Upstream contract (cross-checked against USTC-XeF2/pyustc@62c02d8, 2026-11-22,
  * and Life-USTC/client-core@00b699f):
  *   GET /for-std/course-table
- *       -> redirects to a course-table URL whose final path segment is the
- *          authenticated student's numeric EAMS id.  The id is used locally for
- *          the next fixed request and is never exported.
+ *       -> normally returns 200 at the entry path and embeds the authenticated
+ *          student's numeric EAMS id in inline scripts (`dataId`/`studentId` or
+ *          `currentURI`).  Older sessions redirect to `/for-std/course-table/info/<id>`,
+ *          whose final numeric segment is kept as a fallback.  The id is used
+ *          locally for the next fixed request and is never exported.
  *   GET /for-std/exam-arrange/info/<student id>
  *       -> HTML fragment containing `table#exams` with the columns
  *          课堂号 | 考试类型 | 课程名称 | 日期时间 | 考场 | 教学楼 |
@@ -36,6 +38,7 @@ import { classifyError } from './faults.mjs';
 
 import { load } from './html.mjs';
 import { localMidnight } from './calendar.mjs';
+import { extractStudentId, looksLikeLoginHtml } from './eams-entry.mjs';
 
 export const EXAM_ORIGIN = 'https://jw.ustc.edu.cn';
 export const EXAM_SOURCE = `${EXAM_ORIGIN}/for-std/exam-arrange`;
@@ -142,11 +145,6 @@ async function dispose(response) {
   }
 }
 
-function looksLikeLogin(text) {
-  return /(?:type\s*=\s*["']?password|ucas-sso\/login|passport\.ustc\.edu\.cn\/login|统一身份认证登录)/i
-    .test(text);
-}
-
 function officialUrl(value) {
   let url;
   try {
@@ -194,6 +192,7 @@ async function requestText(context, path, allowPath, label) {
     try {
       response = await context.request.get(current.href, {
         timeout: REQUEST_TIMEOUT_MS,
+        maxRetries: 1, // Read-only GET; never retry a school write.
         maxRedirects: 0,
         failOnStatusCode: false
       });
@@ -250,7 +249,7 @@ async function requestText(context, path, allowPath, label) {
       if (contentType && !/html|xhtml/i.test(contentType)) {
         fail(`教务${label}接口返回的内容不是 HTML。`, 'incompatible');
       }
-      if (looksLikeLogin(text)) {
+      if (looksLikeLoginHtml(text)) {
         fail('教务登录已失效，请恢复学校连接。', 'authentication_required');
       }
       return { text, url: finalUrl };
@@ -294,6 +293,18 @@ function studentIdFromUrl(url) {
   return candidate;
 }
 
+function studentIdFromHtml(html) {
+  const parsed = extractStudentId(html);
+  if (parsed.conflict) {
+    fail('无法从教务课表页面确认本人编号，考试安排未读取。', 'incompatible');
+  }
+  if (!parsed.id) return null;
+  if (!STUDENT_ID.test(parsed.id)) {
+    fail('无法从教务课表页面确认本人编号，考试安排未读取。', 'incompatible');
+  }
+  return parsed.id;
+}
+
 async function discoverStudentId(context) {
   const page = await requestText(
     context,
@@ -301,7 +312,7 @@ async function discoverStudentId(context) {
     courseTablePath,
     '课表'
   );
-  return studentIdFromUrl(page.url);
+  return studentIdFromHtml(page.text) ?? studentIdFromUrl(page.url);
 }
 
 function normalizeTimeText(value) {
@@ -437,6 +448,7 @@ export function parseExamTable(html, { from, through } = {}) {
 
   const dataRows = rows.filter((_, index) => index !== headerIndex);
   const entries = [];
+  const unscheduledExams = [];
   let totalOnPage = 0;
   let outsideRange = 0;
   let unscheduled = 0;
@@ -445,6 +457,13 @@ export function parseExamTable(html, { from, through } = {}) {
 
   for (const row of dataRows) {
     const cell = cellReader(row, columns, $);
+    const cellAny = (names, maxLength = MAX_FIELD_CHARS) => {
+      for (const name of names) {
+        const value = cell(name, maxLength);
+        if (value) return value;
+      }
+      return '';
+    };
     const rawCourse = cell('课程名称', MAX_COURSE_CHARS);
     if (!rawCourse) {
       const any = $(row).find('td').toArray().some((td) => cleanText(cellText($, td), 1));
@@ -455,13 +474,34 @@ export function parseExamTable(html, { from, through } = {}) {
 
     const lessonCode = cell('课堂号');
     const examType = cell('考试类型');
+    const seat = cellAny(['座位号', '座号', '座位'], 40);
+    const teacher = cellAny(['任课教师', '授课教师', '教师'], 200);
+    const courseCode = cellAny(['课程编号', '课程代码', '课程号'], 64);
+    const room = cell('考场');
+    const building = cell('教学楼');
+    const campus = cell('考场所在校区');
+    const note = cell('考试说明', MAX_NOTE_CHARS);
+    const location = [campus, building, room].filter(Boolean).join(' ');
+    const baseEntry = {
+      kind: 'exam',
+      course: rawCourse,
+      title: rawCourse,
+      lessonCode,
+      examType,
+      ...(seat && { seat }),
+      ...(teacher && { teacher }),
+      ...(courseCode && { courseCode }),
+      room,
+      building,
+      campus,
+      location,
+      note,
+      source: EXAM_SOURCE
+    };
     const timeText = cell('日期时间', 120);
-    if (!timeText) {
+    if (!timeText || UNANNOUNCED.test(timeText)) {
       unscheduled += 1;
-      continue;
-    }
-    if (UNANNOUNCED.test(timeText)) {
-      unscheduled += 1;
+      unscheduledExams.push({ ...baseEntry, unscheduled: true });
       continue;
     }
 
@@ -479,28 +519,13 @@ export function parseExamTable(html, { from, through } = {}) {
       continue;
     }
 
-    const room = cell('考场');
-    const building = cell('教学楼');
-    const campus = cell('考场所在校区');
-    const note = cell('考试说明', MAX_NOTE_CHARS);
-    const location = [campus, building, room].filter(Boolean).join(' ');
     entries.push({
-      kind: 'exam',
-      course: rawCourse,
-      title: rawCourse,
-      lessonCode,
-      examType,
+      ...baseEntry,
       date: period.date,
       start: period.start,
       end: period.end,
       startTime: period.startTime,
-      endTime: period.endTime,
-      room,
-      building,
-      campus,
-      location,
-      note,
-      source: EXAM_SOURCE
+      endTime: period.endTime
     });
   }
 
@@ -518,6 +543,7 @@ export function parseExamTable(html, { from, through } = {}) {
 
   return {
     entries,
+    unscheduledExams,
     totalOnPage,
     outsideRange,
     unscheduled,
@@ -620,6 +646,7 @@ export function createExams({ withSchoolContext, cache, observeCheck = null, cur
         totalOnPage: parsed.totalOnPage,
         outsideRange: parsed.outsideRange,
         unscheduled: parsed.unscheduled,
+        unscheduledExams: parsed.unscheduledExams,
         incomplete: parsed.incomplete,
         invalid: parsed.invalid,
         complete: parsed.complete,

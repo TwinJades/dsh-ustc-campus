@@ -44,7 +44,7 @@ import {
 } from './campus-contract.mjs';
 import { clockText, epochValue, exactDate, warningList } from './mcp-normalize.mjs';
 import { sanitizeText } from './public-fetch.mjs';
-import { classifyError, classifyResultFault, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
+import { classifyError, classifyResultFault, isLibraryTimeout, makeFault, reportOffer as buildReportOffer, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { getBuiltinPlugin } from './builtin-plugins.mjs';
 import { createICourse } from './icourse.mjs';
@@ -287,13 +287,13 @@ function resolveReportOffer(tool, code, fault = null) {
 // Notify the host of a reportable fault without blocking or changing the tool
 // result. The host is the only publisher; failures of this notification are
 // swallowed and never trigger another notification.
-function notifyReportOffer(offer) {
+function notifyReportOffer(offer, code) {
   if (!offer || process.env.CAMPUS_MCP_FEEDBACK !== '1') return offer;
   const tool = offer?.args?.tool;
   const kind = offer?.args?.kind;
   if (!isReportableTool(tool) || !isReportableKind(kind)) return offer;
   try {
-    void requestHost('feedback-fault', { tool, kind }).catch(() => {});
+    void requestHost('feedback-fault', { tool, kind, ...(isLibraryTimeout(tool, kind, code) && { code }) }).catch(() => {});
   } catch {
     /* the original result must not change because feedback failed */
   }
@@ -312,7 +312,7 @@ function operationalError(message, tool, code, fault = null) {
 
 function withReport(result, tool, code = null) {
   const fault = classifyResultFault(result);
-  const offer = fault ? notifyReportOffer(buildReportOffer(tool, fault)) : (fault === null && result?.fault ? null : reportOffer(tool, code));
+  const offer = fault ? notifyReportOffer(buildReportOffer(tool, fault), fault.code) : (fault === null && result?.fault ? null : reportOffer(tool, code));
   if (result && typeof result === 'object' && 'fault' in result) {
     const clean = { ...result };
     delete clean.fault;
@@ -575,11 +575,20 @@ function materialsResult(result) {
     status: result.status,
     message: typeof result.message === 'string' ? result.message : '',
     cached: result.cached === true,
+    coursesTotal: result.coursesTotal ?? 0,
+    coursesWithResources: result.coursesWithResources ?? 0,
+    coursesReturned: result.coursesReturned ?? 0,
+    coursesTruncated: result.coursesTruncated === true,
+    resourcesTruncated: result.resourcesTruncated === true,
+    locationsTruncated: result.locationsTruncated === true,
     courses: Array.isArray(result.courses)
       ? result.courses.map((course) => ({
         code: course.code,
         name: course.name,
-        hasResources: course.hasResources === true
+        hasResources: course.hasResources === true,
+        kind: course.kind ?? null,
+        tags: Array.isArray(course.tags) ? [...course.tags] : [],
+        verifiedAt: course.verifiedAt ?? null
       }))
       : [],
     resources: Array.isArray(result.resources)
@@ -602,6 +611,21 @@ function timetableEntry(raw) {
   const start = epochValue(raw.start);
   const end = epochValue(raw.end) ?? start;
   const time = sanitizeText(raw.time, 24) || (startTime ? (endTime ? `${startTime}–${endTime}` : startTime) : null);
+  const courseCode = sanitizeText(raw.courseCode, 64);
+  const lessonCode = sanitizeText(raw.lessonCode, 64);
+  const teachers = Array.isArray(raw.teachers)
+    ? raw.teachers.map((name) => sanitizeText(name, 100)).filter(Boolean).slice(0, 20)
+    : [];
+  const teacher = sanitizeText(raw.teacher, 300) || teachers.join('、');
+  const credits = Number.isFinite(raw.credits) && raw.credits >= 0 && raw.credits <= 100 ? raw.credits : null;
+  const startUnit = Number.isSafeInteger(raw.startUnit) && raw.startUnit > 0 && raw.startUnit <= 24 ? raw.startUnit : null;
+  const endUnit = Number.isSafeInteger(raw.endUnit) && raw.endUnit > 0 && raw.endUnit <= 24 ? raw.endUnit : null;
+  const campus = sanitizeText(raw.campus, 120);
+  const building = sanitizeText(raw.building, 120);
+  const room = sanitizeText(raw.room, 120);
+  const weeks = Array.isArray(raw.weeks)
+    ? [...new Set(raw.weeks.filter((week) => Number.isSafeInteger(week) && week > 0))].sort((a, b) => a - b).slice(0, 100)
+    : [];
   return {
     title,
     date,
@@ -613,7 +637,18 @@ function timetableEntry(raw) {
     allDay: raw.allDay === true || startTime == null,
     location: sanitizeText(raw.location, 200),
     kind: raw.kind === 'exam' ? 'exam' : 'course',
-    source: '学校教务'
+    source: '学校教务',
+    ...(courseCode && { courseCode }),
+    ...(lessonCode && { lessonCode }),
+    ...(teachers.length > 0 && { teachers }),
+    ...(teacher && { teacher }),
+    ...(credits !== null && { credits }),
+    ...(startUnit !== null && { startUnit }),
+    ...(endUnit !== null && { endUnit }),
+    ...(campus && { campus }),
+    ...(building && { building }),
+    ...(room && { room }),
+    ...(weeks.length > 0 && { weeks })
   };
 }
 
@@ -663,11 +698,14 @@ function calendarEntry(raw) {
   const title = sanitizeText(raw.title, 200);
   const date = exactDate(raw.date);
   if (!id || !date) return null;
+  const rawEndDate = exactDate(raw.endDate);
+  const endDate = rawEndDate && rawEndDate >= date ? rawEndDate : null;
   const entry = {
     id,
     kind: ITEM_KINDS.has(raw.kind) ? raw.kind : 'event',
     title,
     date,
+    ...(endDate && endDate > date ? { endDate } : {}),
     start: epochValue(raw.start),
     end: epochValue(raw.end),
     time: sanitizeText(raw.time, 24) || null,
@@ -694,6 +732,8 @@ function itemSummary(raw, notesLimit = 2_000) {
     date: exactDate(raw.date),
     startTime: clockText(raw.startTime),
     endTime: clockText(raw.endTime),
+    ...(exactDate(raw.endDate) && { endDate: exactDate(raw.endDate) }),
+    ...(raw.allDay === true && { allDay: true }),
     location: sanitizeText(raw.location, 200),
     notes: sanitizeText(raw.notes, notesLimit),
     done: raw.done === true,
@@ -739,7 +779,7 @@ function normalizeCalendarList(raw, from, through) {
   const entries = [];
   for (const item of Array.isArray(raw.entries) ? raw.entries : []) {
     const entry = calendarEntry(item);
-    if (entry && entry.date >= from && entry.date <= through) entries.push(entry);
+    if (entry && entry.date <= through && (entry.endDate ?? entry.date) >= from) entries.push(entry);
     if (entries.length >= MAX_LIST_ENTRIES) break;
   }
   const unscheduled = [];
@@ -780,6 +820,41 @@ function normalizeCalendarList(raw, from, through) {
     total: entries.length,
     truncated: raw.truncated === true,
     warnings: warningList(raw.warnings)
+  };
+}
+
+function normalizeCalendarTrash(raw) {
+  const state = raw?.state === 'ok' ? 'ok' : 'unavailable';
+  const items = [];
+  if (state === 'ok' && Array.isArray(raw.items)) {
+    const seen = new Set();
+    for (const item of raw.items) {
+      const id = sanitizeText(item?.id, 200);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const date = exactDate(item.date);
+      const endDate = exactDate(item.endDate);
+      const removedAt = epochValue(item.removedAt);
+      items.push({
+        id,
+        kind: ITEM_KINDS.has(item.kind) ? item.kind : 'event',
+        title: sanitizeText(item.title, 200),
+        ...(date && { date }),
+        ...(endDate && { endDate }),
+        allDay: item.allDay === true,
+        location: sanitizeText(item.location, 200),
+        notes: sanitizeText(item.notes, MAX_LIST_NOTES),
+        ...(removedAt != null && { removedAt }),
+        restorable: true
+      });
+      if (items.length >= MAX_HIDDEN) break;
+    }
+  }
+  return {
+    state,
+    items,
+    total: items.length,
+    ...(state !== 'ok' && { message: '本地日程回收站暂时无法读取。' })
   };
 }
 
@@ -909,17 +984,19 @@ function registerTools(server) {
     {
       title: '修改本地日程',
       description:
-        '新建、修改、移除或恢复本地日程。\n新建、修改、移除或恢复本地日程事项（仅作用于本地日历）。修改或移除前请先用 calendar_list 确认准确 ID。',
+        '新建、修改、移除或恢复本地日程。\n新建、修改、移除或恢复本地日程事项（仅作用于本地日历）；支持全天（allDay）与跨日结束日期（endDate）。更新时传 null 或空串可清空旧字段（date/startTime/endTime/endDate/allDay/location/notes）。修改或移除前请先用 calendar_list 确认准确 ID。',
       inputSchema: z.strictObject({
         action: z.enum(['create', 'update', 'remove', 'restore']).describe('新建、更新、移除或恢复'),
         id: z.string().max(200).optional().describe('修改、移除或恢复时使用 calendar_list 返回的准确 ID'),
         kind: z.enum(['event', 'task', 'note']).optional().describe('活动、待办或便笺'),
         title: z.string().max(200).optional().describe('标题'),
-        date: z.string().max(10).regex(DATE_RE, '日期须为 YYYY-MM-DD').optional().describe('北京时间 YYYY-MM-DD；隐藏导入事项时必填'),
-        startTime: z.string().max(5).regex(TIME_RE, '时间须为 HH:MM').optional().describe('开始时间 HH:MM'),
-        endTime: z.string().max(5).regex(TIME_RE, '时间须为 HH:MM').optional().describe('结束时间 HH:MM'),
-        location: z.string().max(200).optional().describe('地点'),
-        notes: z.string().max(2_000).optional().describe('备注'),
+        date: z.union([z.string().max(10).regex(DATE_RE, '日期须为 YYYY-MM-DD'), z.literal(''), z.null()]).optional().describe('北京时间 YYYY-MM-DD；隐藏导入事项时必填；空串或 null 清空'),
+        startTime: z.union([z.string().max(5).regex(TIME_RE, '时间须为 HH:MM'), z.literal(''), z.null()]).optional().describe('开始时间 HH:MM；空串或 null 清空'),
+        endTime: z.union([z.string().max(5).regex(TIME_RE, '时间须为 HH:MM'), z.literal(''), z.null()]).optional().describe('结束时间 HH:MM；空串或 null 清空'),
+        endDate: z.union([z.string().max(10).regex(DATE_RE, '结束日期须为 YYYY-MM-DD'), z.literal(''), z.null()]).optional().describe('跨日结束日期 YYYY-MM-DD；空串或 null 清空'),
+        allDay: z.boolean().nullable().optional().describe('是否全天事项；null 清空'),
+        location: z.union([z.string().max(200), z.null()]).optional().describe('地点；null 或空串清空'),
+        notes: z.union([z.string().max(2_000), z.null()]).optional().describe('备注；null 或空串清空'),
         done: z.boolean().optional().describe('待办是否完成')
       }),
       annotations: {
@@ -938,6 +1015,28 @@ function registerTools(server) {
         return operationalError('本地日程暂时无法修改，请先核对日程再重试。', 'calendar_edit', reply.code, reply.fault);
       }
       return textResult(editResult(reply.value),calendarReceiptLink(reply.value,args.date));
+    }
+  );
+
+  server.registerTool(
+    'calendar_trash',
+    {
+      title: '查看本地日程回收站',
+      description: '只读查看本地日历回收站中的已移除事项及 ID，供确认后通过 calendar_edit 的 restore 恢复。',
+      inputSchema: z.strictObject({}),
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: false,
+        idempotentHint: true
+      }
+    },
+    async () => {
+      const reply = await requestHost('calendar-trash', {});
+      if (!reply.ok) {
+        if (reply.code === 'invalid') return errorResult(reply.message || '本地日程回收站暂时无法读取。');
+        return operationalError('本地日程回收站暂时无法读取，请稍后重试。', 'calendar_trash', reply.code, reply.fault);
+      }
+      return textResult(normalizeCalendarTrash(reply.value));
     }
   );
 
@@ -1002,7 +1101,7 @@ function registerTools(server) {
   if(process.env.CAMPUS_MCP_GRADES==='1') {
     const gradeId = z.number().int().min(0).max(10_000_000).optional();
     addHostTool('school_grade_terms','grade-terms','查询本人教务成绩单可选的学期与修读类型。',{ });
-    addHostTool('school_grades','grade-read','本人教务成绩、学分与 GPA，可查逐门明细。\n查询本人官方成绩、学分与 GPA。默认返回汇总；需要逐门明细时将 includeDetails 设为 true。',{semesterId:gradeId,trainTypeId:gradeId,keyword:z.string().max(200).optional(),includeDetails:z.boolean().optional()});
+    addHostTool('school_grades','grade-read','本人教务成绩、学分与 GPA，可查逐门明细。\n查询本人官方成绩、学分与 GPA，可按课程名、课程号、教师或课程类型筛选，返回 teacher/examType/courseType/category 与分项成绩（details）；keyword 筛选时 overallOverview 保持完整请求范围，filteredSummary 为筛选行汇总。默认返回汇总；需要逐门明细时将 includeDetails 设为 true。',{semesterId:gradeId,trainTypeId:gradeId,keyword:z.string().max(200).optional().describe('按课程名、课程号、教师或课程类型筛选'),includeDetails:z.boolean().optional()});
   }
   if(process.env.CAMPUS_MCP_LIBRARY==='1') {
     addHostTool('library_space_categories','library-space-categories','查询西区图书馆学习空间分类。',{});
@@ -1014,7 +1113,7 @@ function registerTools(server) {
     addHostTool('library_request_booking','library-booking-prepare','准备西区研讨室预约，须本人确认。\n准备西区图书馆研讨室预约草稿（传入 kindId、devId、北京时间 YYYY-MM-DD HH:MM 起止、用途及同伴学号）。准备好后调用 campus_submit_library_booking 经本人确认后提交。',z.strictObject({
       kindId:roomId,devId:roomId,begin:slot,end:slot,title:z.string().trim().min(1).max(100),participants:z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/)).max(20).optional()
     }),false);
-    addHostTool('library_booking_status','library-booking-status','西区预约草稿及提交状态。',z.strictObject({planId:z.string().uuid()}));
+    addHostTool('library_booking_status','library-booking-status','西区预约草稿及提交状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只读查询本人预约记录核对，禁止自动重试或重复提交。',z.strictObject({planId:z.string().uuid()}));
     addHostTool('library_my_reservations','library-booking-reservations','查询指定日期本人西区图书馆的官方预约记录。',z.strictObject({date:dateField('北京时间 YYYY-MM-DD')}));
   }
   if(process.env.CAMPUS_MCP_HS_LIBRARY==='1') {
@@ -1048,13 +1147,13 @@ function registerTools(server) {
       date:dateField('预约日期 YYYY-MM-DD（未传 appointmentId 时与 roomCode 配合使用）').optional(),
       roomCode:z.string().trim().min(1).max(60).optional().describe('房间号（如 510B）')
     }),false);
-    addHostTool('hs_library_booking_status','hs-library-booking-status','高新预约或取消草稿及提交状态。',z.strictObject({
+    addHostTool('hs_library_booking_status','hs-library-booking-status','高新预约或取消草稿及提交状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只读查询官方记录核对，禁止自动重试或重复提交。',z.strictObject({
       planId:z.string().uuid()
     }));
   }
   if(process.env.CAMPUS_MCP_EXAMS==='1') {
     const date=z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-    addHostTool('school_exams','school-exams','本人教务考试时间与考场。',{from:date,through:date});
+    addHostTool('school_exams','school-exams','本人教务考试时间与考场。\n返回考试时间、考场、座位号（seat）、任课教师（teacher）、课程编号（courseCode）及未排考/待定考试列表（unscheduledExams）与统计。',{from:date,through:date});
   }
   if(process.env.CAMPUS_MCP_TRANSIT==='1') {
     const campus=z.enum(CAMPUSES);
@@ -1068,7 +1167,7 @@ function registerTools(server) {
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
     });
-    addHostTool('youth_activity_detail','youth-detail','二课详情：场次、名额、考勤及取消规则。\n查看单个二课活动的举办时间、地点、报名人数/人数上限或报名队数/团队名额（unit=person 或 team）、简介、取消规则、现场签到/签退要求及系列子活动。',{itemId});
+    addHostTool('youth_activity_detail','youth-detail','二课详情：场次、名额、考勤及取消规则。\n查看单个二课活动的举办时间、地点、报名人数/人数上限或报名队数/团队名额（unit=person 或 team）、简介、正文图片（images）与附件链接（attachments）、活动规则与本人能否取消（activityAllowsCancel/userCanCancel/cancelDeadline）、现场签到/签退要求及系列子活动。',{itemId});
     addHostTool('youth_credits_attendance','youth-credits','本人二课五育学时、星级与考勤记录。\n查询本人二课五育总学时、各模块学时与星级评分（满分 5 分）、综合均值、学时明细及志愿服务签到记录。',{
       page:z.number().int().min(1).max(50).optional(),
       pageSize:z.number().int().min(1).max(50).optional()
@@ -1078,14 +1177,14 @@ function registerTools(server) {
     const itemId=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
     addHostTool('youth_request_enroll','youth-enroll-prepare','准备二课报名并核对资格和余量，须本人确认。\n准备二课活动报名草稿（核对资格与余量）。遇到 requires_portal_form 时没有提交；给出活动名称、需填资料、review（插件内该场详情）和 portal（官网「我要报名」列表，需按活动名查找）。准备好后调用 campus_submit_youth_action；hasForm 时由插件通过 Ask 收集本人回答，不在聊天里索要资料。提示用户先查看报名卡片的说明图。',{itemId},false);
     addHostTool('youth_request_cancel','youth-cancel-prepare','准备取消二课报名，须本人确认。\n准备取消已报名二课活动的草稿，随后调用 campus_submit_youth_action 经本人确认后提交。',{itemId},false);
-    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。',{planId:z.string().uuid()});
+    addHostTool('youth_action_status','youth-action-status','查询二课报名或取消请求的官方落库状态。reported 表示校方已回复受理但官方记录尚未复查；uncertain 表示未收到明确回执；rejected 表示校方明确拒绝。reported/uncertain 只通过只读查询核对，禁止自动重试或重复提交。',{planId:z.string().uuid()});
   }
   if(process.env.CAMPUS_MCP_BB==='1') {
     const schoolId=z.string().regex(/^_?\d+(?:_\d+)?$/);
     addHostTool('bb_list_courses','bb-courses','查询本人 Blackboard 课程列表，获取 courseId。',{keyword:z.string().max(200).optional(),term:z.string().regex(/^20\d{2}(FA|SP|SU|WI)$/).optional()});
-    addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表与截止时间。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
-    addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间与已交附件。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
-    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；uncertain 表示结果不明，只查官方记录，禁止自动重试。',{
+    addHostTool('bb_list_assignments','bb-assignments','指定 BB 课程的作业、截止与未交状态。\n查询 Blackboard 指定课程的作业列表、截止时间、要求正文（description）、教师附件（instructorAttachments）、满分（pointsPossible）与已提交摘要/次数。需要查看哪些作业未交时将 checkStatus 设为 true。',{courseId:schoolId,checkStatus:z.boolean().optional().describe('是否逐项核对提交状态（未交/已交）；查询未交作业时设为 true')});
+    addHostTool('bb_inspect_assignment','bb-inspect','查单条 BB 作业提交状态、截止与已交附件。\n查看单条 Blackboard 作业的官方提交状态（未交/已交/草稿）、截止时间、要求正文、满分、教师附件、已交附件、提交摘要与历史提交次数。',{courseId:schoolId,contentId:schoolId,includeAttachmentNames:z.boolean().optional().describe('是否返回已交附件名')});
+    addHostTool('bb_submit_assignment','bb-submit','用本人指定的绝对路径准备 BB 作业，返回校园页复查链接，由本人确认后才上传。可用原生 campus_submit_bb_assignment 时优先用原生工具，不能同时调用两者。重交需 resubmit，迟交需 allowLate，均不是授权。stopped_before_write 表示未提交；submitted 表示官方回读已核实；reported 表示校方已回复受理但官方回读尚未确认；uncertain 表示未收到明确回执、结果不明；rejected 表示校方明确拒绝。reported 与 uncertain 都只查官方记录核对，禁止自动重试或重复提交。',{
       courseId:schoolId,
       contentId:schoolId,
       filePaths:z.array(z.string().min(1).max(500)).min(1).max(10).describe('本机文件完整路径列表（1–10 个，总计最多 50 MiB）'),
@@ -1229,7 +1328,8 @@ function registerTools(server) {
           .describe('教师姓名筛选（可多位，要求同时授课）'),
         courseId: z.number().int().positive().max(100_000_000).optional().describe('评课社区课程 ID，传入后直接读取该课程详情'),
         limit: z.number().int().min(1).max(8).optional().describe('搜索最多返回的候选课程数，默认 5'),
-        reviewLimit: z.number().int().min(1).max(10).optional().describe('详情中最多返回的公开点评条数，默认 3'),
+        page: z.number().int().min(1).max(10_000).optional().describe('页码，从 1 开始；搜索模式传给评课社区搜索页，详情模式按 reviewLimit 对公开点评分页'),
+        reviewLimit: z.number().int().min(1).max(20).optional().describe('详情中每页最多返回的公开点评条数，默认 3'),
         excerptChars: z.number().int().min(80).max(1_000).optional().describe('每条点评摘录的最大字符数，默认 320')
       }),
       annotations: {
@@ -1238,7 +1338,7 @@ function registerTools(server) {
         idempotentHint: true
       }
     },
-    async ({ query, teachers, courseId, limit, reviewLimit, excerptChars }) => {
+    async ({ query, teachers, courseId, page, limit, reviewLimit, excerptChars }) => {
       const stateReply = await requestHost('plugin-state', {});
       if (stateReply.ok && Array.isArray(stateReply.value?.disabledBuiltins)
         && stateReply.value.disabledBuiltins.includes('reviews')) {
@@ -1252,6 +1352,7 @@ function registerTools(server) {
           query,
           teachers,
           courseId,
+          page,
           limit,
           reviewLimit,
           excerptChars

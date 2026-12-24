@@ -25,7 +25,7 @@ import { BbError } from './bb.mjs';
 import { getBuiltinPlugin, ownerPluginOfMcpOp } from './builtin-plugins.mjs';
 import { GradesError } from './grades.mjs';
 import { ExamsError } from './exams.mjs';
-import { CampusInputError, classifyError, classifyResultFault, makeFault, sanitizeFault } from './faults.mjs';
+import { CampusInputError, classifyError, classifyResultFault, isLibraryTimeout, makeFault, sanitizeFault } from './faults.mjs';
 import { isReportableKind, isReportableTool } from './issue-report.mjs';
 import { bbMaterialsLink, libraryPlanLink } from './result-links.mjs';
 import {
@@ -60,6 +60,8 @@ const EDIT_KEYS = [
   'date',
   'startTime',
   'endTime',
+  'endDate',
+  'allDay',
   'location',
   'notes',
   'done'
@@ -349,6 +351,21 @@ function timetableEntry(raw) {
   const location = sanitizeText(raw.location, 200) || sanitizeText(composite, 200);
   const allDay = raw.allDay === true || startTime == null;
   const time = startTime ? (endTime ? `${startTime}–${endTime}` : startTime) : null;
+  const courseCode = sanitizeText(raw.courseCode, 64);
+  const lessonCode = sanitizeText(raw.lessonCode, 64);
+  const teachers = Array.isArray(raw.teachers)
+    ? raw.teachers.map((name) => sanitizeText(name, 100)).filter(Boolean).slice(0, 20)
+    : [];
+  const teacher = sanitizeText(raw.teacher, 300) || teachers.join('、');
+  const credits = Number.isFinite(raw.credits) && raw.credits >= 0 && raw.credits <= 100 ? raw.credits : null;
+  const startUnit = Number.isSafeInteger(raw.startUnit) && raw.startUnit > 0 && raw.startUnit <= 24 ? raw.startUnit : null;
+  const endUnit = Number.isSafeInteger(raw.endUnit) && raw.endUnit > 0 && raw.endUnit <= 24 ? raw.endUnit : null;
+  const campus = sanitizeText(raw.campus, 120);
+  const building = sanitizeText(raw.building, 120);
+  const room = sanitizeText(raw.room, 120);
+  const weeks = Array.isArray(raw.weeks)
+    ? [...new Set(raw.weeks.filter((week) => Number.isSafeInteger(week) && week > 0))].sort((a, b) => a - b).slice(0, 100)
+    : [];
 
   return {
     title,
@@ -361,7 +378,18 @@ function timetableEntry(raw) {
     allDay,
     location,
     kind: raw.kind === 'exam' ? 'exam' : 'course',
-    source: '学校教务'
+    source: '学校教务',
+    ...(courseCode && { courseCode }),
+    ...(lessonCode && { lessonCode }),
+    ...(teachers.length > 0 && { teachers }),
+    ...(teacher && { teacher }),
+    ...(credits !== null && { credits }),
+    ...(startUnit !== null && { startUnit }),
+    ...(endUnit !== null && { endUnit }),
+    ...(campus && { campus }),
+    ...(building && { building }),
+    ...(room && { room }),
+    ...(weeks.length > 0 && { weeks })
   };
 }
 
@@ -416,13 +444,16 @@ function calendarEntry(raw, from, through) {
   const start = epochValue(raw.start);
   const end = epochValue(raw.end) ?? start;
   const date = exactDate(raw.date) ?? (start != null ? shDate(start) : null);
-  if (!date || date < from || date > through) return null;
+  const rawEndDate = exactDate(raw.endDate);
+  const endDate = rawEndDate && rawEndDate >= date ? rawEndDate : null;
+  if (!date || date > through || (endDate ?? date) < from) return null;
   const time = sanitizeText(raw.time, 24) || null;
   const entry = {
     id,
     kind: knownKind(raw.kind),
     title: sanitizeText(raw.title, 200),
     date,
+    ...(endDate && endDate > date ? { endDate } : {}),
     start,
     end,
     time,
@@ -449,6 +480,8 @@ function itemSummary(raw, notesLimit = 2_000) {
     date: exactDate(raw.date),
     startTime: clockText(raw.startTime),
     endTime: clockText(raw.endTime),
+    ...(exactDate(raw.endDate) && { endDate: exactDate(raw.endDate) }),
+    ...(raw.allDay === true && { allDay: true }),
     location: sanitizeText(raw.location, 200),
     notes: sanitizeText(raw.notes, notesLimit),
     done: raw.done === true,
@@ -567,6 +600,41 @@ function calendarList(campus, raw) {
   };
 }
 
+function calendarTrash(campus) {
+  let raw;
+  try {
+    raw = typeof campus?.trash === 'function' ? campus.trash() : { items: [], total: 0 };
+  } catch {
+    throw publicError('本地日程回收站暂时无法读取');
+  }
+  if (!raw || typeof raw !== 'object') return { state: 'unavailable', items: [], total: 0 };
+  const items = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw.items) ? raw.items : []) {
+    if (!item || typeof item !== 'object' || item.school === true || item.imported === true) continue;
+    const id = sanitizeText(item.id, 200);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const date = exactDate(item.date);
+    const endDate = exactDate(item.endDate);
+    const removedAt = epochValue(item.hiddenAt);
+    items.push({
+      id,
+      kind: knownKind(item.kind),
+      title: sanitizeText(item.title, 200),
+      ...(date && { date }),
+      ...(endDate && { endDate }),
+      allDay: item.allDay === true,
+      location: sanitizeText(item.location, 200),
+      notes: sanitizeText(item.notes, MAX_LIST_NOTES),
+      ...(removedAt != null && { removedAt }),
+      restorable: true
+    });
+    if (items.length >= MAX_HIDDEN) break;
+  }
+  return { state: 'ok', items, total: items.length };
+}
+
 function calendarEdit(campus, raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw publicError('日程操作格式无效');
@@ -655,7 +723,7 @@ function unavailableEdit() {
 /** Only Blackboard's own pages may be named as an assignment's review link. */
 const BB_REVIEW_URL = /^https:\/\/(?:www\.)?bb\.ustc\.edu\.cn\//;
 /** The only outcomes a direct submission may report; anything else is an unknown outcome. */
-const BB_SUBMIT_STATES = new Set(['submitted', 'uncertain', 'stopped_before_write']);
+const BB_SUBMIT_STATES = new Set(['submitted', 'reported', 'rejected', 'uncertain', 'stopped_before_write']);
 
 /**
  * The assignment a Blackboard result may name.  Attachment paths, file details,
@@ -681,7 +749,8 @@ export function libraryFeedback(result) {
     output.plan=summary;
   }
   if(result.state==='ready') output.review=libraryPlanLink(result.planId);
-  if(result.state==='uncertain') output.message='预约状态暂未核实，请先查询本人预约记录。';
+  if(result.state==='reported') output.message='西区图书馆已回复受理，尚未在本人官方预约记录中复查；请先查询本人预约记录确认，不要重复提交。';
+  if(result.state==='uncertain') output.message='预约状态暂未核实，请先查询本人预约记录，不要重复提交。';
   return output;
 }
 
@@ -722,6 +791,9 @@ export function createHostHandlers(ctx) {
   );
   handlers['calendar-edit'] = (args) => (
     ctx?.ustcCampus ? calendarEdit(ctx.ustcCampus, args) : unavailableEdit()
+  );
+  handlers['calendar-trash'] = () => (
+    ctx?.ustcCampus ? calendarTrash(ctx.ustcCampus) : { state: 'unavailable', items: [], total: 0 }
   );
   if (typeof ctx?.ustcCampus?.plan === 'function') {
     for (const name of Object.keys(queries)) handlers[name] = args => {
@@ -797,8 +869,24 @@ export function createHostHandlers(ctx) {
     handlers['school-exams'] = async args => {
       const {from,through} = boundedRange(args);
       const result = await ctx.ustcExams.read({from,through});
-      const entries=result.entries.slice(0,100).map(({title,date,startTime,endTime,location,examType})=>({title,date,startTime,endTime,location,examType}));
-      return {...result,entries,complete:result.complete&&entries.length===result.entries.length};
+      const project = ({title,date,startTime,endTime,location,examType,seat,teacher,courseCode}) => ({
+        title,
+        ...(date && {date}),
+        ...(startTime && {startTime}),
+        ...(endTime && {endTime}),
+        ...(location && {location}),
+        ...(examType && {examType}),
+        ...(seat && {seat}),
+        ...(teacher && {teacher}),
+        ...(courseCode && {courseCode})
+      });
+      const entries=result.entries.slice(0,100).map(project);
+      const unscheduledExams = Array.isArray(result.unscheduledExams)
+        ? result.unscheduledExams.slice(0,100).map(item => ({...project(item), unscheduled: true}))
+        : undefined;
+      return {...result,entries,
+        ...(unscheduledExams && {unscheduledExams}),
+        complete:result.complete&&entries.length===result.entries.length};
     };
   }
   if (ctx?.ustcTransit) handlers['campus-shuttle'] = ({fromCampus,toCampus,date,scheduleType}) => ctx.ustcTransit.read({fromCampus,toCampus,date,scheduleType});
@@ -881,11 +969,12 @@ export function createHostHandlers(ctx) {
     handlers['feedback-fault'] = (args = {}) => {
       if (!args || typeof args !== 'object' || Array.isArray(args)) return { ok: false };
       const keys = Object.keys(args);
-      if (keys.length !== 2 || !Object.hasOwn(args, 'tool') || !Object.hasOwn(args, 'kind')) return { ok: false };
-      const { tool, kind } = args;
+      const { tool, kind, code } = args;
+      const staged = Object.hasOwn(args, 'code') && isLibraryTimeout(tool, kind, code);
+      if (keys.length !== (staged ? 3 : 2) || !Object.hasOwn(args, 'tool') || !Object.hasOwn(args, 'kind')) return { ok: false };
       if (!isReportableTool(tool) || !isReportableKind(kind)) return { ok: false };
       try {
-        const pending = observeFault(tool, makeFault(kind));
+        const pending = observeFault(tool, makeFault(kind, staged ? code : null));
         if (pending && typeof pending.catch === 'function') pending.catch(() => {});
       } catch {
         /* a feedback observer failure never blocks the MCP tool or recurses */

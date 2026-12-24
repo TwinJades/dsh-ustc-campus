@@ -457,8 +457,12 @@ test('changed originals, deadlines during upload, and extra readback files stop 
   assert.equal(b.state.posts.length,0);
   const c=harness({worksResults:[{...oldFile,urls:'/upload/1.pdf'},oldFile]});
   const single=await c.works.prepare({itemId:ITEM_ID});
-  assert.equal((await c.works.submit({planId:single.planId,worksName:'原作',files:files('旧.pdf')})).state,'uncertain');
-  assert.equal((await c.works.prepare({itemId:ITEM_ID,mode:'edit',channel:'chat'})).planId,single.planId);
+  const unconfirmed=await c.works.submit({planId:single.planId,worksName:'原作',files:files('旧.pdf')});
+  assert.equal(unconfirmed.state,'reported');
+  assert.equal(unconfirmed.accepted,true);
+  const reused=await c.works.prepare({itemId:ITEM_ID,mode:'edit',channel:'chat'});
+  assert.equal(reused.planId,single.planId);
+  assert.equal(reused.state,'reported');
   assert.equal(c.state.posts.length,1);
 });
 test('prepare fails closed on incomplete, excessive or failed scans and disconnected sessions', async () => {
@@ -805,17 +809,18 @@ test('pending view reads fresh records, only unlocks on a match and never writes
   const args = { itemId: ITEM_ID, channel: 'chat' };
   const plan = await works.prepare(args);
   const result = await works.submit({ planId: plan.planId, channel: 'chat', worksName: '作品', files: files('稿件.pdf') });
-  assert.equal(result.state, 'uncertain');
+  assert.equal(result.state, 'reported');
+  assert.equal(result.accepted, true);
   const read = () => works.prepare({ ...args, mode: 'view' });
-  assert.equal((await read()).state, 'uncertain');
+  assert.equal((await read()).state, 'reported');
   state.records = [workRecord({ workStatus: 1 })];
   const row = { itemId: ITEM_ID, worksName: '作品', attaName: '稿件0.pdf', sort: 0, urls: '/upload/1.pdf' };
   for (const change of [{ sort: 1 }, { sort: undefined }, { sort: -1 }, { attaName: '稿件1.pdf' }, { urls: '/upload/other.pdf' }, { worksName: '其他' }]) {
     state.worksResults = [{ ...row, ...change }];
     const pending = await read();
-    assert.equal(pending.state, 'uncertain');
+    assert.equal(pending.state, 'reported');
     assert.equal(pending.existing.filenames[0], state.worksResults[0].attaName);
-    assert.equal((await works.prepare({ ...args, mode: 'edit' })).state, 'uncertain');
+    assert.equal((await works.prepare({ ...args, mode: 'edit' })).state, 'reported');
     assertNoPrivate(pending);
   }
   state.worksResults = [row];
@@ -868,7 +873,7 @@ test('readback verification requires matching title, names and URLs and retries 
     const { works, state } = harness({ worksResults: [mismatch] });
     const plan = await works.prepare({ itemId: ITEM_ID });
     const result = await works.submit({ planId: plan.planId, worksName: '我的作品', files: files() });
-    assert.equal(result.state, 'uncertain');
+    assert.equal(result.state, 'reported');
     assert.equal(result.accepted, true);
     assert.equal(result.requestSent, true);
     assert.equal(state.posts.length, 1);
@@ -896,7 +901,8 @@ test('readback verification requires matching title, names and URLs and retries 
   const readResult = await disconnectedRead.works.submit({
     planId: readPlan.planId, worksName: '我的作品', files: files()
   });
-  assert.equal(readResult.state, 'uncertain');
+  assert.equal(readResult.state, 'reported');
+  assert.equal(readResult.accepted, true);
   assert.equal(disconnectedRead.state.workQueries.length, 1);
 });
 
@@ -976,7 +982,8 @@ test('signal cancellation before or during writes stops further writes and keeps
   const postCancelled = await duringPost.works.submit({
     planId: postPlan.planId, worksName: '标题', files: files()
   }, postController.signal);
-  assert.equal(postCancelled.state, 'uncertain');
+  assert.equal(postCancelled.state, 'reported');
+  assert.equal(postCancelled.accepted, true);
   assert.equal(postCancelled.requestSent, true);
   assert.equal(duringPost.state.posts.length, 1);
   assert.equal(duringPost.state.uploads.length, 2);
@@ -1048,7 +1055,8 @@ test('clear and epoch changes during prepare or submit prevent stale writes', as
   const postUncertain = await postClear.works.submit({
     planId: postPlan.planId, worksName: '标题', files: files()
   });
-  assert.equal(postUncertain.state, 'uncertain');
+  assert.equal(postUncertain.state, 'reported');
+  assert.equal(postUncertain.accepted, true);
   assert.equal(postUncertain.requestSent, true);
   assert.equal(postClear.state.posts.length, 1);
   assert.equal(postClear.state.workQueries.length, 0);

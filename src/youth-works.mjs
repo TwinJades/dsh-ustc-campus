@@ -285,7 +285,7 @@ export function createYouthWorks({
         plan.state = 'expired';
         plan.message = '二课作品提交计划已过期，请重新准备。';
       }
-      if (plans.size > MAX_PLANS && !plan.busy && plan.state !== 'executing' && plan.state !== 'uncertain') {
+      if (plans.size > MAX_PLANS && !plan.busy && plan.state !== 'executing' && plan.state !== 'uncertain' && plan.state !== 'reported') {
         plans.delete(id);
       }
     }
@@ -293,7 +293,7 @@ export function createYouthWorks({
 
   function findActiveForItem(itemId) {
     for (const plan of plans.values()) {
-      if (plan.itemId === itemId && (plan.busy || plan.state === 'executing' || plan.state === 'uncertain')) return plan;
+      if (plan.itemId === itemId && (plan.busy || plan.state === 'executing' || plan.state === 'uncertain' || plan.state === 'reported')) return plan;
     }
     return null;
   }
@@ -483,7 +483,7 @@ export function createYouthWorks({
     }
     const latest = findActiveForItem(id);
     if (latest) {
-      if (latest !== existing || latest.busy || latest.state !== 'uncertain') return activeResult(latest);
+      if (latest !== existing || latest.busy || (latest.state !== 'uncertain' && latest.state !== 'reported')) return activeResult(latest);
       if (res.kind === 'ok' && latest.submission && matchesSubmission(res.original, latest)) {
         markVerified(latest);
         return view(latest, { existing: publicWork(res.original), mode: 'view' });
@@ -755,10 +755,10 @@ export function createYouthWorks({
         const verified = await verifyReadOnly(context, session.token, plan, options, signal, epoch);
         if (verified === 'verified') return { kind: 'verified', accepted: true };
         return {
-          kind: 'uncertain',
+          kind: 'reported',
           accepted: true,
           reason: verified === 'interrupted' ? 'verify_interrupted' : 'unverified',
-          message: '请求已受理，尚未在官方作品记录中核实；请稍后核对状态，避免重复提交。'
+          message: '二课平台已回复受理，尚未在官方作品记录中复查；请稍后核对状态，避免重复提交。'
         };
       });
 
@@ -771,6 +771,16 @@ export function createYouthWorks({
             accepted: true,
             verifiedAt: clockMs(),
             message: '已在青春科大作品记录中核实提交成功。'
+          });
+        }
+        if (exec.kind === 'reported') {
+          return failureResult('reported', {
+            planId,
+            itemId: plan.itemId,
+            requestSent: plan.requestSent,
+            accepted: true,
+            ...(exec.reason ? { reason: exec.reason } : {}),
+            message: '计划已失效；校方已回复受理，但尚未在官方作品记录中复查，请在青春科大作品记录中核对，避免重复提交。'
           });
         }
         if (exec.kind === 'uncertain' || addDispatched) {
@@ -809,6 +819,13 @@ export function createYouthWorks({
 
       if (exec.kind === 'verified') {
         markVerified(plan);
+        return view(plan);
+      }
+      if (exec.kind === 'reported') {
+        plan.state = 'reported';
+        plan.accepted = true;
+        plan.reason = exec.reason ?? 'unverified';
+        plan.message = exec.message;
         return view(plan);
       }
       if (exec.kind === 'uncertain') {
@@ -931,7 +948,7 @@ export function createYouthWorks({
         message: '找不到此二课作品提交计划，或计划已过期。'
       });
     }
-    if (plan.state !== 'uncertain' || plan.busy || !plan.submission) return view(plan);
+    if ((plan.state !== 'uncertain' && plan.state !== 'reported') || plan.busy || !plan.submission) return view(plan);
 
     const epoch = generation;
     const res = await runWithContext(async (context) => {
@@ -964,7 +981,7 @@ export function createYouthWorks({
         message: '找不到此二课作品提交计划，或计划已过期。'
       });
     }
-    if (res.kind === 'verified' && plan.state === 'uncertain') markVerified(plan);
+    if (res.kind === 'verified' && (plan.state === 'uncertain' || plan.state === 'reported')) markVerified(plan);
     return view(plan);
   }
 

@@ -87,7 +87,12 @@ function normalizeIndex(raw) {
     courses.push({
       code,
       name,
-      hasResources: entry.has_resources === true || entry.hasResources === true
+      hasResources: entry.has_resources === true || entry.hasResources === true,
+      kind: sanitizeText(String(entry.kind ?? ''), 60) || null,
+      tags: Array.isArray(entry.tags)
+        ? entry.tags.map((tag) => sanitizeText(String(tag), 40)).filter(Boolean).slice(0, 20)
+        : [],
+      verifiedAt: sanitizeText(String(entry.verified_at ?? entry.verifiedAt ?? ''), 40) || null
     });
     if (courses.length >= 5000) break;
   }
@@ -170,6 +175,12 @@ function makeResult(status, message, extra = {}) {
     cached: extra.cached === true,
     message,
     source: extra.source ?? sourceMeta(null, null),
+    coursesTotal: extra.coursesTotal ?? 0,
+    coursesWithResources: extra.coursesWithResources ?? 0,
+    coursesReturned: extra.coursesReturned ?? 0,
+    coursesTruncated: extra.coursesTruncated === true,
+    resourcesTruncated: extra.resourcesTruncated === true,
+    locationsTruncated: extra.locationsTruncated === true,
     ...(extra.fault ? { fault: extra.fault } : {})
   };
 }
@@ -250,7 +261,10 @@ function courseSummary(course) {
   return {
     code: course.code,
     name: course.name,
-    hasResources: course.hasResources === true
+    hasResources: course.hasResources === true,
+    kind: course.kind ?? null,
+    tags: [...(course.tags ?? [])],
+    verifiedAt: course.verifiedAt ?? null
   };
 }
 
@@ -510,6 +524,12 @@ export function createMaterials(options = {}) {
     });
 
     const coursesOut = matches.slice(0, MAX_COURSES_RETURNED).map(courseSummary);
+    const courseMeta = {
+      coursesTotal: matches.length,
+      coursesWithResources: matches.filter((course) => course.hasResources === true).length,
+      coursesReturned: coursesOut.length,
+      coursesTruncated: matches.length > coursesOut.length
+    };
     const cacheNote =
       indexInfo.cached && (indexInfo.error || now() - (indexInfo.fetchedAt ?? 0) >= INDEX_TTL)
         ? '（课程目录来自缓存）'
@@ -527,7 +547,8 @@ export function createMaterials(options = {}) {
       return makeResult('not-found', message, {
         courses: [],
         cached: indexInfo.cached,
-        source: sourceMeta(indexInfo, null)
+        source: sourceMeta(indexInfo, null),
+        ...courseMeta
       });
     }
 
@@ -546,7 +567,8 @@ export function createMaterials(options = {}) {
         return makeResult('no-resources', `「${text}」匹配的课程均未收录可用资料${courseSuffix}。`, {
           courses: coursesOut,
           cached: indexInfo.cached,
-          source: sourceMeta(indexInfo, null)
+          source: sourceMeta(indexInfo, null),
+          ...courseMeta
         });
       } else {
         const shown = Math.min(8, coursesOut.length);
@@ -559,7 +581,8 @@ export function createMaterials(options = {}) {
           {
             courses: coursesOut,
             cached: indexInfo.cached,
-            source: sourceMeta(indexInfo, null)
+            source: sourceMeta(indexInfo, null),
+            ...courseMeta
           }
         );
       }
@@ -572,7 +595,8 @@ export function createMaterials(options = {}) {
         {
           courses: coursesOut,
           cached: indexInfo.cached,
-          source: sourceMeta(indexInfo, null)
+          source: sourceMeta(indexInfo, null),
+          ...courseMeta
         }
       );
     }
@@ -591,10 +615,17 @@ export function createMaterials(options = {}) {
         courses: coursesOut,
         cached: false,
         source: sourceMeta(indexInfo, null, error),
-        fault: classifyError(error, offline ? 'network' : 'upstream')
+        fault: classifyError(error, offline ? 'network' : 'upstream'),
+        ...courseMeta
       });
     }
 
+    const selectedSummary = coursesOut.find((course) => course.code === selected.code);
+    if (selectedSummary && courseInfo.data) {
+      selectedSummary.kind = courseInfo.data.kind;
+      selectedSummary.tags = [...courseInfo.data.tags];
+      selectedSummary.verifiedAt = courseInfo.data.verifiedAt;
+    }
     const built = buildResources(courseInfo.data);
     const resources = built.resources;
     const source = sourceMeta(indexInfo, courseInfo);
@@ -627,7 +658,10 @@ export function createMaterials(options = {}) {
         courses: coursesOut,
         resources: [],
         cached,
-        source
+        source,
+        ...courseMeta,
+        resourcesTruncated: built.truncatedResources,
+        locationsTruncated: built.truncatedLocations
       });
     }
 
@@ -636,7 +670,10 @@ export function createMaterials(options = {}) {
       courses: coursesOut,
       resources,
       cached,
-      source
+      source,
+      ...courseMeta,
+      resourcesTruncated: built.truncatedResources,
+      locationsTruncated: built.truncatedLocations
     });
   }
 

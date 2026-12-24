@@ -2633,7 +2633,7 @@ test('PluginsView renders MdSwitch on both builtin and installed external plugin
             pluginState,
             builtin: [
               { id: 'agenda', name: '日程与本地待办', summary: '周历', category: '日程', tab: 'agenda', tier: 'builtin', enabled: true },
-              { id: 'campus-guides', name: '校园办事指南与网站导航', summary: '指南', category: '服务', tab: 'services', tier: 'builtin', enabled: true }
+              { id: 'reviews', name: '评课社区', summary: '课程评价', category: '学习', tab: 'services', tier: 'builtin', enabled: true }
             ],
             connected: [{ id: 'dsh-ustc-notifai', name: 'NotifAI', summary: '通知', status: 'active' }],
             installed: [{ id: 'dsh-ustc-notifai', version: '1.0.0-beta.1', enabled: true, removable: true, connected: true }],
@@ -2701,7 +2701,7 @@ test('PluginsView renders MdSwitch on both builtin and installed external plugin
   await runner.flushEffects();
   await runner.settle();
 
-  // Toggle builtin plugin `campus-guides` off
+  // Toggle the built-in reviews module off.
   tree = expandTree(runner.render(PluginsView, props));
   const switchesAfterExt = runner.find(tree, n => n.type === 'input' && n.props?.role === 'switch');
   await switchesAfterExt[2].props.onChange({ target: { checked: false } });
@@ -2710,10 +2710,10 @@ test('PluginsView renders MdSwitch on both builtin and installed external plugin
 
   assert.deepEqual(toggleOps, [
     { kind: 'external', id: 'dsh-ustc-notifai', enabled: false },
-    { kind: 'builtin', id: 'campus-guides', enabled: false }
+    { kind: 'builtin', id: 'reviews', enabled: false }
   ]);
   assert.deepEqual(stateChanges.at(-1), {
-    disabledBuiltins: ['campus-guides'],
+    disabledBuiltins: ['reviews'],
     disabledExternals: ['dsh-ustc-notifai']
   });
   tree = expandTree(runner.render(PluginsView, props));
@@ -2731,7 +2731,7 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
     accountVersion: 0,
     recoveryVersion: 0,
     schoolStatus: { state: 'signed_out' },
-    disabledBuiltins: new Set(['transit', 'campus-guides', 'academics']),
+    disabledBuiltins: new Set(['transit', 'academics']),
     disabledExternals: new Set()
   };
   const svTree = expandTree(servicesRunner.mount(ServicesView, svProps), 3);
@@ -2759,7 +2759,7 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
   assert.equal(noMaterialsText.includes('也西书架'), false);
   assert.equal(noMaterialsText.includes('评课社区'), true);
 
-  // CampusApp hides disabled tabs and keeps `plugins` tab even if all 10 built-ins are disabled
+  // CampusApp keeps the plugins tab even when all built-ins are disabled.
   const appRunner = createHookRunner();
   const sharedGlobal = {};
   const extCode = await bundleClientModule('src/client/ext-ui.mjs');
@@ -2773,9 +2773,9 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
   });
   try {
     const appCode = await bundleClientModule('src/client/CampusApp.jsx');
-    const allTenBuiltins = [
+    const allBuiltins = [
       'agenda', 'feed', 'academics', 'blackboard', 'youth',
-      'library', 'transit', 'materials', 'reviews', 'campus-guides'
+      'library', 'transit', 'materials', 'reviews'
     ];
     const fetch = async (_url, init) => {
       const { op } = JSON.parse(init.body);
@@ -2785,7 +2785,7 @@ test('ServicesView and CampusApp hide disabled builtin modules, owned quick link
           status: 200,
           json: async () => ({
             value: {
-              disabledBuiltins: allTenBuiltins,
+              disabledBuiltins: allBuiltins,
               disabledExternals: ['dsh-ustc-notifai']
             }
           })

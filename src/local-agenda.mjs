@@ -234,7 +234,11 @@ export function createLocalAgenda({ read, write, storageIssues, now, savedEvents
       throw error;
     }
   }
-  return { agenda, importCalendar, forgetCalendar, setDemoAgenda, mutateItem, findItems, visibleYouthTasks,
+  function trash() {
+    const result = localItems.trash();
+    return { ...result, warnings: [...new Set([...storageIssues.values(), ...result.warnings])] };
+  }
+  return { agenda, importCalendar, forgetCalendar, setDemoAgenda, mutateItem, findItems, trash, visibleYouthTasks,
     validateAgendaRange: range, localTaskBoard: localItems.taskBoard,
     setOwner(accountKey) {
       localItems.setOwner(accountKey ? createHash('sha256').update(accountKey).digest('hex') : 'signed-out');

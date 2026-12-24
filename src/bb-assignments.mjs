@@ -18,10 +18,12 @@ function assignmentView(item, extra = {}) {
   const url = typeof item.url === 'string' && BB_URL.test(item.url) ? item.url : null;
   const submittedAt = typeof item.submittedAt === 'string' ? item.submittedAt.trim().slice(0, 200) : '';
   const submittedAtMs = Number.isFinite(item.submittedAtMs) ? item.submittedAtMs : undefined;
+  const description = typeof item.description === 'string' ? item.description.trim().slice(0, 300) : '';
   return {
     id: item.id,
     kind: 'assignment',
-    status: ['draft_present','not_submitted','historical_attempt_present'].includes(item.status) ? item.status : 'unknown',
+    status: ['draft_present','not_submitted','historical_attempt_present','submitted'].includes(item.status)
+      ? item.status : 'unknown',
     title,
     courseTitle: typeof item.courseTitle === 'string' ? item.courseTitle.trim().slice(0, 300) : '',
     source: 'Blackboard',
@@ -29,6 +31,15 @@ function assignmentView(item, extra = {}) {
     date: due[1],
     time: due[2],
     ...(url ? { url } : {}),
+    ...(description ? { description } : {}),
+    ...(Number.isFinite(item.pointsPossible) && item.pointsPossible >= 0 ? { pointsPossible: item.pointsPossible } : {}),
+    ...(Number.isSafeInteger(item.instructorAttachmentCount) && item.instructorAttachmentCount >= 0
+      ? { instructorAttachmentCount: item.instructorAttachmentCount } : {}),
+    ...(Number.isSafeInteger(item.attachmentCount) && item.attachmentCount >= 0
+      ? { attachmentCount: item.attachmentCount } : {}),
+    ...(typeof item.lateLabelPresent === 'boolean' ? { lateLabelPresent: item.lateLabelPresent } : {}),
+    ...(Number.isSafeInteger(item.submissionAttemptCount) && item.submissionAttemptCount >= 0
+      ? { submissionAttemptCount: item.submissionAttemptCount } : {}),
     ...(submittedAt ? { submittedAt } : {}),
     ...(submittedAtMs === undefined ? {} : { submittedAtMs }),
     ...extra
@@ -46,7 +57,7 @@ export function assignmentBoard(snapshotItems, completedRecords, term) {
   for (const item of Array.isArray(snapshotItems) ? snapshotItems : []) {
     if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
     const view = assignmentView(item);
-    if (view) current.set(item.id, { view, submitted: item.submitted === true });
+    if (view) current.set(item.id, { view, submitted: item.submitted === true || item.status === 'submitted' });
   }
   const done = new Map();
   for (const record of Array.isArray(completedRecords) ? completedRecords : []) {

@@ -1,5 +1,5 @@
 import { DAY } from './calendar.mjs';
-import { classifyError, makeFault } from './faults.mjs';
+import { classifyError, LIBRARY_TIMEOUT_CODES, makeFault } from './faults.mjs';
 
 // Freshness, acceptance and failure rules for every synced source. When a
 // source is read, and for which owner, stays in account-data.
@@ -54,7 +54,8 @@ export function supplementFailure(error) {
 export function withLibraryFault(key, snapshot, schoolState) {
   if (key === ASSIGNMENT_CACHE || snapshot?.complete === true || schoolState !== 'connected' || snapshot?.state === 'pending') return snapshot;
   const timeout = snapshot?.reason === 'timeout' || snapshot?.state === 'timeout' || snapshot?.fault?.category === 'timeout';
-  const fault = timeout ? makeFault('timeout','library_timeout')
+  const stage = snapshot?.fault?.code;
+  const fault = timeout ? makeFault('timeout', LIBRARY_TIMEOUT_CODES.includes(stage) ? stage : 'library_timeout')
     : snapshot?.state === 'not_connected' ? makeFault('degraded','library_not_connected')
     : snapshot?.reason === 'incomplete' || usable(snapshot) ? makeFault('degraded','library_incomplete')
     : makeFault('upstream','library_upstream');

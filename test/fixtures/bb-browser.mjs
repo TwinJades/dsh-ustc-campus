@@ -75,6 +75,7 @@ export function createFake({ assignmentIds } = {}) {
     comment: '',
     views: 0,
     downloads: 0,
+    postJson: null,
   };
   const responsePromise = new Promise((resolve) => { sim.resolveResponse = resolve; });
 
@@ -219,7 +220,8 @@ function makeRoute(request, sim, responsePromise) {
       const value = {
         url: () => absolute(POST_URL),
         status: () => sim.postStatus ?? 200,
-        request: () => ({ method: () => 'POST' })
+        request: () => ({ method: () => 'POST' }),
+        json: async () => sim.postJson
       };
       sim.resolveResponse?.(value);
     },

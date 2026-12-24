@@ -464,6 +464,44 @@ test('hs-library records rejected responses and recovers uncertain submissions r
   assert.equal(netHarness.posts.length, 1, 'status recovery must be strictly read-only');
 });
 
+test('hs-library reports an accepted POST before readback confirms it and recovers via status', async () => {
+  const harness = createHarness({ loggedInInitially: true, verifyLag: 10 });
+  const plan = await harness.hs.prepareBooking({
+    groupId: 1,
+    partitionId: 38,
+    resId: 875,
+    date: '2026-12-03',
+    startTime: '14:00',
+    endTime: '16:00'
+  });
+  const pending = await harness.hs.confirm({ planId: plan.planId }, async () => 'approved');
+  assert.equal(pending.state, 'reported');
+  assert.equal(pending.accepted, true);
+  assert.equal(pending.requestSent, true);
+  assert.match(pending.message, /受理|复查/);
+  assert.equal(harness.posts.length, 1);
+
+  const before = await harness.hs.status({ planId: plan.planId });
+  assert.equal(before.state, 'reported');
+  assert.equal(before.accepted, true);
+  assert.equal(harness.posts.length, 1);
+
+  harness.state.history.unshift({
+    appointmentId: 9030,
+    dateName: '2026-12-03',
+    startTime: '14:00',
+    endTime: '16:00',
+    partionName: '单人研讨室',
+    resourceName: '510B',
+    appointmentState: 3
+  });
+  const verified = await harness.hs.status({ planId: plan.planId });
+  assert.equal(verified.state, 'verified');
+  assert.equal(verified.accepted, true);
+  assert.equal(verified.reservation.appointmentId, 9030);
+  assert.equal(harness.posts.length, 1, 'status recovery must be strictly read-only');
+});
+
 test('hs-library supports booking directly by roomCode and cancelling by date + roomCode', async () => {
   const { hs, posts } = createHarness({ loggedInInitially: true });
 

@@ -5,7 +5,7 @@ for (const [key, names] of Object.entries({
   school_login: 'school-login school-summary school-logout school-credentials-save school-credentials-forget school-install-browser bb-login',
   agenda: 'agenda agenda-local item-mutate item-find import forget save bb-todo',
   feed: 'feed refresh feed-profile feed-profile-identity feed-custom-list feed-custom-add feed-custom-remove feed-tune',
-  services: 'grade-read grade-terms school-exams campus-shuttle',
+  grade_read: 'grade-read', grade_terms: 'grade-terms', school_exams: 'school-exams', campus_shuttle: 'campus-shuttle',
   training_plan: 'plan-read', updater: 'plugin-check-update plugin-apply-update plugin-rollback plugin-set-beta',
   youth: 'youth-detail youth-list youth-credits youth-prepare youth-confirm youth-work-prepare youth-work-submit youth-work-status',
   bb_upload: 'bb-upload bb-decide',

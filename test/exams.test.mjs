@@ -158,6 +158,28 @@ test('read discovers the student id, requests only the fixed exam fragment and e
   assert.equal(serialized.includes('course table'), false, 'course-table body leaked');
 });
 
+test('direct 200 course-table entry reads the student id from inline scripts and ignores login notes', async () => {
+  const entryHtml = `<!doctype html><html><head><script>
+// 换账号登录检测（旧接口 302→/ucas-sso/login→401）
+var dataId = ${STUDENT_ID};
+var studentId = ${STUDENT_ID};
+var currentURI = '/for-std/course-table/info/${STUDENT_ID}';
+</script></head><body>课表</body></html>`;
+  const { exams, calls } = makeExams(fixture({
+    courseTable: (url) => htmlResponse(url.href, entryHtml)
+  }));
+
+  const result = await exams.read({ from: '2026-11-01', through: '2026-11-30' });
+
+  assert.equal(result.state, 'ok');
+  assert.equal(result.count, 1);
+  assert.deepEqual(
+    calls.map((call) => call.url.pathname),
+    [COURSE_TABLE_PATH, EXAM_INFO_PATH]
+  );
+  assert.equal(JSON.stringify(result).includes(STUDENT_ID), false, 'student id leaked');
+});
+
 test('read keeps the same-date and full-date end formats and includes interval boundaries', async () => {
   const { exams } = makeExams();
 
@@ -280,6 +302,31 @@ test('empty exam table is an explicit empty result, not an error', async () => {
   assert.deepEqual(result.entries, []);
 });
 
+test('exams parse seat, teacher and course code and keep unannounced rows listed', async () => {
+  const headers = [...HEADERS, '座位号', '任课教师', '课程编号'];
+  const table = examTable([
+    ['A.01', '期末考试', '线性代数', '2026-11-07 14:30~16:30', '101', '一教', '东区', '闭卷', 'A12', '李老师', 'MATH1009'],
+    ['A.02', '期末考试', '待定课程', '待定', '', '', '', '另行通知', 'B03', '王老师', 'PHYS1001']
+  ], headers);
+  const { exams } = makeExams(fixture({ table }));
+  const result = await exams.read({ from: '2026-11-01', through: '2026-11-30' });
+  assert.equal(result.state, 'ok');
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].seat, 'A12');
+  assert.equal(result.entries[0].teacher, '李老师');
+  assert.equal(result.entries[0].courseCode, 'MATH1009');
+  assert.equal(result.entries[0].note, '闭卷');
+  assert.equal(result.unscheduled, 1);
+  assert.equal(result.unscheduledExams.length, 1);
+  const pending = result.unscheduledExams[0];
+  assert.equal(pending.title, '待定课程');
+  assert.equal(pending.unscheduled, true);
+  assert.equal(pending.seat, 'B03');
+  assert.equal(pending.teacher, '王老师');
+  assert.equal(pending.courseCode, 'PHYS1001');
+  assert.equal(pending.note, '另行通知');
+});
+
 test('an unchanged old cache is not invented when the table or headers disappear', async () => {
   const noTable = makeExams(fixture({ table: '<html><body>changed</body></html>' })).exams;
   await expectCode(noTable.read({ from: '2026-11-01', through: '2026-11-30' }), 'incompatible');
@@ -356,6 +403,12 @@ test('login, permission and server failures are classified', async () => {
     info: (url) => htmlResponse(url.href, '<html><body><input type="password"></body></html>')
   })).exams;
   await expectCode(loginHtml.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');
+
+  const loginTitle = makeExams(fixture({
+    courseTable: (url) => htmlResponse(url.href,
+      '<html><head><title>统一身份认证登录</title></head><body>请登录</body></html>')
+  })).exams;
+  await expectCode(loginTitle.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');
 
   const unauthorized = makeExams(() => response('https://jw.ustc.edu.cn/', { status: 401 })).exams;
   await expectCode(unauthorized.read({ from: '2026-11-01', through: '2026-11-30' }), 'authentication_required');

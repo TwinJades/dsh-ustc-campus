@@ -104,6 +104,108 @@ function scoreOrNull(value) {
   return cleanText(value, 64) || null;
 }
 
+function personText(...values) {
+  for (const value of values) {
+    if (Array.isArray(value)) {
+      const parts = value.map((item) => {
+        if (isPlainObject(item)) {
+          return cleanText(firstText(item.nameZh, item.name, item.teacherName, item.label), 100);
+        }
+        return typeof item === 'number' && Number.isFinite(item) ? String(item) : cleanText(item, 100);
+      }).filter(Boolean);
+      if (parts.length > 0) return parts.join('、').slice(0, 200);
+      continue;
+    }
+    const text = cleanText(firstText(value), 200);
+    if (text) return text;
+  }
+  return '';
+}
+
+function normalizeScoreDetails(value) {
+  if (value === undefined || value === null) return null;
+  let items;
+  if (Array.isArray(value)) {
+    items = value;
+  } else if (isPlainObject(value)) {
+    let nested = null;
+    for (const key of ['items', 'list', 'rows', 'details', 'components', 'scores', 'parts']) {
+      if (Array.isArray(value[key])) { nested = value[key]; break; }
+    }
+    if (nested !== null) {
+      items = nested;
+    } else {
+      const entries = Object.entries(value);
+      if (entries.length > 0 && entries.every(([, entry]) => typeof entry === 'number'
+        || typeof entry === 'string' || isPlainObject(entry))) {
+        items = entries.map(([key, entry]) => (isPlainObject(entry) ? { name: key, ...entry } : { name: key, score: entry }));
+      } else {
+        items = [value];
+      }
+    }
+  } else {
+    const scalar = scoreOrNull(value);
+    return scalar ? [{ score: scalar }] : null;
+  }
+  const out = [];
+  for (const item of items.slice(0, 100)) {
+    if (typeof item === 'string' || typeof item === 'number') {
+      const score = scoreOrNull(item);
+      if (score) out.push({ score });
+      continue;
+    }
+    if (!isPlainObject(item)) continue;
+    const entry = {};
+    const name = cleanText(firstText(item.name, item.label, item.title, item.itemName,
+      item.component, item.part, item.type, item.category, item.examType), 100);
+    if (name) entry.name = name;
+    const score = cleanText(firstText(item.score, item.scoreCh, item.value, item.grade,
+      item.mark, item.result, item.level, item.scoreText), 100);
+    if (score) entry.score = score;
+    const weight = numberOrNull(item.weight ?? item.ratio ?? item.percent ?? item.proportion);
+    if (weight !== null) entry.weight = weight;
+    const max = numberOrNull(item.max ?? item.maxScore ?? item.fullScore ?? item.total);
+    if (max !== null) entry.max = max;
+    const note = cleanText(firstText(item.note, item.remark), 200);
+    if (note) entry.note = note;
+    if (Object.keys(entry).length > 0) out.push(entry);
+  }
+  return out.length > 0 ? out : null;
+}
+
+function summarizeGradeRows(rows) {
+  let credits = 0;
+  let attemptedCredits = 0;
+  let weighted = 0;
+  let gpaCredits = 0;
+  let gpaCourseCount = 0;
+  let hiddenCount = 0;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    if (row.visible !== true) { hiddenCount += 1; continue; }
+    if (typeof row.credits === 'number' && row.credits > 0) {
+      attemptedCredits += row.credits;
+      if (row.passed === true) credits += row.credits;
+      if (typeof row.gradePoint === 'number' && Number.isFinite(row.gradePoint)) {
+        weighted += row.credits * row.gradePoint;
+        gpaCredits += row.credits;
+        gpaCourseCount += 1;
+      }
+    }
+  }
+  const round = (value, digits) => Math.round(value * 10 ** digits) / 10 ** digits;
+  return {
+    courseCount: rows.length,
+    visibleCount: rows.length - hiddenCount,
+    hiddenCount,
+    credits: round(credits, 2),
+    attemptedCredits: round(attemptedCredits, 2),
+    gpa: gpaCredits > 0 ? round(weighted / gpaCredits, 3) : null,
+    gpaCredits: round(gpaCredits, 2),
+    gpaCourseCount
+  };
+}
+
 function parseNamedIds(value, label) {
   requireValue(Array.isArray(value), `${label}结构已变化。`, 'incompatible');
   requireValue(value.length <= MAX_TERMS, `${label}数量超出读取范围。`, 'too_large');
@@ -178,6 +280,14 @@ function parseGradeRows(data, allowedSemesterIds) {
       totalInScope += 1;
 
       const visible = score.canSee !== false;
+      const teacher = personText(score.teacherName, score.teacher, score.instructor,
+        score.lecturer, score.teacherNames, score.instructors);
+      const examType = cleanText(firstText(score.examType, score.examTypeName,
+        score.assessment, score.examKind), 100);
+      const courseType = cleanText(firstText(score.courseType, score.courseTypeName,
+        score.courseNature, score.property, score.courseProperty), 100);
+      const category = cleanText(firstText(score.category, score.moduleName,
+        score.courseCategory), 100) || courseType;
       const row = {
         semesterId,
         semesterName: cleanText(score.semesterCh, 200) || semesterName,
@@ -186,12 +296,21 @@ function parseGradeRows(data, allowedSemesterIds) {
         classCode: cleanText(score.lessonCode, 64),
         credits: numberOrNull(score.credits),
         hours: numberOrNull(score.total),
+        ...(teacher && { teacher }),
+        ...(examType && { examType }),
+        ...(courseType && { courseType }),
+        ...(category && { category }),
         visible
       };
       if (visible) {
         row.score = scoreOrNull(score.scoreCh);
         row.gradePoint = numberOrNull(score.gp);
         row.passed = typeof score.passed === 'boolean' ? score.passed : null;
+        const details = normalizeScoreDetails(
+          score.details ?? score.scoreDetails ?? score.gradeDetails
+            ?? score.scoreDetail ?? score.subScores ?? score.scoreItems ?? score.components
+        );
+        if (details !== null) row.details = details;
       }
       rows.push(row);
     }
@@ -276,6 +395,7 @@ async function requestJson(context, path, params = {}) {
     try {
       response = await context.request.get(current.href, {
         timeout: REQUEST_TIMEOUT_MS,
+        maxRetries: 1, // Playwright retries only a connection reset on this read-only GET.
         maxRedirects: 0,
         failOnStatusCode: false,
         headers: { accept: 'application/json' }
@@ -379,12 +499,15 @@ function selectSemesters(semesters, semesterId) {
 }
 
 function emptyRead(type, selected, keyword, includeDetails) {
+  const overview = emptyOverview();
   return {
     state: 'empty',
     trainTypeId: type.id,
     trainType: type.name,
     semesters: selected.map(({ id, name }) => ({ id, name })),
-    overview: emptyOverview(),
+    overview,
+    overallOverview: overview,
+    filteredSummary: summarizeGradeRows([]),
     overviewScope: '所请求学期的完整成绩；关键词只筛选课程行。',
     keyword,
     count: 0,
@@ -537,12 +660,15 @@ export function createGrades({ withSchoolContext, cache, observeCheck = null, cu
         semesterIds
       });
       const { rows, totalInScope, skipped } = parseGradeRows(data, new Set(selectedIds));
+      const overview = parseOverview(data.overview);
       return {
         state: rows.length > 0 ? 'ok' : 'empty',
         trainTypeId: type.id,
         trainType: type.name,
         semesters: selected.map(({ id, name }) => ({ id, name })),
-        overview: parseOverview(data.overview),
+        overview,
+        overallOverview: overview,
+        filteredSummary: summarizeGradeRows(rows),
         overviewScope: '所请求学期的完整成绩；关键词只筛选课程行。',
         keyword: '',
         count: rows.length,
@@ -554,8 +680,15 @@ export function createGrades({ withSchoolContext, cache, observeCheck = null, cu
       };
     }), input.force === true);
     const needle = keyword.toLowerCase();
-    const rows = needle ? result.grades.filter(row => row.courseName.toLowerCase().includes(needle)) : result.grades;
+    const rows = needle ? result.grades.filter(row => {
+      const haystack = [row.courseName, row.courseCode, row.classCode, row.teacher ?? '',
+        row.category ?? '', row.courseType ?? '', row.examType ?? ''].join(' ').toLowerCase();
+      return haystack.includes(needle);
+    }) : result.grades;
+    const overview = result.overview ?? emptyOverview();
     return { ...result, keyword, state: rows.length ? 'ok' : 'empty', count: rows.length,
+      overview, overallOverview: result.overallOverview ?? overview,
+      filteredSummary: summarizeGradeRows(rows),
       detailsOmitted: !includeDetails, grades: includeDetails ? rows : [] };
   }
 

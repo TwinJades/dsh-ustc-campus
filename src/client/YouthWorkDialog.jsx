@@ -5,7 +5,7 @@ import { MdButton, MdDialog, MdStatusBanner, SafeLink } from './ui.jsx';
 const MAX_FILES = 10;
 const MAX_TOTAL_BYTES = 300 * 1024 * 1024;
 const MAX_NAME_LENGTH = 100;
-const WAITING_STATES = new Set(['uncertain', 'busy', 'executing', 'processing', 'pending']);
+const WAITING_STATES = new Set(['reported', 'uncertain', 'busy', 'executing', 'processing', 'pending']);
 const ORIGINALITY_WARNING = '请确认该作品由本人原创完成，未抄袭他人，也未重复使用或重复提交此前已提交过的作品；因原创性或作品复用产生的问题由本人负责。';
 
 function itemIdOf(item) {
@@ -100,6 +100,7 @@ function validateForm(worksName, files, allowedExtensions, edit, existing, retai
 function resultFallbackMessage(result) {
   if (result?.state === 'verified') return '校方已核实提交成功。';
   if (result?.state === 'already_submitted') return '该项目已有作品，请先查看作品，再明确选择修改。';
+  if (result?.state === 'reported') return '校方已回复受理，尚未在官方作品记录中复查，请先核对状态，不要重复提交。';
   if (isAmbiguousResult(result)) return '提交结果尚未确认，请先核对状态，不要重复提交。';
   return '作品提交未完成。';
 }

@@ -1,5 +1,5 @@
 /**
- * Declarative registry for all 10 built-in plugins in `dsh-ustc-campus`.
+ * Declarative registry for all 9 built-in plugins in `dsh-ustc-campus`.
  * Pure ESM with zero `node:*` imports so both backend Host/MCP/tools and the
  * frontend esbuild bundle can share one authoritative metadata table.
  */
@@ -14,9 +14,8 @@ const BASE_BUILTIN_PLUGINS = [
     tier: 'builtin',
     quickLinks: [],
     hostOps: ['import', 'forget', 'save', 'agenda', 'agenda-local', 'demo-agenda', 'item-find', 'item-mutate'],
-    mcpOps: ['calendar-list', 'calendar-edit', 'campus_agenda'],
+    mcpOps: ['calendar-list', 'calendar-edit', 'calendar-trash', 'campus_agenda'],
     nativeTools: ['campus_save_event'],
-    skills: [],
     accountSources: []
   },
   {
@@ -48,7 +47,6 @@ const BASE_BUILTIN_PLUGINS = [
       'feed-custom-remove'
     ],
     nativeTools: [],
-    skills: [],
     accountSources: []
   },
   {
@@ -64,7 +62,6 @@ const BASE_BUILTIN_PLUGINS = [
     hostOps: ['grade-terms', 'grade-read', 'plan-read', 'school-exams'],
     mcpOps: ['school-timetable', 'grade-terms', 'grade-read', 'school-exams'],
     nativeTools: [],
-    skills: [],
     accountSources: ['timetable', 'exams']
   },
   {
@@ -80,7 +77,6 @@ const BASE_BUILTIN_PLUGINS = [
     hostOps: ['bb-todo', 'bb-login', 'bb-requests', 'bb-upload', 'bb-decide'],
     mcpOps: ['bb-courses', 'bb-assignments', 'bb-inspect', 'bb-request', 'bb-submit'],
     nativeTools: ['campus_submit_bb_assignment'],
-    skills: [],
     accountSources: ['assignments']
   },
   {
@@ -113,7 +109,6 @@ const BASE_BUILTIN_PLUGINS = [
       'youth-action-status'
     ],
     nativeTools: ['campus_submit_youth_action', 'campus_submit_youth_work'],
-    skills: [],
     accountSources: ['enrolled', 'enrolling']
   },
   {
@@ -149,7 +144,6 @@ const BASE_BUILTIN_PLUGINS = [
       'hs-library-booking-status'
     ],
     nativeTools: ['campus_submit_library_booking', 'campus_submit_hs_library'],
-    skills: [],
     accountSources: ['west', 'hs']
   },
   {
@@ -163,7 +157,6 @@ const BASE_BUILTIN_PLUGINS = [
     hostOps: ['campus-shuttle'],
     mcpOps: ['campus-shuttle'],
     nativeTools: [],
-    skills: [],
     accountSources: []
   },
   {
@@ -179,7 +172,6 @@ const BASE_BUILTIN_PLUGINS = [
     hostOps: [],
     mcpOps: [],
     nativeTools: [],
-    skills: [],
     accountSources: []
   },
   {
@@ -195,25 +187,6 @@ const BASE_BUILTIN_PLUGINS = [
     hostOps: [],
     mcpOps: ['course_reviews'],
     nativeTools: [],
-    skills: [],
-    accountSources: []
-  },
-  {
-    id: 'campus-guides',
-    name: '校园办事指南与网站导航',
-    summary: '校内常用网站直达、学工与教务办事指南知识库（AI 对话自动引用）。',
-    category: '服务',
-    tab: 'services',
-    tier: 'builtin',
-    quickLinks: [
-      { id: 'wdkd', title: '我的科大', url: 'https://wdkd.feixu.site/', iconKey: 'wdkd' },
-      { id: 'xg', title: '学工系统', url: 'https://xg.ustc.edu.cn/', iconKey: 'xg' },
-      { id: 'teach', title: '教务指南', url: 'https://www.teach.ustc.edu.cn/service/svc-student/', iconKey: 'teach' }
-    ],
-    hostOps: [],
-    mcpOps: [],
-    nativeTools: [],
-    skills: ['ustc-guidelines', 'ustc-sites'],
     accountSources: []
   }
 ];
@@ -225,7 +198,6 @@ function freezePlugin(spec) {
     hostOps: Object.freeze([...spec.hostOps]),
     mcpOps: Object.freeze([...spec.mcpOps]),
     nativeTools: Object.freeze([...spec.nativeTools]),
-    skills: Object.freeze([...spec.skills]),
     accountSources: Object.freeze([...spec.accountSources])
   });
 }
@@ -239,13 +211,11 @@ export const BUILTIN_PLUGIN_IDS = Object.freeze(BUILTIN_PLUGINS.map(plugin => pl
 const HOST_OP_OWNER = new Map();
 const MCP_OP_OWNER = new Map();
 const NATIVE_TOOL_OWNER = new Map();
-const SKILL_OWNER = new Map();
 
 for (const plugin of BUILTIN_PLUGINS) {
   for (const op of plugin.hostOps) HOST_OP_OWNER.set(op, plugin.id);
   for (const op of plugin.mcpOps) MCP_OP_OWNER.set(op, plugin.id);
   for (const tool of plugin.nativeTools) NATIVE_TOOL_OWNER.set(tool, plugin.id);
-  for (const skill of plugin.skills) SKILL_OWNER.set(skill, plugin.id);
 }
 
 export function isBuiltinPluginId(id) {
@@ -268,9 +238,6 @@ export function ownerPluginOfNativeTool(name) {
   return typeof name === 'string' ? (NATIVE_TOOL_OWNER.get(name) ?? null) : null;
 }
 
-export function ownerPluginOfSkill(name) {
-  return typeof name === 'string' ? (SKILL_OWNER.get(name) ?? null) : null;
-}
 
 export function builtinQuickLinksFor(disabledBuiltins = null) {
   const isDisabled = disabledBuiltins && typeof disabledBuiltins.has === 'function'
