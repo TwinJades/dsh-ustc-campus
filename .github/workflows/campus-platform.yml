@@ -6,12 +6,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # PR 与同仓库分支 push 会触发两套重复运行；按分支取消旧运行，避免抢占同一 macOS runner。
+  group: campus-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 jobs:
   campus:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-24.04]
+        # macos-latest 当前使用 arm64 runner，GitHub 容量紧张时长期排队并因未分配 runner 被取消；
+        # 固定 Intel 标签保证 macOS job 能稳定启动。
+        os: [windows-latest, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
